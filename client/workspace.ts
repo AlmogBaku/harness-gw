@@ -40,6 +40,24 @@ export class AcpConnectionClosedError extends Error {
   }
 }
 
+/**
+ * The gateway speaks another hgw extension version than this client, so the
+ * connection ended for good: no retry changes the gateway's version. Which
+ * side is older says which one to update.
+ */
+export class HgwVersionMismatchError extends Error {
+  constructor(
+    /** What the gateway's `initialize` announced; undefined for no number. */
+    readonly gatewayVersion: number | undefined,
+    readonly clientVersion: number
+  ) {
+    super(
+      `The gateway speaks hgw extension version ${String(gatewayVersion)}; this client speaks version ${clientVersion}`
+    )
+    this.name = "HgwVersionMismatchError"
+  }
+}
+
 export type SessionStatus =
   | "idle"
   | "running"

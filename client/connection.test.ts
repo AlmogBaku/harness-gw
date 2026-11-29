@@ -21,7 +21,11 @@ import {
   type HgwHistoryCursor,
 } from "../protocol/acp"
 
-import { AcpConnectionClosedError, AgentUpdateError } from "./workspace"
+import {
+  AcpConnectionClosedError,
+  AgentUpdateError,
+  HgwVersionMismatchError,
+} from "./workspace"
 
 import { useFakeClock } from "../test/support/fake-clock"
 import { captureLogs } from "../test/support/log-capture"
@@ -651,9 +655,11 @@ describe("ACP connection", () => {
     await vi.waitFor(() => expect(connection.status).toBe("ready"))
     connection.close()
     expect(connection.status).toBe("closed")
+    // Only a version mismatch says the connection ended for one.
+    expect(connection.versionMismatch).toBeUndefined()
   })
 
-  it("ends without reconnecting when the gateway speaks another version", async () => {
+  it("ends without reconnecting when the gateway speaks another version, and says which", async () => {
     // A gateway from before the release this client speaks.
     const gateway = createGatewayAgent({ version: 1 })
     const statuses: string[] = []
@@ -666,13 +672,50 @@ describe("ACP connection", () => {
     connection.start()
 
     const refusal = await connection.initialized.catch((error: Error) => error)
-    expect(refusal).toBeInstanceOf(Error)
-    expect((refusal as Error).message).toMatch(/version 3\b/)
-    expect((refusal as Error).message).toMatch(/version 1\b/)
+    expect(refusal).toBeInstanceOf(HgwVersionMismatchError)
+    expect(refusal).toMatchObject({
+      gatewayVersion: 1,
+      clientVersion: HGW_EXTENSION_VERSION,
+    })
     await vi.waitFor(() => expect(connection.status).toBe("closed"))
+    expect(connection.versionMismatch).toBe(refusal)
     expect(statuses).not.toContain("ready")
     expect(statuses).not.toContain("reconnecting")
     expect(gateway.callsOf("initialize")).toHaveLength(1)
+  })
+
+  it("ends at a reconnect that finds the gateway on another version, and says which by the time it is closed", async () => {
+    const clock = useFakeClock()
+    let gateway = createGatewayAgent()
+    const pipe = pipedSockets(() => gateway.app)
+    const connection = createAcpConnection({
+      clientInfo: CLIENT_INFO,
+      url: "ws://gateway.test/api/v1/acp",
+      socketConstructor: pipe.WebSocket,
+    })
+    const mismatchWhenClosed: unknown[] = []
+    connection.subscribeStatus((status) => {
+      if (status === "closed")
+        mismatchWhenClosed.push(connection.versionMismatch)
+    })
+    connection.start()
+    await connection.initialized
+
+    // The gateway is upgraded while the transport is down.
+    gateway = createGatewayAgent({ version: HGW_EXTENSION_VERSION + 1 })
+    pipe.sockets[0]?.drop()
+    await clock.advance(250)
+    await clock.advance(60_000)
+
+    expect(connection.status).toBe("closed")
+    expect(mismatchWhenClosed).toEqual([
+      expect.objectContaining({
+        gatewayVersion: HGW_EXTENSION_VERSION + 1,
+        clientVersion: HGW_EXTENSION_VERSION,
+      }),
+    ])
+    expect(connection.versionMismatch).toBeInstanceOf(HgwVersionMismatchError)
+    expect(pipe.sockets).toHaveLength(2)
   })
 
   it("keeps the readable Agent entries and search results, and rejects when none can be read", async () => {

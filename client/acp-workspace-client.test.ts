@@ -197,6 +197,7 @@ function createFakeConnection() {
       return () => statusListeners.delete(listener)
     },
     outage: undefined,
+    versionMismatch: undefined,
     capabilities: undefined,
     subscribeOutage: () => () => {},
     subscribe(sessionId, listener) {

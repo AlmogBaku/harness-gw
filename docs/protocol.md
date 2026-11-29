@@ -23,9 +23,17 @@ Native runtimes keep their own transports behind the gateway (`src/adapters/`);
 now `3`). A breaking change to anything in this document raises it; an
 addition (a new method, notification, field or extension flag a client may
 ignore) does not. A client that speaks another version must refuse the
-connection rather than guess: the SDK client fails `initialized` with an error
-naming both versions and closes without reconnecting, since a retry cannot
-change the gateway's version.
+connection rather than guess: the SDK client closes without reconnecting, since
+a retry cannot change the gateway's version, and says why with an
+`HgwVersionMismatchError` holding both versions, `gatewayVersion` (undefined
+when the gateway announced no number) and `clientVersion`. A UI compares them to
+tell which side to update:
+
+- At the first handshake, `initialized` fails with it.
+- At any handshake, a reconnect's too, after `initialized` has resolved, the
+  connection's `versionMismatch` holds it before `status` turns `closed`.
+
+No other close sets `versionMismatch`.
 
 The extension version covers the ACP wire only. A Web Push message carries
 its own `v` (see [Web Push payload](#web-push-payload)), because a service

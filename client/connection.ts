@@ -64,7 +64,11 @@ import {
   type HgwInitializeMeta,
 } from "../protocol/acp"
 
-import { AcpConnectionClosedError, AgentUpdateError } from "./workspace"
+import {
+  AcpConnectionClosedError,
+  AgentUpdateError,
+  HgwVersionMismatchError,
+} from "./workspace"
 import {
   CAPACITY_BACKOFF,
   HANDSHAKE_DEADLINE_MS,
@@ -777,6 +781,8 @@ export function createAcpConnection(
 
   let status: AcpConnectionStatus = "connecting"
   let outage: AcpConnectionOutage | undefined
+  /** Why the connection ended, when the gateway's version did it. */
+  let versionMismatch: HgwVersionMismatchError | undefined
   let started = false
   /** Settles once the inspector has loaded and the owner opened. */
   let inspecting: Promise<void> | undefined
@@ -1169,9 +1175,11 @@ export function createAcpConnection(
     // A retry cannot change the gateway's version, so a mismatch ends the
     // connection instead of reconnecting against it.
     if (announced?.version !== HGW_EXTENSION_VERSION) {
-      const error = new Error(
-        `The gateway speaks hgw extension version ${String(announced?.version)}; this client speaks version ${HGW_EXTENSION_VERSION}`
+      const error = new HgwVersionMismatchError(
+        typeof announced?.version === "number" ? announced.version : undefined,
+        HGW_EXTENSION_VERSION
       )
+      versionMismatch = error
       failInitialized?.(error)
       failInitialized = undefined
       settleInitialized = undefined
@@ -1733,6 +1741,9 @@ export function createAcpConnection(
       return outage
     },
     subscribeOutage: (listener) => subscribeTo(outageListeners, listener),
+    get versionMismatch() {
+      return versionMismatch
+    },
 
     login,
 

@@ -27,6 +27,7 @@ import type {
   HgwSteerResponseSchema,
 } from "../protocol/acp"
 import type { HgwWorkspaceCapabilities } from "./hgw-client"
+import type { HgwVersionMismatchError } from "./workspace"
 
 /**
  * The browser-side seam over one ACP v2 WebSocket connection to the gateway.
@@ -178,6 +179,13 @@ export interface AcpConnection {
   subscribeOutage(
     listener: (outage: AcpConnectionOutage | undefined) => void
   ): () => void
+  /**
+   * Set, before `status` turns `closed`, once a handshake finds the gateway
+   * speaking another hgw extension version: the first one, which fails
+   * `initialized` with the same error, or a reconnect's, after `initialized`
+   * has resolved. No other close sets it.
+   */
+  readonly versionMismatch: HgwVersionMismatchError | undefined
 
   /**
    * Redeems a guest invitation. The connection keeps the token and replays the
