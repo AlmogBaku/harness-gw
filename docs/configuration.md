@@ -148,6 +148,11 @@ cannot read; a key's contents never appear in configuration output, errors,
 or logs. A device registers with its own environment, `sandbox` or
 `production`, which alone picks the APNs host.
 
+A registrations file holding an APNs device is not readable by 0.17.0, which
+would start with no devices, Web Push ones included, and overwrite the file,
+so before a rollback to 0.17.0 move `push-subscriptions.json` out of
+`stateDir`.
+
 **What Apple can read.** A Web Push message is encrypted end to end, so the
 push service relays it without reading it. An APNs notification is not: Apple
 receives it as sent, including the Agent's name, the Session's title and the

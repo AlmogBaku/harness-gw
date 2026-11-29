@@ -5,7 +5,12 @@ import { SignJWT } from "jose"
 import type { Logger } from "../../lifecycle"
 import type { ApnsRegistration } from "../../protocol/push"
 import { apnsBody } from "./apns-payload"
-import { TTL_SECONDS, type PushSender } from "./sender"
+import {
+  deriveTopicKey,
+  topicFor,
+  TTL_SECONDS,
+  type PushSender,
+} from "./sender"
 
 /** Where each APNs environment is reached; nothing else names a host. */
 const APNS_ORIGINS = {
@@ -32,11 +37,27 @@ export type ApnsTransport = (request: ApnsRequest) => Promise<ApnsResponse>
  */
 export const PROVIDER_TOKEN_REUSE_MS = 50 * 60_000
 
-/** The `400` reasons that say APNs will never deliver to this token again. */
-const GONE_REASONS = new Set([
-  "BadDeviceToken",
-  "Unregistered",
+/**
+ * Whether APNs will never deliver to this token again: `410`, which it sends
+ * for an unregistered token, or a `400` for a malformed one. Nothing else
+ * removes a device, since a misconfigured topic would refuse every one.
+ */
+const isGone = (status: number, reason: string | undefined) =>
+  status === 410 || (status === 400 && reason === "BadDeviceToken")
+
+/** The reasons that fault the gateway's configuration, never the device. */
+const CONFIGURATION_REASONS = new Set([
   "DeviceTokenNotForTopic",
+  "TopicDisallowed",
+  "BadTopic",
+  "MissingTopic",
+  "InvalidProviderToken",
+])
+
+/** The reasons that refuse the provider token, so the next send signs anew. */
+const PROVIDER_TOKEN_REASONS = new Set([
+  "ExpiredProviderToken",
+  "InvalidProviderToken",
 ])
 
 /** Apple's reasons are one word; any other answer is not logged. */
@@ -65,6 +86,13 @@ function codeOf(error: unknown) {
     : "unknown"
 }
 
+/** The 32-byte private scalar of a P-256 key, as the topic key is derived from. */
+function privateScalar(key: KeyObject) {
+  return new Uint8Array(
+    Buffer.from(key.export({ format: "jwk" }).d ?? "", "base64url")
+  )
+}
+
 export type ApnsSenderOptions = {
   /** The `.p8` token-signing key, P-256. */
   key: KeyObject
@@ -79,10 +107,13 @@ export type ApnsSenderOptions = {
 
 /**
  * Sends one notification to one APNs device, at the host its registration's
- * environment names, under one provider token reused for 50 minutes. Every
- * failure is a result rather than a throw. A refusal is logged with its status
- * and Apple's reason, and a transport failure with its code: never the device
- * token, the provider token, or the notification.
+ * environment names, under one provider token reused for 50 minutes or until
+ * APNs refuses it. Its collapse id is the keyed Session topic the Web Push
+ * sender derives, from this key's private scalar, so a newer notification
+ * about a Session replaces the older one. Every failure is a result rather
+ * than a throw. A refusal is logged with its status and Apple's reason, one
+ * that faults the configuration at error level, and a transport failure with
+ * its code: never the device token, the provider token, or the notification.
  */
 export function createApnsSender({
   key,
@@ -94,6 +125,8 @@ export function createApnsSender({
   now = Date.now,
 }: ApnsSenderOptions): PushSender<ApnsTarget> {
   let providerToken: { issuedAtMs: number; value: Promise<string> } | undefined
+  /** Derived once, by the first send, so a failure is a result and never a throw. */
+  let collapseKey: Promise<CryptoKey> | undefined
 
   const bearer = () => {
     const issuedAtMs = now()
@@ -120,6 +153,12 @@ export function createApnsSender({
     async send({ token, environment }, message, urgency) {
       let response: ApnsResponse
       try {
+        collapseKey ??= deriveTopicKey(privateScalar(key))
+        const collapseId = await topicFor(
+          await collapseKey,
+          message.agentId,
+          message.sessionId
+        )
         response = await transport({
           origin: APNS_ORIGINS[environment],
           path: `/3/device/${encodeURIComponent(token)}`,
@@ -129,6 +168,7 @@ export function createApnsSender({
             "apns-topic": topic,
             "apns-priority": urgency === "high" ? "10" : "5",
             "apns-expiration": `${Math.floor(now() / 1000) + TTL_SECONDS}`,
+            "apns-collapse-id": collapseId,
             "content-type": "application/json",
           },
           body: apnsBody(message),
@@ -140,9 +180,13 @@ export function createApnsSender({
       const { status } = response
       if (status === 200) return { result: "sent" }
       const reason = reasonOf(response.body)
-      if (status === 410 || (status === 400 && GONE_REASONS.has(reason ?? "")))
-        return { result: "gone", status }
-      logger?.warn({ status, ...(reason && { reason }) }, "push.apns.failed")
+      if (isGone(status, reason)) return { result: "gone", status }
+      if (status === 403 && reason && PROVIDER_TOKEN_REASONS.has(reason))
+        providerToken = undefined
+      if (reason && CONFIGURATION_REASONS.has(reason))
+        logger?.error({ reason }, "push.apns.misconfigured")
+      else
+        logger?.warn({ status, ...(reason && { reason }) }, "push.apns.failed")
       return { result: "failed", status }
     },
   }

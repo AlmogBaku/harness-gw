@@ -15,6 +15,7 @@ import {
   type ApnsTarget,
   type ApnsTransport,
 } from "./apns-sender"
+import { deriveTopicKey, topicFor } from "./sender"
 import { createTestTimers } from "./test-utils/timers"
 
 const START = 1_700_000_000_000
@@ -37,6 +38,24 @@ const MESSAGE: PushMessage = {
 
 /** A fresh P-256 pair per run; no key is ever committed. */
 const { privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+
+/** An APNs answer naming `reason`. */
+const answer = (status: number, reason: string): ApnsResponse => ({
+  status,
+  body: JSON.stringify({ reason }),
+})
+
+type Logged = { level: string; message: string; fields: object }
+
+/** The one line a refusal that faults the configuration writes. */
+const misconfigured = (reason: string): Logged[] => [
+  { level: "error", message: "push.apns.misconfigured", fields: { reason } },
+]
+
+/** The one line any other failure writes. */
+const refused = (fields: object): Logged[] => [
+  { level: "warn", message: "push.apns.failed", fields },
+]
 
 /** A sender whose requests a fake transport answers with `answer`. */
 function sender(
@@ -92,6 +111,7 @@ describe("APNs sender", () => {
               "apns-topic": IDENTITY.topic,
               "apns-priority": priority,
               "apns-expiration": `${START / 1000 + 3_600}`,
+              "apns-collapse-id": expect.any(String),
               "content-type": "application/json",
             },
             body: apnsBody(MESSAGE),
@@ -132,65 +152,125 @@ describe("APNs sender", () => {
     }
   })
 
-  it.each<[string, () => Promise<ApnsResponse>, "gone" | "failed", number?]>([
-    [
-      "410",
-      async () => ({ status: 410, body: '{"reason":"Unregistered"}' }),
-      "gone",
-      410,
-    ],
-    [
-      "a bad token",
-      async () => ({ status: 400, body: '{"reason":"BadDeviceToken"}' }),
-      "gone",
-      400,
-    ],
-    [
-      "an unregistered token",
-      async () => ({ status: 400, body: '{"reason":"Unregistered"}' }),
-      "gone",
-      400,
-    ],
+  it.each<[string, ApnsResponse | Error, "gone" | "failed", Logged[]]>([
+    ["an unregistered token", answer(410, "Unregistered"), "gone", []],
+    ["a malformed token", answer(400, "BadDeviceToken"), "gone", []],
     [
       "another app's token",
-      async () => ({
-        status: 400,
-        body: '{"reason":"DeviceTokenNotForTopic"}',
-      }),
-      "gone",
-      400,
+      answer(400, "DeviceTokenNotForTopic"),
+      "failed",
+      misconfigured("DeviceTokenNotForTopic"),
+    ],
+    [
+      "a topic the key may not send to",
+      answer(400, "TopicDisallowed"),
+      "failed",
+      misconfigured("TopicDisallowed"),
+    ],
+    [
+      "a malformed topic",
+      answer(400, "BadTopic"),
+      "failed",
+      misconfigured("BadTopic"),
+    ],
+    [
+      "no topic",
+      answer(400, "MissingTopic"),
+      "failed",
+      misconfigured("MissingTopic"),
+    ],
+    [
+      "a provider token APNs cannot verify",
+      answer(403, "InvalidProviderToken"),
+      "failed",
+      misconfigured("InvalidProviderToken"),
+    ],
+    [
+      "an expired provider token",
+      answer(403, "ExpiredProviderToken"),
+      "failed",
+      refused({ status: 403, reason: "ExpiredProviderToken" }),
     ],
     [
       "a payload refused",
-      async () => ({ status: 400, body: '{"reason":"PayloadTooLarge"}' }),
+      answer(400, "PayloadTooLarge"),
       "failed",
-      400,
-    ],
-    [
-      "a provider token refused",
-      async () => ({ status: 403, body: '{"reason":"InvalidProviderToken"}' }),
-      "failed",
-      403,
+      refused({ status: 400, reason: "PayloadTooLarge" }),
     ],
     [
       "too many requests",
-      async () => ({ status: 429, body: '{"reason":"TooManyRequests"}' }),
+      answer(429, "TooManyRequests"),
       "failed",
-      429,
+      refused({ status: 429, reason: "TooManyRequests" }),
     ],
-    ["an outage", async () => ({ status: 503, body: "" }), "failed", 503],
+    [
+      "an outage",
+      { status: 503, body: "" },
+      "failed",
+      refused({ status: 503 }),
+    ],
     [
       "a transport failure",
-      async () => Promise.reject(new Error("socket hang up")),
+      new Error("socket hang up"),
       "failed",
+      refused({ code: "unknown" }),
     ],
-  ])("reports %s as %s", async (_case, answer, result, status) => {
-    const test = sender(answer)
+  ])(
+    "answers %s with its outcome and the one line it calls for",
+    async (_case, answered, result, logged) => {
+      const test = sender(async () => {
+        if (answered instanceof Error) throw answered
+        return answered
+      })
 
-    await expect(test.sender.send(DEVICE, MESSAGE, "high")).resolves.toEqual({
-      result,
-      ...(status === undefined ? {} : { status }),
-    })
+      await expect(test.sender.send(DEVICE, MESSAGE, "high")).resolves.toEqual({
+        result,
+        ...(answered instanceof Error ? {} : { status: answered.status }),
+      })
+      expect(test.logs.records()).toEqual(logged)
+    }
+  )
+
+  it.each(["ExpiredProviderToken", "InvalidProviderToken"])(
+    "signs a fresh provider token for the send after APNs refuses one as %s, without retrying",
+    async (reason) => {
+      const answers = [answer(403, reason), { status: 200, body: "" }]
+      const test = sender(async () => answers.shift() ?? answer(200, ""))
+
+      for (let send = 0; send < 3; send += 1)
+        await test.sender.send(DEVICE, MESSAGE, "high")
+
+      const [refused, fresh, reused] = test.bearers()
+      expect(test.transport).toHaveBeenCalledTimes(3)
+      expect(fresh).not.toBe(refused)
+      expect(reused).toBe(fresh)
+    }
+  )
+
+  it("collapses a Session's notifications by the keyed topic the Web Push sender derives, within APNs's 64 bytes", async () => {
+    const test = sender()
+    const later = {
+      ...MESSAGE,
+      category: "completion" as const,
+      occurredAt: "2026-09-20T10:05:00.000Z",
+    }
+
+    for (const message of [MESSAGE, later, { ...MESSAGE, sessionId: "s-2" }])
+      await test.sender.send(DEVICE, message, "high")
+
+    const [first, again, other] = test.transport.mock.calls.map(
+      ([request]) => request.headers["apns-collapse-id"]
+    )
+    const { d } = privateKey.export({ format: "jwk" })
+    const topicKey = await deriveTopicKey(
+      new Uint8Array(Buffer.from(d ?? "", "base64url"))
+    )
+    expect(first).toBe(
+      await topicFor(topicKey, MESSAGE.agentId, MESSAGE.sessionId)
+    )
+    expect(again).toBe(first)
+    expect(other).not.toBe(first)
+    expect(new TextEncoder().encode(first).byteLength).toBeLessThanOrEqual(64)
   })
 
   it("never logs the device token or the provider token, sent or refused", async () => {
@@ -208,9 +288,9 @@ describe("APNs sender", () => {
     const logged = JSON.stringify(test.logs.records())
     expect(test.logs.records()).toEqual([
       {
-        level: "warn",
-        message: "push.apns.failed",
-        fields: { status: 403, reason: "InvalidProviderToken" },
+        level: "error",
+        message: "push.apns.misconfigured",
+        fields: { reason: "InvalidProviderToken" },
       },
     ])
     expect(logged).not.toContain(TOKEN.slice(-8))

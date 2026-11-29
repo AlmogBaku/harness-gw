@@ -1451,14 +1451,23 @@ texts as their arguments, and the app ships the strings:
 - **Request.** `POST /3/device/<token>` on `api.sandbox.push.apple.com` or
   `api.push.apple.com`, chosen by the registration's `environment` alone, over
   HTTP/2, with `apns-push-type: alert`, the configured `apns-topic`,
-  `apns-priority` `10` for input and failures and `5` for a finished turn, and
-  `apns-expiration` one hour on. The provider token is an ES256 JWT, header
-  `{alg, kid}` and claims `{iss, iat}`, reused for 50 minutes.
-- **Gone.** A `410`, or a `400` whose reason is `BadDeviceToken`,
-  `Unregistered` or `DeviceTokenNotForTopic`, removes that one device. Any
-  other answer is logged as `push.apns.failed` with its status and Apple's
-  reason, a transport failure with its code alone, and the device stays. No
-  line names the device token or the provider token.
+  `apns-priority` `10` for input and failures and `5` for a finished turn,
+  `apns-expiration` one hour on, and `apns-collapse-id`, the Session's keyed
+  topic derived as the Web Push `Topic` is (32 characters), with the APNs key's
+  private scalar as the key material, so a newer notification about a Session
+  replaces the older one on the device. The provider token is an ES256 JWT,
+  header `{alg, kid}` and claims `{iss, iat}`, reused for 50 minutes; a `403`
+  for `ExpiredProviderToken` or `InvalidProviderToken` drops it, so the next
+  send signs a new one. Nothing is retried.
+- **Gone.** A `410`, or a `400` for `BadDeviceToken`, removes that one device.
+  Nothing else removes one.
+- **Failures.** A reason that faults the configuration rather than the device
+  (`DeviceTokenNotForTopic`, `TopicDisallowed`, `BadTopic`, `MissingTopic`,
+  `InvalidProviderToken`) is logged at `error` as `push.apns.misconfigured`
+  with the reason alone. Any other refusal is logged at `warn` as
+  `push.apns.failed` with its status and Apple's reason, and a transport
+  failure with its code alone. The device stays either way, and no line names
+  the device token or the provider token.
 
 ## Client modules
 
