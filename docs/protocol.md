@@ -1031,9 +1031,9 @@ Session.
 | `POST`   | `/api/v1/agents/:agentId/audio/transcribe`                          | both     | Audio → text                                                |
 | `POST`   | `/api/v1/agents/:agentId/audio/speak`                               | both     | Text → audio                                                |
 | `POST`   | `/api/v1/guest-invitations`                                         | operator | Issue a guest invitation                                    |
-| `GET`    | `/api/v1/push`                                                      | operator | Web Push configuration                                      |
-| `PUT`    | `/api/v1/push/subscriptions`                                        | operator | Register a push subscription                                |
-| `DELETE` | `/api/v1/push/subscriptions`                                        | operator | Remove a push subscription                                  |
+| `GET`    | `/api/v1/push`                                                      | operator | Push configuration, per transport                           |
+| `PUT`    | `/api/v1/push/subscriptions`                                        | operator | Register a push device                                      |
+| `DELETE` | `/api/v1/push/subscriptions`                                        | operator | Remove a push device                                        |
 
 On the guest listener the operator-only routes answer 404.
 
@@ -1279,6 +1279,40 @@ keeps its sandbox origin.
 - **Strict schema:** `McpAppViewSchema` refuses unknown fields, so an SDK
   client from 0.12.0 or earlier refuses a view that carries `domain`. Upgrade
   the gateway and its clients together.
+
+### Push registrations
+
+A device registers through one transport, Web Push or APNs, with the shapes in
+`protocol/push.ts`. Each registration carries the same preferences: `locale`
+(`"en" | "he"`) and `categories` (`{input, failure, completion}`, each a
+boolean). Registering the same device again replaces it, which is how a
+preference change travels.
+
+- **Discovery.** `GET /push` (`PushInfoSchema`) answers Web Push's `status`,
+  `not-configured` or `available` with the VAPID `publicKey`, and adds
+  `apns: true` only where the deployment also sends through APNs. A deployment
+  without APNs answers exactly as it did before APNs existed. The response is a
+  strict object, so an SDK client from 0.17.0 or earlier refuses one that
+  carries `apns`.
+- **Registration** (`PUT /push/subscriptions`, `PushRegistrationSchema`), a
+  union on `transport`:
+
+  | `transport`               | Fields                                                                                                                                           |
+  | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | `"web-push"`, or left out | `subscription`, as `PushSubscription.toJSON()` writes it                                                                                         |
+  | `"apns"`                  | `token`, the device token as hex, 32 to 100 bytes, in either case and kept lowercase; `environment`, `"sandbox" \| "production"`, which issued it |
+
+  A registration that names no `transport` is a browser's, so a Web Push
+  client sends what it always sent. Every shape is strict: a field another
+  transport defines is refused. The APNs topic and the credentials the gateway
+  sends with are its own configuration, never part of a registration.
+- **Removal** (`DELETE /push/subscriptions`, `PushUnregistrationSchema`) names
+  the device by its transport's own key: `{endpoint}` for Web Push, again with
+  `transport` left out or `"web-push"`, and `{transport: "apns", token}` for
+  APNs.
+
+The gateway sends through Web Push alone for now. It refuses an APNs
+registration or removal with 400 and the code `unsupported`.
 
 ### Web Push payload
 

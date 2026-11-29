@@ -16,6 +16,7 @@ import {
   PushInfoSchema,
   PushUnregistrationSchema,
   type PushRegistration,
+  type PushUnregistration,
 } from "../protocol/push"
 import {
   CallToolResultSchema,
@@ -189,14 +190,21 @@ export class HgwRemoteClient {
     return this.#read("/push", PushInfoSchema, { signal })
   }
 
-  /** Registering the same endpoint again is how a preference change travels. */
+  /**
+   * Registering the same device again is how a preference change travels. A
+   * registration naming no `transport` is a browser's, through Web Push.
+   */
   async putPushSubscription(registration: PushRegistration) {
     await this.#write("/push/subscriptions", "PUT", registration)
   }
 
-  async deletePushSubscription(endpoint: string) {
-    const request = PushUnregistrationSchema.safeParse({ endpoint })
-    if (!request.success || !endpoint.trim())
+  /** Names the device by its transport's own key: an endpoint, or a token. */
+  async deletePushSubscription(device: PushUnregistration) {
+    const request = PushUnregistrationSchema.safeParse(device)
+    if (
+      !request.success ||
+      ("endpoint" in request.data && !request.data.endpoint.trim())
+    )
       throw new HgwClientError("gateway-failure", "Invalid push subscription")
     await this.#write("/push/subscriptions", "DELETE", request.data)
   }

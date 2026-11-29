@@ -12,8 +12,8 @@ import { z } from "zod"
 
 import type { Logger } from "../../lifecycle"
 import {
-  PushRegistrationSchema,
-  type PushRegistration,
+  WebPushRegistrationSchema,
+  type WebPushRegistration,
 } from "../../protocol/push"
 
 /** Where the gateway keeps the operator's push devices, inside the state dir. */
@@ -29,7 +29,7 @@ const MAX_PER_PRINCIPAL = 32
 export const REGISTRATION_STALE_MS = 90 * 86_400_000
 
 /** One stored device: what the browser sent, and when it was recorded. */
-export const StoredRegistrationSchema = PushRegistrationSchema.extend({
+export const StoredRegistrationSchema = WebPushRegistrationSchema.extend({
   createdAt: z.iso.datetime(),
 })
 export type StoredRegistration = z.infer<typeof StoredRegistrationSchema>
@@ -63,7 +63,7 @@ export type PushRegistrationsOptions = {
 export interface PushRegistrations {
   list(principalId: string): StoredRegistration[]
   /** Replaces the device with the same endpoint; throws past the limit. */
-  put(principalId: string, registration: PushRegistration): Promise<void>
+  put(principalId: string, registration: WebPushRegistration): Promise<void>
   remove(principalId: string, endpoint: string): Promise<void>
   /** Removes every device stored more than `REGISTRATION_STALE_MS` ago. */
   prune(): Promise<void>

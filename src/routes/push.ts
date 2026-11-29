@@ -12,6 +12,14 @@ import type { GatewayRouteApp } from "./types"
 const PUSH_PATH = "/api/v1/push"
 const SUBSCRIPTIONS_PATH = `${PUSH_PATH}/subscriptions`
 
+/** The gateway sends through Web Push alone, so an APNs device is refused. */
+const apnsUnavailable = () =>
+  errorResponse(
+    "unsupported",
+    400,
+    "This deployment does not send notifications through APNs."
+  )
+
 /**
  * The operator's own push registrations. A deployment without push answers the
  * discovery read with `not-configured` so the browser can stay quiet about a
@@ -40,6 +48,7 @@ export function registerPushRoutes(
       await boundedJson(context.req.raw)
     )
     if (!body.success) return errorResponse("invalid_request", 400)
+    if (body.data.transport === "apns") return apnsUnavailable()
     // The gateway will post to this endpoint unattended, so it is checked here
     // rather than only when the first notification is owed.
     try {
@@ -63,6 +72,7 @@ export function registerPushRoutes(
       await boundedJson(context.req.raw)
     )
     if (!body.success) return errorResponse("invalid_request", 400)
+    if (body.data.transport === "apns") return apnsUnavailable()
     await push.registrations.remove(
       resolvePrincipal(context.req.raw),
       body.data.endpoint

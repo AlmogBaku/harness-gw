@@ -13,7 +13,7 @@ import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 
 import { captureLogs } from "../../test/support/log-capture"
-import type { PushRegistration } from "../../protocol/push"
+import type { WebPushRegistration } from "../../protocol/push"
 import {
   openPushRegistrations,
   PushRegistrationLimitError,
@@ -37,7 +37,7 @@ async function stateDir() {
 const NOW = 1_700_000_000_000
 const DAY_MS = 86_400_000
 
-function registration(suffix: string): PushRegistration {
+function registration(suffix: string): WebPushRegistration {
   return {
     subscription: {
       endpoint: `https://push.example.test/${suffix}`,

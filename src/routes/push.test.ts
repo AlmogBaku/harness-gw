@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 
 import { captureLogs } from "../../test/support/log-capture"
-import type { PushRegistration } from "../../protocol/push"
+import type { WebPushRegistration } from "../../protocol/push"
 import { createGatewayApp } from "../app"
 import type { RuntimeInstance } from "../core/runtime"
 import { openPushRegistrations } from "../push/registrations"
@@ -33,7 +33,7 @@ const runtimeInstance = {
   close: async () => undefined,
 } as unknown as RuntimeInstance
 
-function registration(endpoint = ENDPOINT): PushRegistration {
+function registration(endpoint = ENDPOINT): WebPushRegistration {
   return {
     subscription: {
       endpoint,
@@ -123,6 +123,34 @@ describe("push routes", () => {
 
     expect(test.registrations.list("operator")).toEqual([
       { ...registration(), createdAt: expect.any(String) },
+    ])
+  })
+
+  it("refuses an APNs device, which it cannot send to, and still registers Web Push", async () => {
+    const test = await harness()
+    const token = "0f".repeat(32)
+    const apns = {
+      transport: "apns",
+      token,
+      environment: "production",
+      locale: "en",
+      categories: { input: true, failure: true, completion: false },
+    }
+
+    for (const response of [
+      await test.put(apns),
+      await test.remove({ transport: "apns", token }),
+    ]) {
+      expect(response.status).toBe(400)
+      const body = (await response.json()) as { error: { code: string } }
+      expect(body.error.code).toBe("unsupported")
+    }
+    expect(test.registrations.list("operator")).toEqual([])
+
+    const webPush = { ...registration(), transport: "web-push" }
+    expect((await test.put(webPush)).status).toBe(204)
+    expect(test.registrations.list("operator")).toEqual([
+      { ...webPush, createdAt: expect.any(String) },
     ])
   })
 

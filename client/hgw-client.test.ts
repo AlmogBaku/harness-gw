@@ -324,18 +324,24 @@ describe("this device's push subscription", () => {
     })
   })
 
-  it("registers and retires this device on the subscriptions route", async () => {
+  it("registers and retires this device on the subscriptions route, by its transport", async () => {
     const fetcher = vi.fn<
       (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
     >(async () => new Response(null, { status: 204 }))
     const client = new HgwRemoteClient({ fetcher })
+    const token = "0f".repeat(32)
+    const apns = {
+      transport: "apns" as const,
+      token,
+      environment: "sandbox" as const,
+      locale: "en" as const,
+      categories: registration.categories,
+    }
 
-    await expect(
-      client.putPushSubscription(registration)
-    ).resolves.toBeUndefined()
-    await expect(
-      client.deletePushSubscription(subscription.endpoint)
-    ).resolves.toBeUndefined()
+    await client.putPushSubscription(registration)
+    await client.deletePushSubscription({ endpoint: subscription.endpoint })
+    await client.putPushSubscription(apns)
+    await client.deletePushSubscription({ transport: "apns", token })
 
     expect(
       fetcher.mock.calls.map(([input, init]) => [
@@ -350,18 +356,27 @@ describe("this device's push subscription", () => {
         "DELETE",
         JSON.stringify({ endpoint: subscription.endpoint }),
       ],
+      ["/api/v1/push/subscriptions", "PUT", JSON.stringify(apns)],
+      [
+        "/api/v1/push/subscriptions",
+        "DELETE",
+        JSON.stringify({ transport: "apns", token }),
+      ],
     ])
   })
 
-  it("refuses an endpoint it cannot send and reports gateway failures", async () => {
+  it("refuses a device it cannot name and reports gateway failures", async () => {
     const client = new HgwRemoteClient({
       fetcher: vi.fn(async () => new Response(null, { status: 500 })),
     })
 
-    await expect(client.deletePushSubscription("")).rejects.toMatchObject({
-      kind: "gateway-failure",
-      message: "Invalid push subscription",
-    })
+    for (const device of [
+      { endpoint: "" },
+      { transport: "apns" as const, token: "not-a-token" },
+    ])
+      await expect(client.deletePushSubscription(device)).rejects.toMatchObject(
+        { kind: "gateway-failure", message: "Invalid push subscription" }
+      )
     await expect(
       client.putPushSubscription(registration)
     ).rejects.toMatchObject({ kind: "gateway-failure" })

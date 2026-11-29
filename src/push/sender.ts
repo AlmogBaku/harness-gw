@@ -1,6 +1,6 @@
 import { buildPushPayload } from "@block65/webcrypto-web-push"
 
-import type { PushMessage, PushRegistration } from "../../protocol/push"
+import type { PushMessage, WebPushRegistration } from "../../protocol/push"
 import {
   parsePushEndpoint,
   resolvePublicAddresses,
@@ -20,7 +20,7 @@ export type PushSendResult = {
 }
 
 /** What one device the gateway sends to is addressed by. */
-export type PushTarget = Pick<PushRegistration, "subscription">
+export type PushTarget = Pick<WebPushRegistration, "subscription">
 
 export interface PushSender {
   send(

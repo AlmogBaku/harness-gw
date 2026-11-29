@@ -5,6 +5,7 @@ import {
   PUSH_TEXT_LIMITS,
   PushMessageSchema,
   PushRegistrationSchema,
+  PushUnregistrationSchema,
 } from "./push"
 
 const base = {
@@ -56,19 +57,109 @@ describe("push contract", () => {
     }
   )
 
-  it("accepts a browser subscription with device preferences", () => {
-    const registration = {
-      subscription: {
-        endpoint: "https://push.example/abc",
-        keys: { p256dh: "A".repeat(87), auth: "B".repeat(22) },
-      },
-      locale: "he",
-      categories: { input: true, failure: true, completion: false },
+  const subscription = {
+    endpoint: "https://push.example/abc",
+    keys: { p256dh: "A".repeat(87), auth: "B".repeat(22) },
+  }
+  const preferences = {
+    locale: "he",
+    categories: { input: true, failure: true, completion: false },
+  }
+  const webPush = { subscription, ...preferences }
+  const TOKEN = "0f".repeat(32)
+  const apns = {
+    transport: "apns",
+    token: TOKEN,
+    environment: "sandbox",
+    ...preferences,
+  }
+
+  it.each([
+    ["Web Push naming no transport", PushRegistrationSchema, webPush, true],
+    [
+      "Web Push naming its transport",
+      PushRegistrationSchema,
+      { ...webPush, transport: "web-push" },
+      true,
+    ],
+    ["APNs", PushRegistrationSchema, apns, true],
+    [
+      "an unknown locale",
+      PushRegistrationSchema,
+      { ...webPush, locale: "fr" },
+      false,
+    ],
+    [
+      "an unknown transport",
+      PushRegistrationSchema,
+      { ...webPush, transport: "fcm" },
+      false,
+    ],
+    [
+      "an APNs token that is not hex",
+      PushRegistrationSchema,
+      { ...apns, token: "0g".repeat(32) },
+      false,
+    ],
+    [
+      "an APNs token under 32 bytes",
+      PushRegistrationSchema,
+      { ...apns, token: "0f".repeat(31) },
+      false,
+    ],
+    [
+      "an APNs token past 100 bytes",
+      PushRegistrationSchema,
+      { ...apns, token: "0f".repeat(101) },
+      false,
+    ],
+    [
+      "an unknown APNs environment",
+      PushRegistrationSchema,
+      { ...apns, environment: "development" },
+      false,
+    ],
+    [
+      "a Web Push subscription smuggled into APNs",
+      PushRegistrationSchema,
+      { ...apns, subscription },
+      false,
+    ],
+    // The topic and credentials are the gateway's configuration.
+    [
+      "an APNs topic",
+      PushRegistrationSchema,
+      { ...apns, topic: "com.example.app" },
+      false,
+    ],
+    [
+      "a Web Push removal naming no transport",
+      PushUnregistrationSchema,
+      { endpoint: subscription.endpoint },
+      true,
+    ],
+    [
+      "an APNs removal",
+      PushUnregistrationSchema,
+      { transport: "apns", token: TOKEN },
+      true,
+    ],
+    [
+      "an APNs removal by endpoint",
+      PushUnregistrationSchema,
+      { transport: "apns", endpoint: subscription.endpoint },
+      false,
+    ],
+  ] as const)(
+    "accepts a device by its transport's own fields: %s",
+    (_case, schema, body, valid) => {
+      expect(schema.safeParse(body).success).toBe(valid)
     }
-    expect(PushRegistrationSchema.safeParse(registration).success).toBe(true)
+  )
+
+  it("keeps an APNs token lowercase, as the device's one key", () => {
     expect(
-      PushRegistrationSchema.safeParse({ ...registration, locale: "fr" })
-        .success
-    ).toBe(false)
+      PushRegistrationSchema.parse({ ...apns, token: TOKEN.toUpperCase() })
+    ).toMatchObject({ token: TOKEN })
   })
 })

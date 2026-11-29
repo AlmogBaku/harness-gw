@@ -3,9 +3,10 @@ import { z } from "zod"
 import { HGW_REQUEST_TEXT_MAX, IdentifierSchema } from "./acp"
 
 /**
- * Web Push contract shared by the browser, the service worker, and the gateway.
- * One message is about one Session. It always carries the category, the Agent
- * and Session ids, when the Session's newest event happened, and the device
+ * Push contract shared by the browser, the service worker, and the gateway. A
+ * device registers through one transport, Web Push or APNs. One Web Push
+ * message is about one Session. It always carries the category, the Agent and
+ * Session ids, when the Session's newest event happened, and the device
  * locale. A device whose registration is under 30 days old may also get the
  * Agent's name, the Session's title, and a preview of what is asked: each one
  * line, cut to its `PUSH_TEXT_LIMITS` entry, with credentials masked. Every
@@ -104,26 +105,72 @@ export const PushSubscriptionJsonSchema = z.strictObject({
 })
 export type PushSubscriptionJson = z.infer<typeof PushSubscriptionJsonSchema>
 
-/** `GET /push` */
+/** Present, and `true`, only where the deployment also sends through APNs. */
+const apnsAvailability = { apns: z.literal(true).optional() }
+
+/**
+ * `GET /push`: `status` and `publicKey` are Web Push's, and `apns` says
+ * whether a device may register through APNs.
+ */
 export const PushInfoSchema = z.discriminatedUnion("status", [
-  z.strictObject({ status: z.literal("not-configured") }),
+  z.strictObject({ status: z.literal("not-configured"), ...apnsAvailability }),
   z.strictObject({
     status: z.literal("available"),
     publicKey: Base64UrlSchema.length(87),
+    ...apnsAvailability,
   }),
 ])
 export type PushInfo = z.infer<typeof PushInfoSchema>
 
-/** `PUT /push/subscriptions` */
-export const PushRegistrationSchema = z.strictObject({
-  subscription: PushSubscriptionJsonSchema,
+/** What a device asks to be told, whatever its transport. */
+const devicePreferences = {
   locale: PushLocaleSchema,
   categories: PushCategoriesSchema,
+}
+
+/** A browser's registration; one that names no `transport` is this one. */
+export const WebPushRegistrationSchema = z.strictObject({
+  transport: z.literal("web-push").optional(),
+  subscription: PushSubscriptionJsonSchema,
+  ...devicePreferences,
 })
+export type WebPushRegistration = z.infer<typeof WebPushRegistrationSchema>
+
+/** An APNs device token: 32 to 100 bytes as hex, in either case, kept lowercase. */
+export const ApnsDeviceTokenSchema = z
+  .string()
+  .regex(/^(?:[0-9a-f]{2}){32,100}$/iu)
+  .toLowerCase()
+
+/**
+ * A device's APNs registration: its token, and the APNs environment that
+ * issued it. The topic and the credentials the gateway sends with are its own
+ * configuration, never a device's.
+ */
+export const ApnsRegistrationSchema = z.strictObject({
+  transport: z.literal("apns"),
+  token: ApnsDeviceTokenSchema,
+  environment: z.enum(["sandbox", "production"]),
+  ...devicePreferences,
+})
+export type ApnsRegistration = z.infer<typeof ApnsRegistrationSchema>
+
+/** `PUT /push/subscriptions`: one device, by its transport. */
+export const PushRegistrationSchema = z.discriminatedUnion("transport", [
+  WebPushRegistrationSchema,
+  ApnsRegistrationSchema,
+])
 export type PushRegistration = z.infer<typeof PushRegistrationSchema>
 
-/** `DELETE /push/subscriptions` */
-export const PushUnregistrationSchema = z.strictObject({
-  endpoint: z.string().max(2_048),
-})
+/** `DELETE /push/subscriptions`: one device, by its transport's own key. */
+export const PushUnregistrationSchema = z.discriminatedUnion("transport", [
+  z.strictObject({
+    transport: z.literal("web-push").optional(),
+    endpoint: z.string().max(2_048),
+  }),
+  z.strictObject({
+    transport: z.literal("apns"),
+    token: ApnsDeviceTokenSchema,
+  }),
+])
 export type PushUnregistration = z.infer<typeof PushUnregistrationSchema>
