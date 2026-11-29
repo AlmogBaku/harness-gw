@@ -1309,7 +1309,9 @@ preference change travels.
 - **Removal** (`DELETE /push/subscriptions`, `PushUnregistrationSchema`) names
   the device by its transport's own key: `{endpoint}` for Web Push, again with
   `transport` left out or `"web-push"`, and `{transport: "apns", token}` for
-  APNs.
+  APNs. The SDK client's `deletePushSubscription(endpoint: string)` became
+  `deletePushSubscription(device)`, which takes this removal: a caller from
+  0.17.0 passes `{ endpoint }`.
 
 A deployment sends through the transports its configuration names (see
 `push` in [configuration](configuration.md#push)), and `GET /push` says which.
@@ -1457,8 +1459,9 @@ texts as their arguments, and the app ships the strings:
   private scalar as the key material, so a newer notification about a Session
   replaces the older one on the device. The provider token is an ES256 JWT,
   header `{alg, kid}` and claims `{iss, iat}`, reused for 50 minutes; a `403`
-  for `ExpiredProviderToken` or `InvalidProviderToken` drops it, so the next
-  send signs a new one. Nothing is retried.
+  for `ExpiredProviderToken` drops it, so the next send signs a new one.
+  `InvalidProviderToken` keeps it: a token signed again with the same key
+  would fail the same way. Nothing is retried.
 - **Gone.** A `410`, or a `400` for `BadDeviceToken`, removes that one device.
   Nothing else removes one.
 - **Failures.** A reason that faults the configuration rather than the device

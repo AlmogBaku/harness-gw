@@ -1,5 +1,5 @@
 import type { KeyObject } from "node:crypto"
-import { connect, constants, type ClientHttp2Session } from "node:http2"
+import { connect, type ClientHttp2Session } from "node:http2"
 import { SignJWT } from "jose"
 
 import type { Logger } from "../../lifecycle"
@@ -54,12 +54,6 @@ const CONFIGURATION_REASONS = new Set([
   "InvalidProviderToken",
 ])
 
-/** The reasons that refuse the provider token, so the next send signs anew. */
-const PROVIDER_TOKEN_REASONS = new Set([
-  "ExpiredProviderToken",
-  "InvalidProviderToken",
-])
-
 /** Apple's reasons are one word; any other answer is not logged. */
 const REASON = /^[A-Za-z]{1,64}$/u
 
@@ -108,7 +102,7 @@ export type ApnsSenderOptions = {
 /**
  * Sends one notification to one APNs device, at the host its registration's
  * environment names, under one provider token reused for 50 minutes or until
- * APNs refuses it. Its collapse id is the keyed Session topic the Web Push
+ * APNs reports it expired. Its collapse id is the keyed Session topic the Web Push
  * sender derives, from this key's private scalar, so a newer notification
  * about a Session replaces the older one. Every failure is a result rather
  * than a throw. A refusal is logged with its status and Apple's reason, one
@@ -181,7 +175,10 @@ export function createApnsSender({
       if (status === 200) return { result: "sent" }
       const reason = reasonOf(response.body)
       if (isGone(status, reason)) return { result: "gone", status }
-      if (status === 403 && reason && PROVIDER_TOKEN_REASONS.has(reason))
+      // An expired token is signed anew by the next send. One APNs cannot
+      // verify would fail the same way re-signed, so it stays a fault of the
+      // configuration, and renewing it would only near Apple's refresh limit.
+      if (status === 403 && reason === "ExpiredProviderToken")
         providerToken = undefined
       if (reason && CONFIGURATION_REASONS.has(reason))
         logger?.error({ reason }, "push.apns.misconfigured")
@@ -200,36 +197,43 @@ const MAX_ANSWER_BYTES = 4_096
 /**
  * APNs over `node:http2`: Bun's `fetch` offers no HTTP/2, and APNs speaks
  * nothing else. One connection per origin is opened on first use and kept, as
- * Apple asks; one that closes or fails is opened again by the next request.
- * The connections never hold the process open.
+ * Apple asks; one that closes, fails, or leaves a request unanswered for
+ * `timeoutMs` is dropped, and the next request opens another. The
+ * connections never hold the process open.
  */
-export function createHttp2Transport(): ApnsTransport {
+export function createHttp2Transport({
+  timeoutMs = REQUEST_TIMEOUT_MS,
+}: { timeoutMs?: number } = {}): ApnsTransport {
   const sessions = new Map<string, ClientHttp2Session>()
+  const forget = (origin: string, session: ClientHttp2Session) => {
+    if (sessions.get(origin) === session) sessions.delete(origin)
+  }
   const sessionFor = (origin: string) => {
     const open = sessions.get(origin)
     if (open && !open.closed && !open.destroyed) return open
     const session = connect(origin)
     session.unref()
-    const forget = () => {
-      if (sessions.get(origin) === session) sessions.delete(origin)
-    }
-    session.on("close", forget)
-    session.on("goaway", forget)
-    // Its pending requests fail on their own; this only forgets the connection.
-    session.on("error", forget)
+    // A closing or failed connection is forgotten, so the next request opens
+    // another; its pending requests fail on their own.
+    for (const event of ["close", "goaway", "error"])
+      session.on(event, () => forget(origin, session))
     sessions.set(origin, session)
     return session
   }
   return ({ origin, path, headers, body }) =>
     new Promise((resolve, reject) => {
-      const stream = sessionFor(origin).request({
+      const session = sessionFor(origin)
+      const stream = session.request({
         ":method": "POST",
         ":path": path,
         ...headers,
       })
-      stream.setTimeout(REQUEST_TIMEOUT_MS, () =>
-        stream.close(constants.NGHTTP2_CANCEL)
-      )
+      // A connection that stopped answering would hold every later request
+      // too, so the whole connection goes, and the next request opens anew.
+      stream.setTimeout(timeoutMs, () => {
+        forget(origin, session)
+        session.destroy()
+      })
       let status: number | undefined
       const chunks: Buffer[] = []
       let size = 0

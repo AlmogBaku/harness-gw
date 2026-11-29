@@ -197,9 +197,8 @@ describe("push routes", () => {
     ],
     ["an unknown field", { ...registration(), title: "leak" }],
     ["an unknown locale", { ...registration(), locale: "fr" }],
+    // The schema's own table covers the rest; the route applies it to APNs too.
     ["an APNs token that is not hex", { ...APNS, token: "zz".repeat(32) }],
-    ["an unknown APNs environment", { ...APNS, environment: "staging" }],
-    ["an APNs topic", { ...APNS, topic: "com.example.other" }],
   ])("refuses a registration with %s", async (_label, body) => {
     const test = await harness({ transports: { webPush: true, apns: true } })
 

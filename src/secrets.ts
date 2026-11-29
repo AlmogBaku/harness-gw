@@ -42,32 +42,57 @@ export async function readSecretKeyFile(path: string): Promise<Uint8Array> {
   }
 }
 
+/** One P-256 private key, and every spelling of it a log could carry. */
+export type P256KeyFile = { key: KeyObject; forms: readonly string[] }
+
+/**
+ * A base64 run this short could be ordinary text, so it is masked only as
+ * part of a longer form; a PEM's last line is the public key's tail.
+ */
+const MIN_FORM_LENGTH = 8
+
+/**
+ * Base64 `body` as one line and as the lines `lines` splits it into, each
+ * long enough to mask.
+ */
+const base64Forms = (body: string, lines: readonly string[]) =>
+  [body, ...lines].filter((form) => form.length >= MIN_FORM_LENGTH)
+
 /**
  * One P-256 private key in a PEM file, such as Apple's `.p8` token-signing
  * key: the one secret file that spans lines. The error names the file only.
+ * Its spellings are the file's own body, which Apple's encoding of the curve
+ * makes differ from what the key exports, the key's PKCS#8 export in the same
+ * two shapes, and its private scalar as a JWK writes it; the PEM text itself
+ * is not kept.
  */
-export async function readSecretP256KeyFile(path: string): Promise<KeyObject> {
+export async function readSecretP256KeyFile(
+  path: string
+): Promise<P256KeyFile> {
   const pem = await readSecretText(path)
+  let key: KeyObject
   try {
-    const key = createPrivateKey({ key: pem, format: "pem" })
+    key = createPrivateKey({ key: pem, format: "pem" })
     if (
       key.asymmetricKeyType !== "ec" ||
       key.asymmetricKeyDetails?.namedCurve !== "prime256v1"
     )
       throw new Error()
-    return key
   } catch {
     throw new Error(`Invalid secret key file: ${path}`)
   }
-}
-
-/**
- * Every spelling of `key` a log could carry: its PKCS#8 DER as one base64
- * line and as the PEM's lines, and its private scalar as a JWK writes it.
- */
-export function p256KeyForms(key: KeyObject): string[] {
+  const fileLines = pem
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("-----"))
   const der = key.export({ type: "pkcs8", format: "der" }).toString("base64")
-  const pemLines = der.match(/.{1,64}/gu) ?? []
   const { d } = key.export({ format: "jwk" })
-  return [der, ...pemLines, ...(d ? [d] : [])]
+  return {
+    key,
+    forms: [
+      ...base64Forms(fileLines.join(""), fileLines),
+      ...base64Forms(der, der.match(/.{1,64}/gu) ?? []),
+      ...(d ? [d] : []),
+    ],
+  }
 }

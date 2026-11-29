@@ -45,11 +45,15 @@ export function apnsPayload({
   requestText,
   requestMore,
 }: PushMessage): ApnsPayload {
-  const names = [agentName, sessionTitle].filter((name) => name !== undefined)
-  const shape =
-    [agentName && "agent", sessionTitle && "session"]
-      .filter(Boolean)
-      .join("-") || "none"
+  // One test decides both the key's names and the arguments they stand for.
+  const present = (
+    [
+      ["agent", agentName],
+      ["session", sessionTitle],
+    ] as const
+  ).flatMap(([part, name]) => (name === undefined ? [] : [{ part, name }]))
+  const names = present.map(({ name }) => name)
+  const shape = present.map(({ part }) => part).join("-") || "none"
   const request =
     requestText === undefined
       ? []

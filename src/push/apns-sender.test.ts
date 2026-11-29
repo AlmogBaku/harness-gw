@@ -1,14 +1,21 @@
 // @vitest-environment node
 
 import { createPublicKey, generateKeyPairSync } from "node:crypto"
+import {
+  createServer,
+  type ServerHttp2Session,
+  type ServerHttp2Stream,
+} from "node:http2"
+import type { AddressInfo } from "node:net"
 import { decodeProtectedHeader, jwtVerify } from "jose"
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it, onTestFinished, vi } from "vitest"
 
 import { captureLogs } from "../../test/support/log-capture"
 import type { PushMessage } from "../../protocol/push"
 import { apnsBody } from "./apns-payload"
 import {
   createApnsSender,
+  createHttp2Transport,
   PROVIDER_TOKEN_REUSE_MS,
   type ApnsResponse,
   type ApnsSenderOptions,
@@ -231,19 +238,23 @@ describe("APNs sender", () => {
     }
   )
 
-  it.each(["ExpiredProviderToken", "InvalidProviderToken"])(
-    "signs a fresh provider token for the send after APNs refuses one as %s, without retrying",
-    async (reason) => {
+  it.each([
+    ["ExpiredProviderToken", true],
+    // Signed again with the same key, it would fail the same way.
+    ["InvalidProviderToken", false],
+  ] as const)(
+    "after a 403 for %s, signs a new provider token for the next send: %s; never retries",
+    async (reason, renewed) => {
       const answers = [answer(403, reason), { status: 200, body: "" }]
       const test = sender(async () => answers.shift() ?? answer(200, ""))
 
       for (let send = 0; send < 3; send += 1)
         await test.sender.send(DEVICE, MESSAGE, "high")
 
-      const [refused, fresh, reused] = test.bearers()
+      const [refused, next, after] = test.bearers()
       expect(test.transport).toHaveBeenCalledTimes(3)
-      expect(fresh).not.toBe(refused)
-      expect(reused).toBe(fresh)
+      expect(next !== refused).toBe(renewed)
+      expect(after).toBe(next)
     }
   )
 
@@ -296,5 +307,43 @@ describe("APNs sender", () => {
     expect(logged).not.toContain(TOKEN.slice(-8))
     for (const bearer of test.bearers())
       for (const part of bearer!.split(".")) expect(logged).not.toContain(part)
+  })
+})
+
+describe("APNs HTTP/2 transport", () => {
+  it("drops a connection that leaves a request unanswered, and opens a new one for the next", async () => {
+    // A cleartext HTTP/2 server on loopback: the first request it hears is
+    // never answered, every later one is.
+    const server = createServer()
+    const sessions: ServerHttp2Session[] = []
+    server.on("session", (session) => sessions.push(session))
+    let streams = 0
+    server.on("stream", (stream: ServerHttp2Stream) => {
+      streams += 1
+      if (streams > 1) stream.respond({ ":status": 200 }, { endStream: true })
+    })
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const session of sessions) session.destroy()
+          server.close(() => resolve())
+        })
+    )
+    const { port } = server.address() as AddressInfo
+    const transport = createHttp2Transport({ timeoutMs: 20 })
+    const request = {
+      origin: `http://127.0.0.1:${port}`,
+      path: `/3/device/${TOKEN}`,
+      headers: {},
+      body: "{}",
+    }
+
+    await expect(transport(request)).rejects.toThrow()
+    await expect(transport(request)).resolves.toEqual({ status: 200, body: "" })
+    await expect(transport(request)).resolves.toEqual({ status: 200, body: "" })
+
+    // The silent connection was dropped; the new one is kept.
+    expect(sessions).toHaveLength(2)
   })
 })

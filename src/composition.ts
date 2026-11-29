@@ -43,7 +43,6 @@ import type { OriginPolicy } from "./origins"
 import { CredentialValues } from "./redaction"
 import { appFileSettings, type AppFileOptions } from "./routes/app-files"
 import {
-  p256KeyForms,
   readSecretFile,
   readSecretKeyFile,
   readSecretP256KeyFile,
@@ -238,7 +237,7 @@ export async function checkConfiguredSecrets(input: unknown) {
   const readers: SecretReaders = {
     secret: readSecretFile,
     key: readSecretKeyFile,
-    p256Key: readSecretP256KeyFile,
+    p256Key: async (path) => (await readSecretP256KeyFile(path)).key,
   }
   await Promise.all([
     readMcpServerOverrides(config.mcpApps, readers),
@@ -267,13 +266,18 @@ export async function createConfiguredGateway(
   const clock =
     dependencies.clock === undefined ? {} : { now: dependencies.clock }
   const { credentials } = dependencies
+  // Masked by every spelling, the file's own included, then only the key kept.
+  const readP256Key = credentials.register(
+    readSecretP256KeyFile,
+    ({ forms }) => forms
+  )
   const readers: SecretReaders = {
     secret: credentials.register(readSecretFile, (value) => [value]),
     // A key file holds the key's base64url spelling, which is what could leak.
     key: credentials.register(readSecretKeyFile, (key) => [
       Buffer.from(key).toString("base64url"),
     ]),
-    p256Key: credentials.register(readSecretP256KeyFile, p256KeyForms),
+    p256Key: async (path) => (await readP256Key(path)).key,
   }
   const mcpServerOverrides = await readMcpServerOverrides(
     config.mcpApps,

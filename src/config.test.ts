@@ -383,7 +383,7 @@ describe("gateway configuration and secret boundary", () => {
         .toString()
     const p256 = await write("p256.p8", pem("prime256v1"))
 
-    const key = await readSecretP256KeyFile(p256)
+    const { key } = await readSecretP256KeyFile(p256)
 
     expect(key.asymmetricKeyDetails?.namedCurve).toBe("prime256v1")
     for (const [name, contents] of [
