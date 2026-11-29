@@ -9,14 +9,17 @@ import {
   COALESCE_WINDOW_MS,
   PRESENCE_CLOSED_GRACE_MS,
   PRESENCE_GRACE_MS,
+  type PushUnregistration,
 } from "../../protocol/push"
 import type { ExecutionEvent } from "../core/events"
 import type { RuntimeInstance } from "../core/runtime"
 import { createSessionRows, type SessionRow } from "../core/session-rows"
 import { createAgentFacts } from "./agent-facts"
-import { createPushDispatcher } from "./dispatcher"
+import type { ApnsTarget } from "./apns-sender"
+import { createPushDispatcher, type PushSenders } from "./dispatcher"
 import { createPresenceRegistry } from "./presence"
 import {
+  deviceOf,
   openPushRegistrations,
   type PushRegistrations,
   type StoredRegistration,
@@ -36,10 +39,13 @@ const iso = (ms: number) => new Date(ms).toISOString()
 /** Lets every pending continuation run, so a push not sent is one never sent. */
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
 
+/** A stored Web Push device. */
+type WebPushDevice = Extract<StoredRegistration, { subscription: unknown }>
+
 function device(
   suffix: string,
-  overrides: Partial<StoredRegistration> = {}
-): StoredRegistration {
+  overrides: Partial<WebPushDevice> = {}
+): WebPushDevice {
   return {
     subscription: {
       endpoint: `https://push.example/${suffix}`,
@@ -49,6 +55,20 @@ function device(
     categories: { input: true, failure: true, completion: true },
     createdAt: new Date(START).toISOString(),
     ...overrides,
+  }
+}
+
+/** A stored APNs device whose synthetic token ends in `digit`. */
+function apnsDevice(
+  digit: number
+): Extract<StoredRegistration, { transport: "apns" }> {
+  return {
+    transport: "apns",
+    token: `${"0f".repeat(31)}0${digit}`,
+    environment: "production",
+    locale: "en",
+    categories: { input: true, failure: true, completion: true },
+    createdAt: new Date(START).toISOString(),
   }
 }
 
@@ -139,6 +159,8 @@ type HarnessOptions = {
   devices?: StoredRegistration[]
   rows?: SessionRow[]
   send?: (target: unknown) => Promise<PushSendResult>
+  /** The one transport this deployment sends through; both by default. */
+  only?: keyof PushSenders
   /** Where Agent facts come from; none means every push goes, unnamed. */
   catalog?: { agents: () => Promise<AgentCatalogResponse> }
   registrations?: PushRegistrations
@@ -170,19 +192,23 @@ function harness(options: HarnessOptions = {}) {
   const registrations: PushRegistrations = options.registrations ?? {
     list: vi.fn(() => [...stored]),
     put: vi.fn(async () => undefined),
-    remove: vi.fn(async (_principalId: string, endpoint: string) => {
+    remove: vi.fn(async (_principalId: string, removed: PushUnregistration) => {
       const index = stored.findIndex(
-        (entry) => entry.subscription.endpoint === endpoint
+        (entry) => JSON.stringify(deviceOf(entry)) === JSON.stringify(removed)
       )
       if (index !== -1) stored.splice(index, 1)
     }),
     prune: vi.fn(async () => undefined),
   }
 
-  const send = vi.fn<PushSender["send"]>(
-    options.send ?? (async () => ({ result: "sent" }) as PushSendResult)
-  )
-  const sender: PushSender = { send }
+  const sent = async () => ({ result: "sent" }) as PushSendResult
+  /** The Web Push sender's sends. */
+  const send = vi.fn<PushSender["send"]>(options.send ?? sent)
+  const apnsSend = vi.fn<PushSender<ApnsTarget>["send"]>(options.send ?? sent)
+  const senders: PushSenders = {
+    ...(options.only === "apns" ? {} : { webPush: { send } }),
+    ...(options.only === "webPush" ? {} : { apns: { send: apnsSend } }),
+  }
   const presence = createPresenceRegistry({ now: clock.now })
   const logs = captureLogs()
   const agentUpdated = new Set<(agent: AgentCatalogEntry) => void>()
@@ -192,7 +218,7 @@ function harness(options: HarnessOptions = {}) {
     sessionRows,
     registrations,
     presence,
-    sender,
+    senders,
     principalOf: () => OPERATOR,
     ...(options.catalog
       ? {
@@ -228,6 +254,7 @@ function harness(options: HarnessOptions = {}) {
     rows: sessionRows,
     registrations,
     send,
+    apnsSend,
     logs,
     unsubscribe,
     stored,
@@ -822,9 +849,7 @@ describe("push dispatcher", () => {
     const test = harness({
       devices: [device("device-1"), device("device-2")],
       send: async (target) =>
-        (target as StoredRegistration).subscription.endpoint.endsWith(
-          "device-2"
-        )
+        (target as WebPushDevice).subscription.endpoint.endsWith("device-2")
           ? { result: "gone", status: 410 }
           : { result: "sent" },
     })
@@ -833,14 +858,13 @@ describe("push dispatcher", () => {
     test.clock.advance(COALESCE_WINDOW_MS.failure)
 
     await vi.waitFor(() =>
-      expect(test.registrations.remove).toHaveBeenCalledWith(
-        OPERATOR,
-        "https://push.example/device-2"
-      )
+      expect(test.registrations.remove).toHaveBeenCalledWith(OPERATOR, {
+        endpoint: "https://push.example/device-2",
+      })
     )
-    expect(
-      test.stored.map(({ subscription }) => subscription.endpoint)
-    ).toEqual(["https://push.example/device-1"])
+    expect(test.stored.map(deviceOf)).toEqual([
+      { endpoint: "https://push.example/device-1" },
+    ])
     expect(lines(test.logs)).toEqual([
       {
         event: "push.dispatched",
@@ -853,6 +877,66 @@ describe("push dispatcher", () => {
         statuses: { "410": 1 },
       },
     ])
+  })
+
+  it("sends each device through its own transport, the same message, and skips one whose transport is not configured", async () => {
+    const devices = [device("device-1"), apnsDevice(1)]
+    const both = harness({ devices, rows: [row()] })
+
+    both.publish(asked(["Approve the draft?"]))
+    both.clock.advance(COALESCE_WINDOW_MS.input)
+
+    await vi.waitFor(() => expect(both.apnsSend).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(both.send).toHaveBeenCalledOnce())
+    expect(both.send.mock.calls[0]?.[0]).toBe(devices[0])
+    expect(both.apnsSend.mock.calls[0]?.[0]).toBe(devices[1])
+    expect(both.apnsSend.mock.calls[0]?.[1]).toEqual(
+      both.send.mock.calls[0]?.[1]
+    )
+
+    for (const only of ["webPush", "apns"] as const) {
+      const one = harness({ devices, only })
+      one.publish(occurred("turn-failed"))
+      one.clock.advance(COALESCE_WINDOW_MS.failure)
+      const reached = only === "webPush" ? one.send : one.apnsSend
+      const skipped = only === "webPush" ? one.apnsSend : one.send
+      await vi.waitFor(() => expect(reached).toHaveBeenCalledOnce())
+      await flush()
+      expect(skipped).not.toHaveBeenCalled()
+      expect(lines(one.logs)).toEqual([
+        expect.objectContaining({ event: "push.dispatched", devices: 1 }),
+      ])
+      expect(one.stored).toEqual(devices)
+    }
+  })
+
+  it("forgets only the APNs device APNs reports gone, and keeps one that merely failed", async () => {
+    const gone = apnsDevice(1)
+    const refused = apnsDevice(2)
+    const test = harness({
+      devices: [device("device-1"), gone, refused],
+      send: async (target) =>
+        (target as ApnsTarget).token === gone.token
+          ? { result: "gone", status: 410 }
+          : (target as ApnsTarget).token === refused.token
+            ? { result: "failed", status: 429 }
+            : { result: "sent" },
+    })
+
+    test.publish(occurred("turn-failed"))
+    test.clock.advance(COALESCE_WINDOW_MS.failure)
+
+    await vi.waitFor(() =>
+      expect(lines(test.logs)).toEqual([
+        expect.objectContaining({ sent: 1, gone: 1, failed: 1 }),
+      ])
+    )
+    expect(test.registrations.remove).toHaveBeenCalledOnce()
+    expect(test.registrations.remove).toHaveBeenCalledWith(OPERATOR, {
+      transport: "apns",
+      token: gone.token,
+    })
+    expect(test.stored).toEqual([device("device-1"), refused])
   })
 
   it("writes lines that name no device, no Session, and nothing a push tells", async () => {

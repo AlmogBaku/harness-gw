@@ -1311,8 +1311,11 @@ preference change travels.
   `transport` left out or `"web-push"`, and `{transport: "apns", token}` for
   APNs.
 
-The gateway sends through Web Push alone for now. It refuses an APNs
-registration or removal with 400 and the code `unsupported`.
+A deployment sends through the transports its configuration names (see
+`push` in [configuration](configuration.md#push)), and `GET /push` says which.
+It refuses a registration or removal naming any other with 400 and the code
+`unsupported`. Both transports share one device limit per principal, 32, and
+the same 90-day expiry.
 
 ### Web Push payload
 
@@ -1368,6 +1371,94 @@ category, which named no Session when it counted several.
   push service can collapse a Session's undelivered messages into the newest
   without learning which Session it is. A Session is not sent a message
   whose newest event is no newer than one it was already sent.
+
+### APNs payload
+
+An APNs device is sent the same notifications a Web Push device is: the same
+windows, the same suppression, and the same fields by the same rules (fresh
+devices, quiet Agents, masking), built as one `PushMessage` per device and then
+carried as APNs carries it (`src/push/apns-payload.ts`). The gateway writes no
+words. It names a title and a body by localization key, with the message's own
+texts as their arguments, and the app ships the strings:
+
+```json
+{
+  "aps": {
+    "alert": {
+      "title-loc-key": "push.input.title.agent-session",
+      "title-loc-args": ["Researcher", "Quarterly notes"],
+      "loc-key": "push.input.body.agent-session.request-more",
+      "loc-args": ["Researcher", "Quarterly notes", "Approve the draft?", "2"]
+    },
+    "sound": "default",
+    "thread-id": "session-1"
+  },
+  "category": "input",
+  "agentId": "researcher",
+  "sessionId": "session-1",
+  "occurredAt": "2026-09-20T10:00:00.000Z"
+}
+```
+
+- **Top level.** `category`, `agentId`, `sessionId` and `occurredAt` are
+  strings at the top level, never nested, so an app that forwards only
+  top-level strings on a tap can open the Session. `thread-id` groups a
+  Session's notifications. The device's `locale` does not travel: the device
+  picks the strings in its own language.
+- **Keys.** A key names the category and which texts the message carries, so
+  each arrangement has a string of its own. `<category>` is `input`,
+  `failure` or `completion`; `<names>` is `none`, `agent` (`agentName`),
+  `session` (`sessionTitle`) or `agent-session` (both). A device registered
+  more than 30 days ago is told no names, so it gets `none`.
+
+  | Key                                       | Arguments, in order                                         |
+  | ----------------------------------------- | ----------------------------------------------------------- |
+  | `push.<category>.title.<names>`           | the names present: `agentName`, then `sessionTitle`         |
+  | `push.<category>.body.<names>`            | the names present, as the title has them                    |
+  | `push.input.body.<names>.request`         | the names present, then `requestText`                       |
+  | `push.input.body.<names>.request-more`    | the names present, `requestText`, then `requestMore`, the number of questions after the one previewed, as a string |
+
+  A request preview travels on `input` alone, so the full list is 32 keys:
+
+  ```text
+  push.input.title.none                  push.input.body.none
+  push.input.title.agent                 push.input.body.agent
+  push.input.title.session               push.input.body.session
+  push.input.title.agent-session         push.input.body.agent-session
+                                         push.input.body.none.request
+                                         push.input.body.agent.request
+                                         push.input.body.session.request
+                                         push.input.body.agent-session.request
+                                         push.input.body.none.request-more
+                                         push.input.body.agent.request-more
+                                         push.input.body.session.request-more
+                                         push.input.body.agent-session.request-more
+  push.failure.title.none                push.failure.body.none
+  push.failure.title.agent               push.failure.body.agent
+  push.failure.title.session             push.failure.body.session
+  push.failure.title.agent-session       push.failure.body.agent-session
+  push.completion.title.none             push.completion.body.none
+  push.completion.title.agent            push.completion.body.agent
+  push.completion.title.session          push.completion.body.session
+  push.completion.title.agent-session    push.completion.body.agent-session
+  ```
+
+- **Size.** APNs takes at most 4096 bytes. Every text is already cut to its
+  `PUSH_TEXT_LIMITS` entry, which fits; a payload past the limit all the same
+  drops what a Web Push message drops, in the same order: the request preview
+  first, then the Session's title, then the Agent's name. The ids always
+  travel.
+- **Request.** `POST /3/device/<token>` on `api.sandbox.push.apple.com` or
+  `api.push.apple.com`, chosen by the registration's `environment` alone, over
+  HTTP/2, with `apns-push-type: alert`, the configured `apns-topic`,
+  `apns-priority` `10` for input and failures and `5` for a finished turn, and
+  `apns-expiration` one hour on. The provider token is an ES256 JWT, header
+  `{alg, kid}` and claims `{iss, iat}`, reused for 50 minutes.
+- **Gone.** A `410`, or a `400` whose reason is `BadDeviceToken`,
+  `Unregistered` or `DeviceTokenNotForTopic`, removes that one device. Any
+  other answer is logged as `push.apns.failed` with its status and Apple's
+  reason, a transport failure with its code alone, and the device stays. No
+  line names the device token or the provider token.
 
 ## Client modules
 

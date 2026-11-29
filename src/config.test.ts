@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto"
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -10,7 +11,11 @@ import {
   listenerOrigins,
   parseGatewayConfig,
 } from "./config"
-import { readSecretFile, readSecretKeyFile } from "./secrets"
+import {
+  readSecretFile,
+  readSecretKeyFile,
+  readSecretP256KeyFile,
+} from "./secrets"
 import { appFileSettings } from "./routes/app-files"
 
 const temporaryDirectories: string[] = []
@@ -56,6 +61,16 @@ function validPush() {
       subject: "mailto:ops@example.com",
       privateKeyFile: "/run/secrets/vapid-private-key",
     },
+  }
+}
+
+/** An APNs block with synthetic Apple ids, paths only. */
+function validApns() {
+  return {
+    privateKeyFile: "/run/secrets/apns-key.p8",
+    keyId: "KEY0000001",
+    teamId: "TEAM000001",
+    topic: "com.example.app",
   }
 }
 
@@ -284,14 +299,18 @@ describe("gateway configuration and secret boundary", () => {
     ).toThrow("Invalid gateway configuration")
   })
 
-  it("accepts an optional push deployment, and a deployment without one", () => {
-    expect(
-      parseGatewayConfig({ ...validConfig(), push: validPush() }).push
-    ).toEqual(validPush())
+  it("accepts an optional push deployment through either transport or both, and a deployment without one", () => {
+    const { stateDir, vapid } = validPush()
+    for (const push of [
+      validPush(),
+      { stateDir, apns: validApns() },
+      { stateDir, vapid, apns: validApns() },
+    ])
+      expect(parseGatewayConfig({ ...validConfig(), push }).push).toEqual(push)
     expect(parseGatewayConfig(validConfig()).push).toBeUndefined()
   })
 
-  it("rejects push state outside an absolute path, an insecure subject, and configured key material", () => {
+  it("rejects push state outside an absolute path, an insecure subject, configured key material, and a malformed APNs identity", () => {
     for (const push of [
       { ...validPush(), stateDir: "var/lib/aos-ui/push" },
       {
@@ -308,6 +327,14 @@ describe("gateway configuration and secret boundary", () => {
       },
       { ...validPush(), publicKey: "A".repeat(87) },
       { ...validPush(), extra: true },
+      // Somewhere to keep devices, and no transport to reach them.
+      { stateDir: validPush().stateDir },
+      { ...validPush(), apns: { ...validApns(), privateKeyFile: "apns.p8" } },
+      { ...validPush(), apns: { ...validApns(), keyId: "key0000001" } },
+      { ...validPush(), apns: { ...validApns(), teamId: "TEAM00001" } },
+      { ...validPush(), apns: { ...validApns(), topic: "app" } },
+      { ...validPush(), apns: { ...validApns(), topic: "com.example\napp" } },
+      { ...validPush(), apns: { ...validApns(), privateKey: "-----BEGIN" } },
     ])
       expect(() => parseGatewayConfig({ ...validConfig(), push })).toThrow(
         "Invalid gateway configuration"
@@ -340,6 +367,35 @@ describe("gateway configuration and secret boundary", () => {
     await expect(readSecretFile(file)).rejects.toThrow(
       "Secret file permissions are too broad"
     )
+  })
+
+  it("reads one P-256 PEM key, as an APNs `.p8` holds it, and names only the file for any other", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "aos-secret-pem-"))
+    temporaryDirectories.push(directory)
+    const write = async (name: string, contents: string) => {
+      const file = join(directory, name)
+      await writeFile(file, contents, { mode: 0o600 })
+      return file
+    }
+    const pem = (curve: string) =>
+      generateKeyPairSync("ec", { namedCurve: curve })
+        .privateKey.export({ type: "pkcs8", format: "pem" })
+        .toString()
+    const p256 = await write("p256.p8", pem("prime256v1"))
+
+    const key = await readSecretP256KeyFile(p256)
+
+    expect(key.asymmetricKeyDetails?.namedCurve).toBe("prime256v1")
+    for (const [name, contents] of [
+      ["p384.p8", pem("secp384r1")],
+      ["text.p8", "not a key"],
+    ] as const) {
+      const file = await write(name, contents)
+      const refusal = await readSecretP256KeyFile(file).catch(
+        (error: Error) => error.message
+      )
+      expect(refusal).toBe(`Invalid secret key file: ${file}`)
+    }
   })
 
   it("decodes only canonical 32-byte base64url key files", async () => {

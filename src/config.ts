@@ -103,18 +103,40 @@ const VapidSubjectSchema = z
     }
   })
 
+/** An Apple key or team id: ten uppercase letters and digits. */
+const AppleIdSchema = z.string().regex(/^[A-Z0-9]{10}$/u)
+
 /**
- * Optional Web Push deployment: where subscriptions are kept, and the VAPID
- * identity they are signed with. The public key is derived from the private one
- * on startup rather than configured, so the two halves cannot disagree.
+ * Optional push deployment: where devices are kept, and at least one
+ * transport to reach them. Web Push signs with a VAPID identity whose public
+ * key is derived from the private one on startup rather than configured, so
+ * the two halves cannot disagree. APNs signs with an Apple token-signing key,
+ * a `.p8` file, for the one app `topic` names, its bundle id.
  */
-const PushSchema = z.strictObject({
-  stateDir: AbsoluteDirectorySchema,
-  vapid: z.strictObject({
-    subject: VapidSubjectSchema,
-    privateKeyFile: AbsoluteSecretFileSchema,
-  }),
-})
+const PushSchema = z
+  .strictObject({
+    stateDir: AbsoluteDirectorySchema,
+    vapid: z
+      .strictObject({
+        subject: VapidSubjectSchema,
+        privateKeyFile: AbsoluteSecretFileSchema,
+      })
+      .optional(),
+    apns: z
+      .strictObject({
+        privateKeyFile: AbsoluteSecretFileSchema,
+        keyId: AppleIdSchema,
+        teamId: AppleIdSchema,
+        topic: z
+          .string()
+          .max(155)
+          .regex(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/u),
+      })
+      .optional(),
+  })
+  .refine((push) => push.vapid !== undefined || push.apns !== undefined, {
+    message: "At least one of vapid or apns must be present",
+  })
 
 const ListenerSchema = z.union([
   z.strictObject({
@@ -410,6 +432,8 @@ export const GatewayConfigSchema = z
 export type GatewayConfig = z.infer<typeof GatewayConfigSchema>
 export type RuntimeConfig = GatewayConfig["runtime"]
 export type RuntimeLimits = GatewayConfig["limits"]
+export type PushConfig = NonNullable<GatewayConfig["push"]>
+export type ApnsConfig = NonNullable<PushConfig["apns"]>
 export type VoiceConfig = NonNullable<GatewayConfig["voice"]>
 export type McpAppsConfig = NonNullable<GatewayConfig["mcpApps"]>
 export type VoiceTranscriptionConfig = NonNullable<VoiceConfig["transcription"]>

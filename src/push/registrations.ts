@@ -12,14 +12,16 @@ import { z } from "zod"
 
 import type { Logger } from "../../lifecycle"
 import {
+  ApnsRegistrationSchema,
   WebPushRegistrationSchema,
-  type WebPushRegistration,
+  type PushRegistration,
+  type PushUnregistration,
 } from "../../protocol/push"
 
 /** Where the gateway keeps the operator's push devices, inside the state dir. */
 export const PUSH_REGISTRATIONS_FILE = "push-subscriptions.json"
 
-/** How many devices one principal may register at once. */
+/** How many devices one principal may register at once, of every transport. */
 const MAX_PER_PRINCIPAL = 32
 
 /**
@@ -28,11 +30,31 @@ const MAX_PER_PRINCIPAL = 32
  */
 export const REGISTRATION_STALE_MS = 90 * 86_400_000
 
-/** One stored device: what the browser sent, and when it was recorded. */
-export const StoredRegistrationSchema = WebPushRegistrationSchema.extend({
-  createdAt: z.iso.datetime(),
-})
+const recorded = { createdAt: z.iso.datetime() }
+
+/**
+ * One stored device: what it registered, by its transport, and when that was
+ * recorded. A device stored with no transport, as every one before APNs was,
+ * is a browser's.
+ */
+export const StoredRegistrationSchema = z.discriminatedUnion("transport", [
+  WebPushRegistrationSchema.extend(recorded),
+  ApnsRegistrationSchema.extend(recorded),
+])
 export type StoredRegistration = z.infer<typeof StoredRegistrationSchema>
+
+/** The key one device is stored under: its endpoint, or its token. */
+function deviceKey(device: PushRegistration | PushUnregistration) {
+  if (device.transport === "apns") return `apns ${device.token}`
+  return `web-push ${"endpoint" in device ? device.endpoint : device.subscription.endpoint}`
+}
+
+/** How a stored device is named for removal: its transport's own key. */
+export function deviceOf(device: StoredRegistration): PushUnregistration {
+  return device.transport === "apns"
+    ? { transport: "apns", token: device.token }
+    : { endpoint: device.subscription.endpoint }
+}
 
 const RegistrationFileSchema = z.strictObject({
   version: z.literal(1),
@@ -56,15 +78,16 @@ export type PushRegistrationsOptions = {
 }
 
 /**
- * The operator's push devices, in one owner-only JSON file. Reads are served
- * from memory, and every write replaces the whole file by writing a temporary
- * file and renaming it, so a reader never sees a half-written state.
+ * The operator's push devices, of every transport, in one owner-only JSON
+ * file. Reads are served from memory, and every write replaces the whole file
+ * by writing a temporary file and renaming it, so a reader never sees a
+ * half-written state.
  */
 export interface PushRegistrations {
   list(principalId: string): StoredRegistration[]
-  /** Replaces the device with the same endpoint; throws past the limit. */
-  put(principalId: string, registration: WebPushRegistration): Promise<void>
-  remove(principalId: string, endpoint: string): Promise<void>
+  /** Replaces the same device, by endpoint or token; throws past the limit. */
+  put(principalId: string, registration: PushRegistration): Promise<void>
+  remove(principalId: string, device: PushUnregistration): Promise<void>
   /** Removes every device stored more than `REGISTRATION_STALE_MS` ago. */
   prune(): Promise<void>
 }
@@ -174,10 +197,8 @@ export async function openPushRegistrations({
 
     async put(principalId, registration) {
       const devices = principals.get(principalId) ?? []
-      const index = devices.findIndex(
-        (device) =>
-          device.subscription.endpoint === registration.subscription.endpoint
-      )
+      const key = deviceKey(registration)
+      const index = devices.findIndex((device) => deviceKey(device) === key)
       if (index === -1 && devices.length >= maxPerPrincipal)
         throw new PushRegistrationLimitError()
       const device: StoredRegistration = {
@@ -190,12 +211,11 @@ export async function openPushRegistrations({
       await flush()
     },
 
-    async remove(principalId, endpoint) {
+    async remove(principalId, removed) {
       const devices = principals.get(principalId)
       if (!devices) return
-      const remaining = devices.filter(
-        (device) => device.subscription.endpoint !== endpoint
-      )
+      const key = deviceKey(removed)
+      const remaining = devices.filter((device) => deviceKey(device) !== key)
       if (remaining.length === devices.length) return
       if (remaining.length === 0) principals.delete(principalId)
       else principals.set(principalId, remaining)

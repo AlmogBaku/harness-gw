@@ -51,7 +51,7 @@ files named by the config; `serve` reads those at start.
 | `runtime`         | [Runtime](#runtime)   | —                             | The one native runtime this gateway fronts.                                                                                    |
 | `limits`          | [Limits](#limits)     | see below                     | Concurrency and queue limits.                                                                                                  |
 | `guest`           | [Guest](#guest)       | absent                        | Optional separate guest listener.                                                                                              |
-| `push`            | [Push](#push)         | absent                        | Optional Web Push delivery.                                                                                                    |
+| `push`            | [Push](#push)         | absent                        | Optional push delivery, through Web Push, APNs, or both.                                                                       |
 | `voice`           | [Voice](#voice)       | absent                        | Optional transcription and speech synthesis.                                                                                   |
 | `mcpApps`         | [McpApps](#mcpapps)   | absent                        | Optional MCP App file rules and fallback server config.                                                                        |
 | `log`             | `{ level }`           | `{ level: "info" }`           | Log level: `debug`, `info`, `warn`, or `error`.                                                                                |
@@ -129,14 +129,30 @@ a different origin and address from the operator listener.
 
 ### Push
 
-Optional Web Push delivery. All three environment variable overrides must be
-set together or not at all.
+Optional push delivery. `stateDir` and at least one of `vapid` (Web Push) or
+`apns` must be present; a transport's fields are set together or not at all.
+A deployment may send through either transport alone, or both.
 
-| Field                  | Type   | Description                                                                                |
-| ---------------------- | ------ | ------------------------------------------------------------------------------------------ |
-| `stateDir`             | path   | Absolute path to the directory where push subscriptions are stored.                        |
-| `vapid.subject`        | string | VAPID contact URI: a `mailto:` address or an `https:` URL.                                 |
-| `vapid.privateKeyFile` | path   | Absolute path to the VAPID private key file. The public key is derived from it at startup. |
+| Field                  | Type   | Description                                                                                                                       |
+| ---------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| `stateDir`             | path   | Absolute path to the directory where push devices of every transport are stored.                                                 |
+| `vapid.subject`        | string | VAPID contact URI: a `mailto:` address or an `https:` URL.                                                                        |
+| `vapid.privateKeyFile` | path   | Absolute path to the VAPID private key file. The public key is derived from it at startup.                                        |
+| `apns.privateKeyFile`  | path   | Absolute path to the APNs token-signing key, the `.p8` file Apple issues: a PKCS#8 PEM holding one P-256 key, owner-only.         |
+| `apns.keyId`           | string | That key's id: ten uppercase letters and digits.                                                                                  |
+| `apns.teamId`          | string | The Apple developer team id the key belongs to: ten uppercase letters and digits.                                                 |
+| `apns.topic`           | string | The app's bundle id, which every notification is for (e.g. `com.example.app`).                                                   |
+
+The gateway reads each key file once at startup and fails to start on one it
+cannot read; a key's contents never appear in configuration output, errors,
+or logs. A device registers with its own environment, `sandbox` or
+`production`, which alone picks the APNs host.
+
+**What Apple can read.** A Web Push message is encrypted end to end, so the
+push service relays it without reading it. An APNs notification is not: Apple
+receives it as sent, including the Agent's name, the Session's title and the
+request preview a device registered in the last 30 days is told. Configuring
+`apns` is the operator's choice to let Apple read them.
 
 ### Voice
 
@@ -237,6 +253,10 @@ kind does not match.
 | `HARNESS_GW_PUSH_STATE_DIR`                       | `push.stateDir`                      | string                         |
 | `HARNESS_GW_PUSH_VAPID_SUBJECT`                   | `push.vapid.subject`                 | string                         |
 | `HARNESS_GW_PUSH_VAPID_PRIVATE_KEY_FILE`          | `push.vapid.privateKeyFile`          | string                         |
+| `HARNESS_GW_PUSH_APNS_PRIVATE_KEY_FILE`           | `push.apns.privateKeyFile`           | string                         |
+| `HARNESS_GW_PUSH_APNS_KEY_ID`                     | `push.apns.keyId`                    | string                         |
+| `HARNESS_GW_PUSH_APNS_TEAM_ID`                    | `push.apns.teamId`                   | string                         |
+| `HARNESS_GW_PUSH_APNS_TOPIC`                      | `push.apns.topic`                    | string                         |
 | `HARNESS_GW_VOICE_TRANSCRIPTION_PROVIDER`         | `voice.transcription.provider`       | string                         |
 | `HARNESS_GW_VOICE_TRANSCRIPTION_BASE_URL`         | `voice.transcription.baseUrl`        | string                         |
 | `HARNESS_GW_VOICE_TRANSCRIPTION_API_KEY_FILE`     | `voice.transcription.apiKeyFile`     | string                         |

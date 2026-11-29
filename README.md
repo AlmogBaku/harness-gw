@@ -35,7 +35,8 @@ guest   ── invite link ──────► guest listener ─────�
   permission requests and elicitations, and answer back the same way.
 - **MCP Apps.** Tool results that carry a `ui://` view are served to the client
   through the gateway, scoped to the tool call's own Session.
-- **Attachments, Artifacts, voice and Web Push** over plain HTTP routes.
+- **Attachments, Artifacts, voice and push** (Web Push and APNs) over plain
+  HTTP routes.
 - **A framework-free browser SDK.** No React, no browser globals: location,
   storage, page visibility and logging arrive as options.
 - **Origin-checked by default.** Each listener admits only its listed browser

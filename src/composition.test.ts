@@ -1,5 +1,6 @@
 // @vitest-environment node
 
+import { generateKeyPairSync } from "node:crypto"
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -449,6 +450,45 @@ describe("configured gateway composition", () => {
     expect(JSON.stringify(info)).not.toContain(
       Buffer.alloc(32, 9).toString("base64url")
     )
+  })
+
+  it("sends through APNs alone, its key read from its `.p8` file and masked in every spelling", async () => {
+    const { runtimeInstance, subscribeExecutions } = observableRuntime()
+    // A fresh key per run; no key file is ever committed.
+    const pem = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+      .privateKey.export({ type: "pkcs8", format: "pem" })
+      .toString()
+    const privateKeyFile = await secretFile("apns-key.p8", pem.trimEnd())
+    const credentials = new CredentialValues()
+    const input = {
+      ...(await configuration()),
+      push: {
+        stateDir: join(privateKeyFile, ".."),
+        apns: {
+          privateKeyFile,
+          keyId: "KEY0000001",
+          teamId: "TEAM000001",
+          topic: "com.example.app",
+        },
+      },
+    }
+
+    const configured = await createConfiguredGateway(input, {
+      runtimeFactory: async () => runtimeInstance,
+      logger: captureLogs().logger,
+      credentials,
+    })
+
+    expect(subscribeExecutions).toHaveBeenCalledOnce()
+    await expect(
+      (
+        await configured.app.request("https://aos.example.test/api/v1/push")
+      ).json()
+    ).resolves.toEqual({ status: "not-configured", apns: true })
+    const body = pem.split("\n").filter((line) => line && !line.startsWith("-"))
+    expect(body.length).toBeGreaterThan(0)
+    for (const line of body) expect(credentials.scrub(pem)).not.toContain(line)
+    expect(credentials.scrub(body.join(""))).not.toContain(body[0])
   })
 
   it("serves no push capability when a deployment configures none", async () => {

@@ -44,7 +44,27 @@ function registration(endpoint = ENDPOINT): WebPushRegistration {
   }
 }
 
-async function harness(options: { push?: boolean; maxDevices?: number } = {}) {
+/** An APNs device with a synthetic token. */
+const APNS = {
+  transport: "apns",
+  token: "0f".repeat(32),
+  environment: "production",
+  locale: "en",
+  categories: { input: true, failure: true, completion: false },
+} as const
+
+async function harness(
+  options: {
+    push?: boolean
+    /** Which transports the deployment sends through; Web Push alone by default. */
+    transports?: { webPush: boolean; apns: boolean }
+    maxDevices?: number
+  } = {}
+) {
+  const { webPush, apns } = options.transports ?? {
+    webPush: true,
+    apns: false,
+  }
   const logs = captureLogs()
   const directory = await mkdtemp(join(tmpdir(), "aos-push-routes-"))
   directories.push(directory)
@@ -70,7 +90,13 @@ async function harness(options: { push?: boolean; maxDevices?: number } = {}) {
     }),
     ...(options.push === false
       ? {}
-      : { push: { publicKey: PUBLIC_KEY, registrations } }),
+      : {
+          push: {
+            ...(webPush ? { publicKey: PUBLIC_KEY } : {}),
+            apns,
+            registrations,
+          },
+        }),
   })
   return {
     app,
@@ -126,33 +152,40 @@ describe("push routes", () => {
     ])
   })
 
-  it("refuses an APNs device, which it cannot send to, and still registers Web Push", async () => {
-    const test = await harness()
-    const token = "0f".repeat(32)
-    const apns = {
-      transport: "apns",
-      token,
-      environment: "production",
-      locale: "en",
-      categories: { input: true, failure: true, completion: false },
-    }
+  it.each([
+    ["Web Push alone", { webPush: true, apns: false }],
+    ["APNs alone", { webPush: false, apns: true }],
+    ["both", { webPush: true, apns: true }],
+  ])(
+    "takes a device only through a transport the deployment sends through: %s",
+    async (_case, transports) => {
+      const test = await harness({ transports })
+      const webPush = { ...registration(), transport: "web-push" }
+      const devices = [
+        [transports.webPush, webPush, { endpoint: ENDPOINT }],
+        [transports.apns, APNS, { transport: "apns", token: APNS.token }],
+      ] as const
 
-    for (const response of [
-      await test.put(apns),
-      await test.remove({ transport: "apns", token }),
-    ]) {
-      expect(response.status).toBe(400)
-      const body = (await response.json()) as { error: { code: string } }
-      expect(body.error.code).toBe("unsupported")
-    }
-    expect(test.registrations.list("operator")).toEqual([])
+      for (const [sent, device, removal] of devices) {
+        const put = await test.put(device)
+        const remove = await test.remove(removal)
+        for (const response of [put, remove])
+          if (sent) expect(response.status).toBe(204)
+          else {
+            expect(response.status).toBe(400)
+            const body = (await response.json()) as { error: { code: string } }
+            expect(body.error.code).toBe("unsupported")
+          }
+        if (sent) await test.put(device)
+      }
 
-    const webPush = { ...registration(), transport: "web-push" }
-    expect((await test.put(webPush)).status).toBe(204)
-    expect(test.registrations.list("operator")).toEqual([
-      { ...webPush, createdAt: expect.any(String) },
-    ])
-  })
+      expect(test.registrations.list("operator")).toEqual(
+        devices.flatMap(([sent, device]) =>
+          sent ? [{ ...device, createdAt: expect.any(String) }] : []
+        )
+      )
+    }
+  )
 
   it.each([
     ["a plain HTTP endpoint", registration("http://push.example/x")],
@@ -164,8 +197,11 @@ describe("push routes", () => {
     ],
     ["an unknown field", { ...registration(), title: "leak" }],
     ["an unknown locale", { ...registration(), locale: "fr" }],
+    ["an APNs token that is not hex", { ...APNS, token: "zz".repeat(32) }],
+    ["an unknown APNs environment", { ...APNS, environment: "staging" }],
+    ["an APNs topic", { ...APNS, topic: "com.example.other" }],
   ])("refuses a registration with %s", async (_label, body) => {
-    const test = await harness()
+    const test = await harness({ transports: { webPush: true, apns: true } })
 
     expect((await test.put(body)).status).toBe(400)
     expect(test.registrations.list("operator")).toEqual([])
