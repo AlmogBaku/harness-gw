@@ -1097,9 +1097,20 @@ written. An ancestor or sandbox origin that is not an exact `http(s)` origin
 sandbox origin that is one of the ancestors, since the spec requires the host
 and the sandbox to have different origins. `isMcpAppPolicyOrigin` is that
 exact-origin rule alone, so a host can refuse a setting before it serves a view.
+
+One ancestor besides is no `http(s)` origin: `MCP_APP_BUNDLED_PAGE_ORIGIN`,
+exactly `tauri://localhost`, the origin of pages an app bundles and serves
+itself rather than loading them from the network. `isMcpAppFramingOrigin`
+admits it and every origin `isMcpAppPolicyOrigin` does, and nothing else: no
+other scheme, host, port, path or case. `URL` reads it as the opaque origin
+`null` with the host `localhost`, so it is compared as that exact string and
+names no host. It is never the sandbox origin, which throws, and never a file
+location, which is dropped.
+
 A declared domain `isMcpAppCspDomain` refuses, or one naming the host and port
-of a framing page or the sandbox, is dropped. A file location is kept only on a
-framing page's origin, as that origin and its path without the pass, every
+of an `http(s)` framing page or the sandbox, is dropped. A file location is kept
+only on an `http(s)` framing page's origin, as that origin and its path without
+the pass, every
 segment percent-encoded with quotes included, so whitespace, `;`, `,` and
 quotes reach the header only encoded; one ending in `/`, which would name every
 path below it, is dropped. Send locations without their passes when they travel
