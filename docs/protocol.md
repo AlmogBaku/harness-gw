@@ -22,10 +22,29 @@ Native runtimes keep their own transports behind the gateway (`src/adapters/`);
 `_meta.hgw.version`, the version of this extension (`HGW_EXTENSION_VERSION`,
 now `3`). A breaking change to anything in this document raises it; an
 addition (a new method, notification, field or extension flag a client may
-ignore) does not. A client that speaks another version must refuse the
-connection rather than guess: the SDK client fails `initialized` with an error
-naming both versions and closes without reconnecting, since a retry cannot
-change the gateway's version.
+ignore) does not.
+
+The SDK client honours that. It reads what the gateway sends it, REST answers
+and `_meta.hgw` alike, dropping any key it does not know wherever it sits and
+validating every key it knows, so an installed client keeps working when a
+later gateway adds a field. An addition is a new optional key and
+nothing else: a value an enum or a literal does not name, or a union variant
+the client does not know, still fails to parse, as a known key of the wrong
+type does. What a client sends is the other way round: the gateway refuses a
+request carrying a key it does not know.
+
+A client that speaks another version must refuse the connection rather than
+guess: the SDK client closes without reconnecting, since a retry cannot change
+the gateway's version, and says why with an
+`HgwVersionMismatchError` holding both versions, `gatewayVersion` (undefined
+when the gateway announced no number) and `clientVersion`. A UI compares them to
+tell which side to update:
+
+- At the first handshake, `initialized` fails with it.
+- At any handshake, a reconnect's too, after `initialized` has resolved, the
+  connection's `versionMismatch` holds it before `status` turns `closed`.
+
+No other close sets `versionMismatch`.
 
 The extension version covers the ACP wire only. A Web Push message carries
 its own `v` (see [Web Push payload](#web-push-payload)), because a service
@@ -1023,9 +1042,9 @@ Session.
 | `POST`   | `/api/v1/agents/:agentId/audio/transcribe`                          | both     | Audio → text                                                |
 | `POST`   | `/api/v1/agents/:agentId/audio/speak`                               | both     | Text → audio                                                |
 | `POST`   | `/api/v1/guest-invitations`                                         | operator | Issue a guest invitation                                    |
-| `GET`    | `/api/v1/push`                                                      | operator | Web Push configuration                                      |
-| `PUT`    | `/api/v1/push/subscriptions`                                        | operator | Register a push subscription                                |
-| `DELETE` | `/api/v1/push/subscriptions`                                        | operator | Remove a push subscription                                  |
+| `GET`    | `/api/v1/push`                                                      | operator | Push configuration, per transport                           |
+| `PUT`    | `/api/v1/push/subscriptions`                                        | operator | Register a push device                                      |
+| `DELETE` | `/api/v1/push/subscriptions`                                        | operator | Remove a push device                                        |
 
 On the guest listener the operator-only routes answer 404.
 
@@ -1097,9 +1116,20 @@ written. An ancestor or sandbox origin that is not an exact `http(s)` origin
 sandbox origin that is one of the ancestors, since the spec requires the host
 and the sandbox to have different origins. `isMcpAppPolicyOrigin` is that
 exact-origin rule alone, so a host can refuse a setting before it serves a view.
+
+One ancestor besides is no `http(s)` origin: `MCP_APP_BUNDLED_PAGE_ORIGIN`,
+exactly `tauri://localhost`, the origin of pages an app bundles and serves
+itself rather than loading them from the network. `isMcpAppFramingOrigin`
+admits it and every origin `isMcpAppPolicyOrigin` does, and nothing else: no
+other scheme, host, port, path or case. `URL` reads it as the opaque origin
+`null` with the host `localhost`, so it is compared as that exact string and
+names no host. It is never the sandbox origin, which throws, and never a file
+location, which is dropped.
+
 A declared domain `isMcpAppCspDomain` refuses, or one naming the host and port
-of a framing page or the sandbox, is dropped. A file location is kept only on a
-framing page's origin, as that origin and its path without the pass, every
+of an `http(s)` framing page or the sandbox, is dropped. A file location is kept
+only on an `http(s)` framing page's origin, as that origin and its path without
+the pass, every
 segment percent-encoded with quotes included, so whitespace, `;`, `,` and
 quotes reach the header only encoded; one ending in `/`, which would name every
 path below it, is dropped. Send locations without their passes when they travel
@@ -1261,6 +1291,46 @@ keeps its sandbox origin.
   client from 0.12.0 or earlier refuses a view that carries `domain`. Upgrade
   the gateway and its clients together.
 
+### Push registrations
+
+A device registers through one transport, Web Push or APNs, with the shapes in
+`protocol/push.ts`. Each registration carries the same preferences: `locale`
+(`"en" | "he"`) and `categories` (`{input, failure, completion}`, each a
+boolean). Registering the same device again replaces it, which is how a
+preference change travels.
+
+- **Discovery.** `GET /push` (`PushInfoSchema`) answers Web Push's `status`,
+  `not-configured` or `available` with the VAPID `publicKey`, and adds
+  `apns: true` only where the deployment also sends through APNs. A deployment
+  without APNs answers exactly as it did before APNs existed. An SDK client
+  from 0.17.0 or earlier reads the response strictly, so it refuses one that
+  carries `apns`; a later one ignores keys it does not know (see
+  [Version](#version)).
+- **Registration** (`PUT /push/subscriptions`, `PushRegistrationSchema`), a
+  union on `transport`:
+
+  | `transport`               | Fields                                                                                                                                           |
+  | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | `"web-push"`, or left out | `subscription`, as `PushSubscription.toJSON()` writes it                                                                                         |
+  | `"apns"`                  | `token`, the device token as hex, 32 to 100 bytes, in either case and kept lowercase; `environment`, `"sandbox" \| "production"`, which issued it |
+
+  A registration that names no `transport` is a browser's, so a Web Push
+  client sends what it always sent. Every shape is strict: a field another
+  transport defines is refused. The APNs topic and the credentials the gateway
+  sends with are its own configuration, never part of a registration.
+- **Removal** (`DELETE /push/subscriptions`, `PushUnregistrationSchema`) names
+  the device by its transport's own key: `{endpoint}` for Web Push, again with
+  `transport` left out or `"web-push"`, and `{transport: "apns", token}` for
+  APNs. The SDK client's `deletePushSubscription(endpoint: string)` became
+  `deletePushSubscription(device)`, which takes this removal: a caller from
+  0.17.0 passes `{ endpoint }`.
+
+A deployment sends through the transports its configuration names (see
+`push` in [configuration](configuration.md#push)), and `GET /push` says which.
+It refuses a registration or removal naming any other with 400 and the code
+`unsupported`. Both transports share one device limit per principal, 32, and
+the same 90-day expiry.
+
 ### Web Push payload
 
 A configured deployment sends one Web Push message per Session when a
@@ -1315,6 +1385,104 @@ category, which named no Session when it counted several.
   push service can collapse a Session's undelivered messages into the newest
   without learning which Session it is. A Session is not sent a message
   whose newest event is no newer than one it was already sent.
+
+### APNs payload
+
+An APNs device is sent the same notifications a Web Push device is: the same
+windows, the same suppression, and the same fields by the same rules (fresh
+devices, quiet Agents, masking), built as one `PushMessage` per device and then
+carried as APNs carries it (`src/push/apns-payload.ts`). The gateway writes no
+words. It names a title and a body by localization key, with the message's own
+texts as their arguments, and the app ships the strings:
+
+```json
+{
+  "aps": {
+    "alert": {
+      "title-loc-key": "push.input.title.agent-session",
+      "title-loc-args": ["Researcher", "Quarterly notes"],
+      "loc-key": "push.input.body.agent-session.request-more",
+      "loc-args": ["Researcher", "Quarterly notes", "Approve the draft?", "2"]
+    },
+    "sound": "default",
+    "thread-id": "session-1"
+  },
+  "category": "input",
+  "agentId": "researcher",
+  "sessionId": "session-1",
+  "occurredAt": "2026-09-20T10:00:00.000Z"
+}
+```
+
+- **Top level.** `category`, `agentId`, `sessionId` and `occurredAt` are
+  strings at the top level, never nested, so an app that forwards only
+  top-level strings on a tap can open the Session. `thread-id` groups a
+  Session's notifications. The device's `locale` does not travel: the device
+  picks the strings in its own language.
+- **Keys.** A key names the category and which texts the message carries, so
+  each arrangement has a string of its own. `<category>` is `input`,
+  `failure` or `completion`; `<names>` is `none`, `agent` (`agentName`),
+  `session` (`sessionTitle`) or `agent-session` (both). A device registered
+  more than 30 days ago is told no names, so it gets `none`.
+
+  | Key                                       | Arguments, in order                                         |
+  | ----------------------------------------- | ----------------------------------------------------------- |
+  | `push.<category>.title.<names>`           | the names present: `agentName`, then `sessionTitle`         |
+  | `push.<category>.body.<names>`            | the names present, as the title has them                    |
+  | `push.input.body.<names>.request`         | the names present, then `requestText`                       |
+  | `push.input.body.<names>.request-more`    | the names present, `requestText`, then `requestMore`, the number of questions after the one previewed, as a string |
+
+  A request preview travels on `input` alone, so the full list is 32 keys:
+
+  ```text
+  push.input.title.none                  push.input.body.none
+  push.input.title.agent                 push.input.body.agent
+  push.input.title.session               push.input.body.session
+  push.input.title.agent-session         push.input.body.agent-session
+                                         push.input.body.none.request
+                                         push.input.body.agent.request
+                                         push.input.body.session.request
+                                         push.input.body.agent-session.request
+                                         push.input.body.none.request-more
+                                         push.input.body.agent.request-more
+                                         push.input.body.session.request-more
+                                         push.input.body.agent-session.request-more
+  push.failure.title.none                push.failure.body.none
+  push.failure.title.agent               push.failure.body.agent
+  push.failure.title.session             push.failure.body.session
+  push.failure.title.agent-session       push.failure.body.agent-session
+  push.completion.title.none             push.completion.body.none
+  push.completion.title.agent            push.completion.body.agent
+  push.completion.title.session          push.completion.body.session
+  push.completion.title.agent-session    push.completion.body.agent-session
+  ```
+
+- **Size.** APNs takes at most 4096 bytes. Every text is already cut to its
+  `PUSH_TEXT_LIMITS` entry, which fits; a payload past the limit all the same
+  drops what a Web Push message drops, in the same order: the request preview
+  first, then the Session's title, then the Agent's name. The ids always
+  travel.
+- **Request.** `POST /3/device/<token>` on `api.sandbox.push.apple.com` or
+  `api.push.apple.com`, chosen by the registration's `environment` alone, over
+  HTTP/2, with `apns-push-type: alert`, the configured `apns-topic`,
+  `apns-priority` `10` for input and failures and `5` for a finished turn,
+  `apns-expiration` one hour on, and `apns-collapse-id`, the Session's keyed
+  topic derived as the Web Push `Topic` is (32 characters), with the APNs key's
+  private scalar as the key material, so a newer notification about a Session
+  replaces the older one on the device. The provider token is an ES256 JWT,
+  header `{alg, kid}` and claims `{iss, iat}`, reused for 50 minutes; a `403`
+  for `ExpiredProviderToken` drops it, so the next send signs a new one.
+  `InvalidProviderToken` keeps it: a token signed again with the same key
+  would fail the same way. Nothing is retried.
+- **Gone.** A `410`, or a `400` for `BadDeviceToken`, removes that one device.
+  Nothing else removes one.
+- **Failures.** A reason that faults the configuration rather than the device
+  (`DeviceTokenNotForTopic`, `TopicDisallowed`, `BadTopic`, `MissingTopic`,
+  `InvalidProviderToken`) is logged at `error` as `push.apns.misconfigured`
+  with the reason alone. Any other refusal is logged at `warn` as
+  `push.apns.failed` with its status and Apple's reason, and a transport
+  failure with its code alone. The device stays either way, and no line names
+  the device token or the provider token.
 
 ## Client modules
 

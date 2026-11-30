@@ -16,6 +16,7 @@ import {
   PushInfoSchema,
   PushUnregistrationSchema,
   type PushRegistration,
+  type PushUnregistration,
 } from "../protocol/push"
 import {
   CallToolResultSchema,
@@ -33,6 +34,7 @@ import {
   type McpAppToolCallRequest,
 } from "../protocol/mcp-apps"
 
+import { tolerant } from "./tolerant"
 import type { StagedAttachment } from "./workspace"
 
 /**
@@ -104,7 +106,7 @@ export type HgwRemoteClientOptions = {
 }
 
 async function normalizedError(response: Response) {
-  const parsed = ErrorResponseSchema.safeParse(
+  const parsed = tolerant(ErrorResponseSchema).safeParse(
     await response.json().catch(() => undefined)
   )
   return parsed.success ? parsed.data.error : undefined
@@ -174,7 +176,7 @@ export class HgwRemoteClient {
     } catch {
       throw new HgwClientError("gateway-failure", "Invalid gateway response")
     }
-    const parsed = schema.safeParse(payload)
+    const parsed = tolerant(schema).safeParse(payload)
     if (!parsed.success)
       throw new HgwClientError("gateway-failure", "Invalid gateway response")
     return parsed.data
@@ -189,14 +191,21 @@ export class HgwRemoteClient {
     return this.#read("/push", PushInfoSchema, { signal })
   }
 
-  /** Registering the same endpoint again is how a preference change travels. */
+  /**
+   * Registering the same device again is how a preference change travels. A
+   * registration naming no `transport` is a browser's, through Web Push.
+   */
   async putPushSubscription(registration: PushRegistration) {
     await this.#write("/push/subscriptions", "PUT", registration)
   }
 
-  async deletePushSubscription(endpoint: string) {
-    const request = PushUnregistrationSchema.safeParse({ endpoint })
-    if (!request.success || !endpoint.trim())
+  /** Names the device by its transport's own key: an endpoint, or a token. */
+  async deletePushSubscription(device: PushUnregistration) {
+    const request = PushUnregistrationSchema.safeParse(device)
+    if (
+      !request.success ||
+      ("endpoint" in request.data && !request.data.endpoint.trim())
+    )
       throw new HgwClientError("gateway-failure", "Invalid push subscription")
     await this.#write("/push/subscriptions", "DELETE", request.data)
   }

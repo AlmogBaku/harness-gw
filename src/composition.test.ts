@@ -1,5 +1,6 @@
 // @vitest-environment node
 
+import { generateKeyPairSync } from "node:crypto"
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -449,6 +450,67 @@ describe("configured gateway composition", () => {
     expect(JSON.stringify(info)).not.toContain(
       Buffer.alloc(32, 9).toString("base64url")
     )
+  })
+
+  it("sends through APNs alone, its key read from its `.p8` file and masked in every spelling", async () => {
+    const { runtimeInstance, subscribeExecutions } = observableRuntime()
+    // A fresh key per run, in the encoding Apple issues a `.p8` in: its
+    // PKCS#8 wraps the SEC1 key with the curve inside, which the key's own
+    // export leaves out. No key file is ever committed.
+    const { privateKey } = generateKeyPairSync("ec", {
+      namedCurve: "prime256v1",
+    })
+    const sec1 = privateKey.export({ type: "sec1", format: "der" })
+    const pkcs8 = Buffer.concat([
+      Buffer.from("020100", "hex"),
+      // ecPublicKey, on prime256v1.
+      Buffer.from("301306072a8648ce3d020106082a8648ce3d030107", "hex"),
+      Buffer.from([0x04, sec1.byteLength]),
+      sec1,
+    ])
+    const der = Buffer.concat([
+      Buffer.from([0x30, 0x81, pkcs8.byteLength]),
+      pkcs8,
+    ])
+    const exported = privateKey.export({ type: "pkcs8", format: "der" })
+    expect(der.equals(exported)).toBe(false)
+    const body = der.toString("base64").match(/.{1,64}/gu) ?? []
+    const pem = [
+      "-----BEGIN PRIVATE KEY-----",
+      ...body,
+      "-----END PRIVATE KEY-----",
+    ].join("\n")
+    const privateKeyFile = await secretFile("apns-key.p8", pem)
+    const credentials = new CredentialValues()
+    const input = {
+      ...(await configuration()),
+      push: {
+        stateDir: join(privateKeyFile, ".."),
+        apns: {
+          privateKeyFile,
+          keyId: "KEY0000001",
+          teamId: "TEAM000001",
+          topic: "com.example.app",
+        },
+      },
+    }
+
+    const configured = await createConfiguredGateway(input, {
+      runtimeFactory: async () => runtimeInstance,
+      logger: captureLogs().logger,
+      credentials,
+    })
+
+    expect(subscribeExecutions).toHaveBeenCalledOnce()
+    await expect(
+      (
+        await configured.app.request("https://aos.example.test/api/v1/push")
+      ).json()
+    ).resolves.toEqual({ status: "not-configured", apns: true })
+    // The file's own lines, the scalar among them, and the key's export alike.
+    for (const line of body) expect(credentials.scrub(pem)).not.toContain(line)
+    for (const spelling of [body.join(""), exported.toString("base64")])
+      expect(credentials.scrub(spelling)).toBe("[REDACTED]")
   })
 
   it("serves no push capability when a deployment configures none", async () => {

@@ -1,3 +1,5 @@
+import type { KeyObject } from "node:crypto"
+
 import type { Logger } from "../lifecycle"
 import { createOperatorAcpService } from "./acp/operator"
 import { createCatalog, type Catalog } from "./core/catalog"
@@ -20,7 +22,7 @@ import {
   listenerOrigins,
   parseGatewayConfig,
   type McpAppsConfig,
-  type GatewayConfig,
+  type PushConfig,
   type VoiceConfig,
 } from "./config"
 import type { McpServerOverrides } from "./mcp-apps/client"
@@ -31,6 +33,7 @@ import { createGuestAcpService } from "./guest/acp"
 import { createGuestApp } from "./guest/app"
 import { createGuestAttachmentStages } from "./guest/context"
 import { createAgentFacts } from "./push/agent-facts"
+import { createApnsSender } from "./push/apns-sender"
 import { createPushDispatcher } from "./push/dispatcher"
 import { createPresenceRegistry } from "./push/presence"
 import { openPushRegistrations } from "./push/registrations"
@@ -39,7 +42,11 @@ import { deriveVapidPublicKey } from "./push/vapid"
 import type { OriginPolicy } from "./origins"
 import { CredentialValues } from "./redaction"
 import { appFileSettings, type AppFileOptions } from "./routes/app-files"
-import { readSecretFile, readSecretKeyFile } from "./secrets"
+import {
+  readSecretFile,
+  readSecretKeyFile,
+  readSecretP256KeyFile,
+} from "./secrets"
 import {
   createOpenAiCompatibleSynthesizer,
   createOpenAiCompatibleTranscriber,
@@ -60,6 +67,7 @@ export type ConfiguredGatewayDependencies = {
 type SecretReaders = {
   secret: (path: string) => Promise<string>
   key: (path: string) => Promise<Uint8Array>
+  p256Key: (path: string) => Promise<KeyObject>
 }
 
 /** One provider per configured direction, each key read once at startup. */
@@ -142,14 +150,15 @@ async function readMcpServerOverrides(
 }
 
 /**
- * Everything one push-enabled deployment needs: the public key derived from the
- * configured private one, the stored devices, the presence the ACP listener
- * reports into, and the dispatcher that subscribes to the runtime and names
- * Agents from the catalog. A state directory the gateway cannot write fails
- * startup here rather than at the first notification.
+ * Everything one push-enabled deployment needs: a sender per configured
+ * transport, with Web Push's public key derived from its private one, the
+ * stored devices, the presence the ACP listener reports into, and the
+ * dispatcher that subscribes to the runtime and names Agents from the
+ * catalog. A state directory the gateway cannot write, or a key it cannot
+ * read, fails startup here rather than at the first notification.
  */
 async function createPushDelivery(
-  push: NonNullable<GatewayConfig["push"]>,
+  push: PushConfig,
   runtimeInstance: RuntimeInstance,
   sessionRows: SessionRows,
   catalog: Pick<Catalog, "agents" | "agentUpdates">,
@@ -157,22 +166,48 @@ async function createPushDelivery(
   clock: { now?: () => number },
   readers: SecretReaders
 ) {
-  const privateKey = await readers.key(push.vapid.privateKeyFile)
+  const { vapid, apns } = push
+  const [vapidKey, apnsKey] = await Promise.all([
+    vapid && readers.key(vapid.privateKeyFile),
+    apns && readers.p256Key(apns.privateKeyFile),
+  ])
   const registrations = await openPushRegistrations({
     stateDir: push.stateDir,
     logger: dependencies.logger,
     ...clock,
   })
-  const publicKey = deriveVapidPublicKey(privateKey)
+  const publicKey = vapidKey && deriveVapidPublicKey(vapidKey)
   const presence = createPresenceRegistry(clock)
   const dispatcher = createPushDispatcher({
     runtimeInstance,
     sessionRows,
     registrations,
     presence,
-    sender: createPushSender({
-      vapid: { subject: push.vapid.subject, publicKey, privateKey },
-    }),
+    senders: {
+      ...(vapid && vapidKey && publicKey
+        ? {
+            webPush: createPushSender({
+              vapid: {
+                subject: vapid.subject,
+                publicKey,
+                privateKey: vapidKey,
+              },
+            }),
+          }
+        : {}),
+      ...(apns && apnsKey
+        ? {
+            apns: createApnsSender({
+              key: apnsKey,
+              keyId: apns.keyId,
+              teamId: apns.teamId,
+              topic: apns.topic,
+              logger: dependencies.logger,
+              ...clock,
+            }),
+          }
+        : {}),
+    },
     // One operator owns every Agent on this surface.
     principalOf: () => OPERATOR_PRINCIPAL,
     agentFacts: createAgentFacts({
@@ -183,7 +218,13 @@ async function createPushDelivery(
     logger: dependencies.logger,
     ...clock,
   })
-  return { publicKey, registrations, presence, dispatcher }
+  return {
+    ...(publicKey ? { publicKey } : {}),
+    apns: apns !== undefined,
+    registrations,
+    presence,
+    dispatcher,
+  }
 }
 
 /**
@@ -196,6 +237,7 @@ export async function checkConfiguredSecrets(input: unknown) {
   const readers: SecretReaders = {
     secret: readSecretFile,
     key: readSecretKeyFile,
+    p256Key: async (path) => (await readSecretP256KeyFile(path)).key,
   }
   await Promise.all([
     readMcpServerOverrides(config.mcpApps, readers),
@@ -208,8 +250,9 @@ export async function checkConfiguredSecrets(input: unknown) {
         ? undefined
         : readers.secret(direction.apiKeyFile)
     ),
-    config.push &&
+    config.push?.vapid &&
       readers.key(config.push.vapid.privateKeyFile).then(deriveVapidPublicKey),
+    config.push?.apns && readers.p256Key(config.push.apns.privateKeyFile),
   ])
 }
 
@@ -223,12 +266,18 @@ export async function createConfiguredGateway(
   const clock =
     dependencies.clock === undefined ? {} : { now: dependencies.clock }
   const { credentials } = dependencies
+  // Masked by every spelling, the file's own included, then only the key kept.
+  const readP256Key = credentials.register(
+    readSecretP256KeyFile,
+    ({ forms }) => forms
+  )
   const readers: SecretReaders = {
     secret: credentials.register(readSecretFile, (value) => [value]),
     // A key file holds the key's base64url spelling, which is what could leak.
     key: credentials.register(readSecretKeyFile, (key) => [
       Buffer.from(key).toString("base64url"),
     ]),
+    p256Key: async (path) => (await readP256Key(path)).key,
   }
   const mcpServerOverrides = await readMcpServerOverrides(
     config.mcpApps,
@@ -392,7 +441,8 @@ export async function createConfiguredGateway(
     ...(push
       ? {
           push: {
-            publicKey: push.publicKey,
+            ...(push.publicKey ? { publicKey: push.publicKey } : {}),
+            apns: push.apns,
             registrations: push.registrations,
           },
         }

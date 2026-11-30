@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 
 import { captureLogs } from "../../test/support/log-capture"
-import type { PushRegistration } from "../../protocol/push"
+import type { WebPushRegistration } from "../../protocol/push"
 import { createGatewayApp } from "../app"
 import type { RuntimeInstance } from "../core/runtime"
 import { openPushRegistrations } from "../push/registrations"
@@ -33,7 +33,7 @@ const runtimeInstance = {
   close: async () => undefined,
 } as unknown as RuntimeInstance
 
-function registration(endpoint = ENDPOINT): PushRegistration {
+function registration(endpoint = ENDPOINT): WebPushRegistration {
   return {
     subscription: {
       endpoint,
@@ -44,7 +44,27 @@ function registration(endpoint = ENDPOINT): PushRegistration {
   }
 }
 
-async function harness(options: { push?: boolean; maxDevices?: number } = {}) {
+/** An APNs device with a synthetic token. */
+const APNS = {
+  transport: "apns",
+  token: "0f".repeat(32),
+  environment: "production",
+  locale: "en",
+  categories: { input: true, failure: true, completion: false },
+} as const
+
+async function harness(
+  options: {
+    push?: boolean
+    /** Which transports the deployment sends through; Web Push alone by default. */
+    transports?: { webPush: boolean; apns: boolean }
+    maxDevices?: number
+  } = {}
+) {
+  const { webPush, apns } = options.transports ?? {
+    webPush: true,
+    apns: false,
+  }
   const logs = captureLogs()
   const directory = await mkdtemp(join(tmpdir(), "aos-push-routes-"))
   directories.push(directory)
@@ -70,7 +90,13 @@ async function harness(options: { push?: boolean; maxDevices?: number } = {}) {
     }),
     ...(options.push === false
       ? {}
-      : { push: { publicKey: PUBLIC_KEY, registrations } }),
+      : {
+          push: {
+            ...(webPush ? { publicKey: PUBLIC_KEY } : {}),
+            apns,
+            registrations,
+          },
+        }),
   })
   return {
     app,
@@ -127,6 +153,41 @@ describe("push routes", () => {
   })
 
   it.each([
+    ["Web Push alone", { webPush: true, apns: false }],
+    ["APNs alone", { webPush: false, apns: true }],
+    ["both", { webPush: true, apns: true }],
+  ])(
+    "takes a device only through a transport the deployment sends through: %s",
+    async (_case, transports) => {
+      const test = await harness({ transports })
+      const webPush = { ...registration(), transport: "web-push" }
+      const devices = [
+        [transports.webPush, webPush, { endpoint: ENDPOINT }],
+        [transports.apns, APNS, { transport: "apns", token: APNS.token }],
+      ] as const
+
+      for (const [sent, device, removal] of devices) {
+        const put = await test.put(device)
+        const remove = await test.remove(removal)
+        for (const response of [put, remove])
+          if (sent) expect(response.status).toBe(204)
+          else {
+            expect(response.status).toBe(400)
+            const body = (await response.json()) as { error: { code: string } }
+            expect(body.error.code).toBe("unsupported")
+          }
+        if (sent) await test.put(device)
+      }
+
+      expect(test.registrations.list("operator")).toEqual(
+        devices.flatMap(([sent, device]) =>
+          sent ? [{ ...device, createdAt: expect.any(String) }] : []
+        )
+      )
+    }
+  )
+
+  it.each([
     ["a plain HTTP endpoint", registration("http://push.example/x")],
     ["an address literal", registration("https://127.0.0.1/x")],
     ["an unqualified name", registration("https://localhost/x")],
@@ -136,8 +197,10 @@ describe("push routes", () => {
     ],
     ["an unknown field", { ...registration(), title: "leak" }],
     ["an unknown locale", { ...registration(), locale: "fr" }],
+    // The schema's own table covers the rest; the route applies it to APNs too.
+    ["an APNs token that is not hex", { ...APNS, token: "zz".repeat(32) }],
   ])("refuses a registration with %s", async (_label, body) => {
-    const test = await harness()
+    const test = await harness({ transports: { webPush: true, apns: true } })
 
     expect((await test.put(body)).status).toBe(400)
     expect(test.registrations.list("operator")).toEqual([])

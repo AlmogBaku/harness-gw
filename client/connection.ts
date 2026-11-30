@@ -64,7 +64,11 @@ import {
   type HgwInitializeMeta,
 } from "../protocol/acp"
 
-import { AcpConnectionClosedError, AgentUpdateError } from "./workspace"
+import {
+  AcpConnectionClosedError,
+  AgentUpdateError,
+  HgwVersionMismatchError,
+} from "./workspace"
 import {
   CAPACITY_BACKOFF,
   HANDSHAKE_DEADLINE_MS,
@@ -76,6 +80,7 @@ import {
   type RequestTier,
 } from "./limits"
 import { callEach, loggedId, loggedStream } from "./log"
+import { tolerant } from "./tolerant"
 import type {
   AcpConnection,
   AcpConnectionOutage,
@@ -259,8 +264,8 @@ export function setupOfUpdate(
   if (SessionUpdate.isConfigOptionUpdate(update))
     return { configOptions: update.configOptions }
   if (!SessionUpdate.isAvailableCommandsUpdate(update)) return undefined
-  const capabilities =
-    HgwAvailableCommandsMetaSchema.safeParse(meta).data?.capabilities
+  const capabilities = tolerant(HgwAvailableCommandsMetaSchema).safeParse(meta)
+    .data?.capabilities
   return {
     availableCommands: update.availableCommands,
     ...(capabilities ? { capabilities } : {}),
@@ -279,7 +284,7 @@ function setupOfAnswer(
     "configOptions" | "availableCommands" | "_meta"
   >
 ): AcpSessionSetup {
-  const capabilities = HgwSessionSetupResponseMetaSchema.safeParse(
+  const capabilities = tolerant(HgwSessionSetupResponseMetaSchema).safeParse(
     hgwMetaOf(answer._meta)
   ).data?.capabilities
   return {
@@ -668,7 +673,7 @@ function readEach<T>(
   const kept: T[] = []
   let unreadable: unknown
   for (const entry of entries) {
-    const read = schema.safeParse(entry)
+    const read = tolerant(schema).safeParse(entry)
     if (read.success) kept.push(read.data)
     else {
       unreadable = read.error
@@ -777,6 +782,8 @@ export function createAcpConnection(
 
   let status: AcpConnectionStatus = "connecting"
   let outage: AcpConnectionOutage | undefined
+  /** Why the connection ended, when the gateway's version did it. */
+  let versionMismatch: HgwVersionMismatchError | undefined
   let started = false
   /** Settles once the inspector has loaded and the owner opened. */
   let inspecting: Promise<void> | undefined
@@ -1169,9 +1176,11 @@ export function createAcpConnection(
     // A retry cannot change the gateway's version, so a mismatch ends the
     // connection instead of reconnecting against it.
     if (announced?.version !== HGW_EXTENSION_VERSION) {
-      const error = new Error(
-        `The gateway speaks hgw extension version ${String(announced?.version)}; this client speaks version ${HGW_EXTENSION_VERSION}`
+      const error = new HgwVersionMismatchError(
+        typeof announced?.version === "number" ? announced.version : undefined,
+        HGW_EXTENSION_VERSION
       )
+      versionMismatch = error
       failInitialized?.(error)
       failInitialized = undefined
       settleInitialized = undefined
@@ -1282,7 +1291,7 @@ export function createAcpConnection(
 
   /** The Agent catalog, an entry at a time: one bad entry costs that Agent. */
   async function listAgents() {
-    const response = AgentsListEntriesSchema.parse(
+    const response = tolerant(AgentsListEntriesSchema).parse(
       await request(
         "short",
         (agent, options) =>
@@ -1733,6 +1742,9 @@ export function createAcpConnection(
       return outage
     },
     subscribeOutage: (listener) => subscribeTo(outageListeners, listener),
+    get versionMismatch() {
+      return versionMismatch
+    },
 
     login,
 
@@ -1888,7 +1900,7 @@ export function createAcpConnection(
 
     async steer(steer) {
       assertFrameFits(steer)
-      return HgwSteerResponseSchema.parse(
+      return tolerant(HgwSteerResponseSchema).parse(
         await request(
           "medium",
           (agent, options) =>
@@ -1923,7 +1935,7 @@ export function createAcpConnection(
       ).catch((error: unknown) => {
         throw agentUpdateError(error)
       })
-      return HgwAgentUpdateResponseSchema.parse(response)
+      return tolerant(HgwAgentUpdateResponseSchema).parse(response)
     },
 
     subscribeNotification: (method, listener) =>

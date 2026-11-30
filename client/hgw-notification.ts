@@ -1,5 +1,6 @@
 import type { z } from "zod"
 
+import { tolerant } from "./tolerant"
 import type { AcpConnection } from "./types"
 
 /** Runs `handler` for every notification of `method` the gateway sends. */
@@ -10,7 +11,7 @@ export function subscribeHgwNotification<Value>(
   handler: (value: Value) => void
 ) {
   return connection.subscribeNotification(method, (params) => {
-    const parsed = schema.safeParse(params)
+    const parsed = tolerant(schema).safeParse(params)
     if (parsed.success) handler(parsed.data)
   })
 }

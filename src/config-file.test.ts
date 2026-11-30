@@ -566,6 +566,10 @@ const EVERY_OVERRIDE: Record<string, string> = {
   PUSH_STATE_DIR: "/var/lib/harness-gw/push",
   PUSH_VAPID_SUBJECT: "mailto:ops@example.test",
   PUSH_VAPID_PRIVATE_KEY_FILE: "/run/secrets/vapid-private-key",
+  PUSH_APNS_PRIVATE_KEY_FILE: "/run/secrets/apns-key.p8",
+  PUSH_APNS_KEY_ID: "KEY0000001",
+  PUSH_APNS_TEAM_ID: "TEAM000001",
+  PUSH_APNS_TOPIC: "com.example.app",
   VOICE_TRANSCRIPTION_PROVIDER: "openai-compatible",
   VOICE_TRANSCRIPTION_BASE_URL: "https://voice.example.test",
   VOICE_TRANSCRIPTION_API_KEY_FILE: "/run/secrets/voice-key",
@@ -717,13 +721,21 @@ runtime:
       },
     })
 
-    expect(
-      await loadFailure({
+    const partial = (variables: Record<string, string>) =>
+      loadFailure({
         flag: CONFIG_PATH,
-        getenv: env({ HARNESS_GW_PUSH_STATE_DIR: "/var/lib/harness-gw/push" }),
+        getenv: env({
+          HARNESS_GW_PUSH_STATE_DIR: "/var/lib/harness-gw/push",
+          ...variables,
+        }),
         ...access({ [CONFIG_PATH]: { source: MINIMAL_YAML } }),
       })
-    ).toContain("push.vapid")
+    expect(await partial({})).toContain(
+      "push: At least one of vapid or apns must be present"
+    )
+    expect(
+      await partial({ HARNESS_GW_PUSH_APNS_TOPIC: "com.example.app" })
+    ).toContain("push.apns.privateKeyFile")
   })
 
   it("creates a voice direction from the environment alone", async () => {
@@ -856,6 +868,12 @@ runtime:
         vapid: {
           subject: "mailto:ops@example.test",
           privateKeyFile: "/run/secrets/vapid-private-key",
+        },
+        apns: {
+          privateKeyFile: "/run/secrets/apns-key.p8",
+          keyId: "KEY0000001",
+          teamId: "TEAM000001",
+          topic: "com.example.app",
         },
       },
       voice: {

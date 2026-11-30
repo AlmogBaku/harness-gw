@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest"
 import {
   appliedMcpAppCsp,
   isMcpAppCspDomain,
+  isMcpAppFramingOrigin,
   isMcpAppPolicyOrigin,
+  MCP_APP_BUNDLED_PAGE_ORIGIN,
   mcpAppSandboxPolicy,
   type McpUiCsp,
 } from "./mcp-apps"
@@ -87,7 +89,20 @@ describe("MCP App sandbox policy", () => {
     ["a wildcard", "*"],
     ["the opaque origin", "null"],
     ["a socket origin", "wss://aos.example.invalid"],
+    // Only the bundled pages' exact origin frames, none spelled like it.
+    ["another app's origin", "tauri://evil"],
+    ["another scheme on the bundled pages' host", "foo://localhost"],
+    [
+      "the bundled pages' origin with a slash",
+      `${MCP_APP_BUNDLED_PAGE_ORIGIN}/`,
+    ],
+    [
+      "the bundled pages' origin with a port",
+      `${MCP_APP_BUNDLED_PAGE_ORIGIN}:1`,
+    ],
+    ["the bundled pages' origin in capitals", "TAURI://LOCALHOST"],
   ])("refuses %s as a framing page or the sandbox origin", (_, origin) => {
+    expect(isMcpAppFramingOrigin(origin)).toBe(false)
     expect(isMcpAppPolicyOrigin(origin)).toBe(false)
     expect(() =>
       mcpAppSandboxPolicy({
@@ -98,6 +113,39 @@ describe("MCP App sandbox policy", () => {
     expect(() =>
       mcpAppSandboxPolicy({ frameAncestors: [LANE], sandboxOrigin: origin })
     ).toThrow(origin)
+  })
+
+  it("lets the bundled pages' origin frame the sandbox and nothing more: no sandbox, file location, or host of its own", () => {
+    const origins = {
+      frameAncestors: [LANE, MCP_APP_BUNDLED_PAGE_ORIGIN],
+      sandboxOrigin: SANDBOX,
+    }
+    // `URL` reads the bundled origin's host as `localhost`, which it is not.
+    const csp = { connectDomains: ["http://localhost"] }
+
+    const policy = directives(
+      mcpAppSandboxPolicy({
+        ...origins,
+        csp,
+        fileLocations: [
+          `${FILE}?pass=p`,
+          `${MCP_APP_BUNDLED_PAGE_ORIGIN}/a.pdf`,
+        ],
+      })
+    )
+
+    expect(isMcpAppFramingOrigin(MCP_APP_BUNDLED_PAGE_ORIGIN)).toBe(true)
+    expect(isMcpAppPolicyOrigin(MCP_APP_BUNDLED_PAGE_ORIGIN)).toBe(false)
+    expect(policy["frame-ancestors"]).toEqual(origins.frameAncestors)
+    expect(policy["media-src"]).toEqual(["'self'", "data:", FILE])
+    expect(policy["connect-src"]).toEqual(["http://localhost", FILE])
+    expect(appliedMcpAppCsp({ ...origins, csp })).toEqual(csp)
+    expect(() =>
+      mcpAppSandboxPolicy({
+        frameAncestors: [LANE],
+        sandboxOrigin: MCP_APP_BUNDLED_PAGE_ORIGIN,
+      })
+    ).toThrow(MCP_APP_BUNDLED_PAGE_ORIGIN)
   })
 
   it("refuses a sandbox origin that is one of the framing pages', as the spec requires", () => {

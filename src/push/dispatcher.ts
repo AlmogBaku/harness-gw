@@ -22,7 +22,12 @@ import {
   type SuppressionReason,
 } from "./coalescer"
 import type { PresenceRegistry } from "./presence"
-import type { PushRegistrations, StoredRegistration } from "./registrations"
+import type { ApnsTarget } from "./apns-sender"
+import {
+  deviceOf,
+  type PushRegistrations,
+  type StoredRegistration,
+} from "./registrations"
 import type { PushSender, PushUrgency } from "./sender"
 
 /** Input and failures interrupt; a finished turn can wait for the next look. */
@@ -48,13 +53,20 @@ type PushContent = Pick<
   "agentName" | "sessionTitle" | "requestText" | "requestMore"
 >
 
+/** One sender per transport this deployment sends through. */
+export type PushSenders = {
+  webPush?: PushSender
+  apns?: PushSender<ApnsTarget>
+}
+
 export type PushDispatcherOptions = {
   runtimeInstance: RuntimeInstance
   /** The same rows the ACP listener maintains, so read state gates delivery. */
   sessionRows: SessionRows
   registrations: PushRegistrations
   presence: PresenceRegistry
-  sender: PushSender
+  /** A device whose transport has no sender here is stored, never sent to. */
+  senders: PushSenders
   /** Which principal one Agent's events notify. */
   principalOf(agentId: string): string
   /** What a push needs to know of its Agent; never rejects. */
@@ -82,7 +94,7 @@ export function createPushDispatcher({
   sessionRows,
   registrations,
   presence,
-  sender,
+  senders,
   principalOf,
   agentFacts = async () => ({ quiet: false }),
   logger,
@@ -200,6 +212,24 @@ export function createPushDispatcher({
   const fresh = (device: StoredRegistration) =>
     now() - Date.parse(device.createdAt) <= CONTENT_FRESH_MS
 
+  /** The send a device's own transport makes, if this deployment has its sender. */
+  const sendTo = (device: StoredRegistration) => {
+    if (device.transport === "apns") {
+      const { apns } = senders
+      return (
+        apns &&
+        ((message: PushMessage, urgency: PushUrgency) =>
+          apns.send(device, message, urgency))
+      )
+    }
+    const { webPush } = senders
+    return (
+      webPush &&
+      ((message: PushMessage, urgency: PushUrgency) =>
+        webPush.send(device, message, urgency))
+    )
+  }
+
   const deliver = async (
     principalId: string,
     category: PushCategory,
@@ -210,9 +240,10 @@ export function createPushDispatcher({
       .catch((err: unknown) =>
         logger?.warn({ err }, "push.device.prune_failed")
       )
-    const devices = registrations
-      .list(principalId)
-      .filter((device) => device.categories[category])
+    const devices = registrations.list(principalId).flatMap((device) => {
+      const send = sendTo(device)
+      return send && device.categories[category] ? [{ device, send }] : []
+    })
     if (devices.length === 0) return
     const facts = new Map(
       await Promise.all(
@@ -228,7 +259,7 @@ export function createPushDispatcher({
     if (sessions.length < heard.length)
       suppressed(category, "stale", heard.length - sessions.length)
     if (sessions.length === 0) return
-    const told = devices.some(fresh)
+    const told = devices.some(({ device }) => fresh(device))
     const messages = sessions.map((session) => ({
       ids: {
         v: 2 as const,
@@ -241,10 +272,9 @@ export function createPushDispatcher({
     }))
     const settled = await Promise.allSettled(
       messages.flatMap(({ ids, content }) =>
-        devices.map(async (device) => ({
+        devices.map(async ({ device, send }) => ({
           device,
-          outcome: await sender.send(
-            device,
+          outcome: await send(
             PushMessageSchema.parse({
               ...ids,
               ...(fresh(device) ? content : {}),
@@ -257,7 +287,7 @@ export function createPushDispatcher({
     )
 
     const statuses: Record<string, number> = {}
-    const departed = new Set<string>()
+    const departed = new Set<StoredRegistration>()
     let sent = 0
     let gone = 0
     let failed = 0
@@ -274,13 +304,13 @@ export function createPushDispatcher({
       if (outcome.result === "sent") sent += 1
       else if (outcome.result === "gone") {
         gone += 1
-        departed.add(device.subscription.endpoint)
+        departed.add(device)
       } else failed += 1
     }
     // A push service that reports a device gone has unsubscribed it for good.
-    for (const endpoint of departed)
+    for (const device of departed)
       await registrations
-        .remove(principalId, endpoint)
+        .remove(principalId, deviceOf(device))
         .catch((err: unknown) =>
           logger?.warn({ err }, "push.device.remove_failed")
         )

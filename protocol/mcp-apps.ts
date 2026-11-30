@@ -218,7 +218,7 @@ export const MCP_APP_SANDBOX_PATH = "/mcp-app-sandbox.html"
 export type McpAppSandboxPolicyInput = {
   /**
    * The exact origins of the host's own pages, the only ones that may frame
-   * the sandbox page.
+   * the sandbox page (`isMcpAppFramingOrigin`).
    */
   frameAncestors: readonly string[]
   /** The exact origin the sandbox page is served from. */
@@ -237,10 +237,11 @@ export type McpAppSandboxPolicyInput = {
 const POLICY_ORIGIN = new RegExp(`^https?://${HOST}${PORT}$`, "u")
 
 /**
- * Whether a sandbox policy can name `value` as a framing page or as the
- * sandbox: an `http(s)` origin exactly as `URL` writes it, whose host is a name
- * or an IPv4 address. `mcpAppSandboxPolicy` throws for any other, so a host
- * checks its settings with this once, before it serves a view.
+ * Whether a sandbox policy can name `value` as the sandbox, or as a framing
+ * page served from the network: an `http(s)` origin exactly as `URL` writes
+ * it, whose host is a name or an IPv4 address. `mcpAppSandboxPolicy` throws for
+ * any other sandbox origin, so a host checks its settings with this once,
+ * before it serves a view.
  */
 export function isMcpAppPolicyOrigin(value: string): boolean {
   try {
@@ -251,22 +252,45 @@ export function isMcpAppPolicyOrigin(value: string): boolean {
 }
 
 /**
- * The hosts no declared domain may name: each framing page's and the
- * sandbox's own. Throws for an origin no policy can name, and for a sandbox
- * origin among the framing pages'.
+ * The origin of the pages an app bundles and serves itself, from no network
+ * origin: the one framing page a sandbox policy names that is no `http(s)`
+ * origin. `URL` reads it as the opaque origin `null`, so it is matched as this
+ * exact string. It is never the sandbox, never a file location, and names no
+ * host, so no declared domain is dropped for naming it.
+ */
+export const MCP_APP_BUNDLED_PAGE_ORIGIN = "tauri://localhost"
+
+/**
+ * Whether a sandbox policy can name `value` as a framing page: an origin
+ * `isMcpAppPolicyOrigin` admits, or exactly `MCP_APP_BUNDLED_PAGE_ORIGIN`.
+ * `mcpAppSandboxPolicy` throws for any other.
+ */
+export function isMcpAppFramingOrigin(value: string): boolean {
+  return value === MCP_APP_BUNDLED_PAGE_ORIGIN || isMcpAppPolicyOrigin(value)
+}
+
+/**
+ * The hosts no declared domain may name: each `http(s)` framing page's and
+ * the sandbox's own. Throws for an origin no policy can name in its place, and
+ * for a sandbox origin among the framing pages'.
  */
 function ownHosts({
   frameAncestors,
   sandboxOrigin,
 }: Pick<McpAppSandboxPolicyInput, "frameAncestors" | "sandboxOrigin">) {
-  const origins = [...frameAncestors, sandboxOrigin]
-  const invalid = origins.find((origin) => !isMcpAppPolicyOrigin(origin))
+  const invalid =
+    frameAncestors.find((origin) => !isMcpAppFramingOrigin(origin)) ??
+    (isMcpAppPolicyOrigin(sandboxOrigin) ? undefined : sandboxOrigin)
   if (invalid !== undefined)
     throw new Error(`Not an exact origin a sandbox policy can name: ${invalid}`)
   // The spec: "The Host and the Sandbox MUST have different origins".
   if (frameAncestors.includes(sandboxOrigin))
     throw new Error(`The sandbox origin is one of the host's: ${sandboxOrigin}`)
-  return new Set(origins.map((origin) => new URL(origin).host))
+  return new Set(
+    [...frameAncestors, sandboxOrigin]
+      .filter((origin) => origin !== MCP_APP_BUNDLED_PAGE_ORIGIN)
+      .map((origin) => new URL(origin).host)
+  )
 }
 
 /** Whether a declared domain names one of `hosts`, its scheme aside. */
@@ -284,8 +308,8 @@ const CSP_LISTS = McpUiCspSchema.keyof().options
  * The domains a view's sandbox policy applies, per `_meta.ui.csp` list, as a
  * host reports them in `hostCapabilities.sandbox.csp`: those
  * `isMcpAppCspDomain` admits, lowercased and once each, without any that names
- * the host and port of a framing page or of the sandbox itself, whatever its
- * scheme. `undefined` when it applies none. Throws as `mcpAppSandboxPolicy`
+ * the host and port of an `http(s)` framing page or of the sandbox itself,
+ * whatever its scheme. `undefined` when it applies none. Throws as `mcpAppSandboxPolicy`
  * does for the origins.
  */
 export function appliedMcpAppCsp({
@@ -346,10 +370,11 @@ const sources = (base: readonly string[], domains: readonly string[] = []) =>
  * document renderer's decoders do.
  *
  * Anyone can ask for a sandbox page with any query, so every value is checked
- * before it is written: an ancestor or a sandbox origin that is no exact
- * origin (`isMcpAppPolicyOrigin`) throws, as does a sandbox origin among the
+ * before it is written: an ancestor that is no framing origin
+ * (`isMcpAppFramingOrigin`) or a sandbox origin that is no exact origin
+ * (`isMcpAppPolicyOrigin`) throws, as does a sandbox origin among the
  * ancestors, and a domain or a file location its rule refuses is dropped. A
- * file location is kept only on a framing page's origin.
+ * file location is kept only on an `http(s)` framing page's origin.
  */
 export function mcpAppSandboxPolicy({
   fileLocations = [],

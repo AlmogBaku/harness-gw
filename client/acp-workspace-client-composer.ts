@@ -25,6 +25,7 @@ import type {
   HgwWorkspaceCapabilities,
 } from "./hgw-client"
 import { setupOfUpdate } from "./connection"
+import { tolerant } from "./tolerant"
 import type { AcpConnection, AcpSessionSetup } from "./types"
 
 /**
@@ -151,7 +152,7 @@ function projectContext(
   meta: unknown
 ): HgwContext | undefined {
   if (update.size <= 0) return undefined
-  const aos = HgwUsageMetaSchema.safeParse(meta)
+  const aos = tolerant(HgwUsageMetaSchema).safeParse(meta)
   return {
     usedTokens: update.used,
     maxTokens: update.size,

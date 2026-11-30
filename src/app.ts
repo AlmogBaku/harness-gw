@@ -59,10 +59,15 @@ export type GatewayAppOptions = {
   }
   /** Shared with the ACP socket so prompts can reference REST-staged batches. */
   attachmentStages?: ServerAttachmentStages
-  /** Absent means this deployment configured no Web Push. */
+  /** Absent means this deployment configured no push. */
   push?: {
-    /** Derived from the private key; the browser subscribes with it. */
-    publicKey: string
+    /**
+     * Web Push's key, derived from the VAPID private key, which a browser
+     * subscribes with; absent where Web Push is not configured.
+     */
+    publicKey?: string
+    /** Whether this deployment sends through APNs. */
+    apns: boolean
     registrations: PushRegistrations
   }
   /** Absent means this listener serves no MCP App files. */

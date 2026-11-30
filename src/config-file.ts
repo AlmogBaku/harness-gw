@@ -406,6 +406,26 @@ export const GATEWAY_ENV_OVERRIDES: readonly GatewayEnvOverride[] = [
     type: "string",
   },
   {
+    path: ["push", "apns", "privateKeyFile"],
+    suffix: "PUSH_APNS_PRIVATE_KEY_FILE",
+    type: "string",
+  },
+  {
+    path: ["push", "apns", "keyId"],
+    suffix: "PUSH_APNS_KEY_ID",
+    type: "string",
+  },
+  {
+    path: ["push", "apns", "teamId"],
+    suffix: "PUSH_APNS_TEAM_ID",
+    type: "string",
+  },
+  {
+    path: ["push", "apns", "topic"],
+    suffix: "PUSH_APNS_TOPIC",
+    type: "string",
+  },
+  {
     path: ["voice", "transcription", "provider"],
     suffix: "VOICE_TRANSCRIPTION_PROVIDER",
     type: "string",

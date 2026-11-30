@@ -1,6 +1,6 @@
 import { buildPushPayload } from "@block65/webcrypto-web-push"
 
-import type { PushMessage, PushRegistration } from "../../protocol/push"
+import type { PushMessage, WebPushRegistration } from "../../protocol/push"
 import {
   parsePushEndpoint,
   resolvePublicAddresses,
@@ -8,7 +8,7 @@ import {
 } from "./endpoint"
 
 /** How long a push service may hold an undelivered message. */
-const TTL_SECONDS = 3_600
+export const TTL_SECONDS = 3_600
 
 /** Input needs answering now; a finished run can wait behind the screen lock. */
 export type PushUrgency = "normal" | "high"
@@ -19,12 +19,13 @@ export type PushSendResult = {
   status?: number
 }
 
-/** What one device the gateway sends to is addressed by. */
-export type PushTarget = Pick<PushRegistration, "subscription">
+/** What one Web Push device is addressed by. */
+export type PushTarget = Pick<WebPushRegistration, "subscription">
 
-export interface PushSender {
+/** One transport's sender, to a device as that transport addresses it. */
+export interface PushSender<Target = PushTarget> {
   send(
-    target: PushTarget,
+    target: Target,
     message: PushMessage,
     urgency: PushUrgency
   ): Promise<PushSendResult>
@@ -87,11 +88,21 @@ const DROP_ORDER: readonly (readonly string[])[] = [
   ["agentName"],
 ]
 
-/** `message` with as little of its text dropped as one record needs. */
-export function fitPushMessage(message: PushMessage): PushMessage {
+/** Whether `message` fits one Web Push record. */
+const fitsOneRecord = (message: PushMessage) =>
+  encoder.encode(JSON.stringify(message)).byteLength <= MAX_PLAINTEXT_BYTES
+
+/**
+ * `message` with as little of its text dropped as `fits` needs, by default
+ * one Web Push record; the ids always travel.
+ */
+export function fitPushMessage(
+  message: PushMessage,
+  fits: (message: PushMessage) => boolean = fitsOneRecord
+): PushMessage {
   return DROP_ORDER.reduce(
     (fitted, fields) =>
-      encoder.encode(JSON.stringify(fitted)).byteLength <= MAX_PLAINTEXT_BYTES
+      fits(fitted)
         ? fitted
         : (Object.fromEntries(
             Object.entries(fitted).filter(([field]) => !fields.includes(field))
