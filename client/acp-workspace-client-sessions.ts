@@ -24,6 +24,7 @@ import type { Logger } from "../lifecycle"
 import { SILENT_LOGGER } from "./connection"
 import { subscribeHgwNotification } from "./hgw-notification"
 import { callEach } from "./log"
+import { tolerant } from "./tolerant"
 import type { AcpConnection } from "./types"
 
 /**
@@ -278,7 +279,7 @@ export function createAcpSessionStore({
       return
     }
     if (!SessionUpdate.isPlanUpdate(update)) return
-    const plan = HgwPlanMetaSchema.safeParse(meta)
+    const plan = tolerant(HgwPlanMetaSchema).safeParse(meta)
     if (plan.success) setTodos(sessionId, plan.data.todos)
   }
 

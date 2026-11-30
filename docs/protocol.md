@@ -22,9 +22,20 @@ Native runtimes keep their own transports behind the gateway (`src/adapters/`);
 `_meta.hgw.version`, the version of this extension (`HGW_EXTENSION_VERSION`,
 now `3`). A breaking change to anything in this document raises it; an
 addition (a new method, notification, field or extension flag a client may
-ignore) does not. A client that speaks another version must refuse the
-connection rather than guess: the SDK client closes without reconnecting, since
-a retry cannot change the gateway's version, and says why with an
+ignore) does not.
+
+The SDK client honours that. It reads what the gateway sends it, REST answers
+and `_meta.hgw` alike, dropping any key it does not know wherever it sits and
+validating every key it knows, so an installed client keeps working when a
+later gateway adds a field. An addition is a new optional key and
+nothing else: a value an enum or a literal does not name, or a union variant
+the client does not know, still fails to parse, as a known key of the wrong
+type does. What a client sends is the other way round: the gateway refuses a
+request carrying a key it does not know.
+
+A client that speaks another version must refuse the connection rather than
+guess: the SDK client closes without reconnecting, since a retry cannot change
+the gateway's version, and says why with an
 `HgwVersionMismatchError` holding both versions, `gatewayVersion` (undefined
 when the gateway announced no number) and `clientVersion`. A UI compares them to
 tell which side to update:
@@ -1291,9 +1302,10 @@ preference change travels.
 - **Discovery.** `GET /push` (`PushInfoSchema`) answers Web Push's `status`,
   `not-configured` or `available` with the VAPID `publicKey`, and adds
   `apns: true` only where the deployment also sends through APNs. A deployment
-  without APNs answers exactly as it did before APNs existed. The response is a
-  strict object, so an SDK client from 0.17.0 or earlier refuses one that
-  carries `apns`.
+  without APNs answers exactly as it did before APNs existed. An SDK client
+  from 0.17.0 or earlier reads the response strictly, so it refuses one that
+  carries `apns`; a later one ignores keys it does not know (see
+  [Version](#version)).
 - **Registration** (`PUT /push/subscriptions`, `PushRegistrationSchema`), a
   union on `transport`:
 

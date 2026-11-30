@@ -32,6 +32,7 @@ import { captureLogs } from "../test/support/log-capture"
 
 import { createAcpConnection } from "./connection"
 import { PART_GRACE_MS, REQUEST_DEADLINE_MS } from "./limits"
+import type { HgwWorkspaceCapabilities } from "./hgw-client"
 import { composerCapabilities } from "./test-capabilities"
 import { pipedSockets } from "./test-socket"
 import type { AcpConnection, AcpPendingRequest, AcpSessionSetup } from "./types"
@@ -543,6 +544,53 @@ describe("ACP connection", () => {
       const setup = vi.fn()
       connection.subscribe(sessionId, { setup })
       expect(setup.mock.calls).toEqual([[setupOn("opus")]])
+      connection.close()
+    }
+  )
+
+  /** Capabilities a later gateway sends: keys at their top and inside one. */
+  const laterCapabilities = () => {
+    const known = composerCapabilities()
+    return {
+      ...known,
+      region: "eu",
+      workspace: {
+        ...known.workspace,
+        models: { ...known.workspace.models, picker: "grid" },
+      },
+    }
+  }
+
+  it.each([
+    [
+      "keys it does not know, as the ones it knows",
+      laterCapabilities(),
+      setupOn("opus"),
+    ],
+    [
+      "a known key it cannot read, by leaving them out",
+      { ...laterCapabilities(), workspace: 5 },
+      {
+        configOptions: setupOn("opus").configOptions,
+        availableCommands: setupOn("opus").availableCommands,
+      },
+    ],
+  ])(
+    "reads a setup answer whose capabilities carry %s",
+    async (_case, capabilities, handed) => {
+      const gateway = createGatewayAgent({
+        setup: {
+          ...setupOn("opus"),
+          capabilities: capabilities as unknown as HgwWorkspaceCapabilities,
+        },
+      })
+      const connection = connectInProcess(gateway)
+      const { sessionId } = await connection.newSession({ agentId: AGENT_ID })
+
+      const setup = vi.fn()
+      connection.subscribe(sessionId, { setup })
+
+      expect(setup.mock.calls).toEqual([[handed]])
       connection.close()
     }
   )

@@ -80,6 +80,7 @@ import {
   type RequestTier,
 } from "./limits"
 import { callEach, loggedId, loggedStream } from "./log"
+import { tolerant } from "./tolerant"
 import type {
   AcpConnection,
   AcpConnectionOutage,
@@ -263,8 +264,8 @@ export function setupOfUpdate(
   if (SessionUpdate.isConfigOptionUpdate(update))
     return { configOptions: update.configOptions }
   if (!SessionUpdate.isAvailableCommandsUpdate(update)) return undefined
-  const capabilities =
-    HgwAvailableCommandsMetaSchema.safeParse(meta).data?.capabilities
+  const capabilities = tolerant(HgwAvailableCommandsMetaSchema).safeParse(meta)
+    .data?.capabilities
   return {
     availableCommands: update.availableCommands,
     ...(capabilities ? { capabilities } : {}),
@@ -283,7 +284,7 @@ function setupOfAnswer(
     "configOptions" | "availableCommands" | "_meta"
   >
 ): AcpSessionSetup {
-  const capabilities = HgwSessionSetupResponseMetaSchema.safeParse(
+  const capabilities = tolerant(HgwSessionSetupResponseMetaSchema).safeParse(
     hgwMetaOf(answer._meta)
   ).data?.capabilities
   return {
@@ -672,7 +673,7 @@ function readEach<T>(
   const kept: T[] = []
   let unreadable: unknown
   for (const entry of entries) {
-    const read = schema.safeParse(entry)
+    const read = tolerant(schema).safeParse(entry)
     if (read.success) kept.push(read.data)
     else {
       unreadable = read.error
@@ -1290,7 +1291,7 @@ export function createAcpConnection(
 
   /** The Agent catalog, an entry at a time: one bad entry costs that Agent. */
   async function listAgents() {
-    const response = AgentsListEntriesSchema.parse(
+    const response = tolerant(AgentsListEntriesSchema).parse(
       await request(
         "short",
         (agent, options) =>
@@ -1899,7 +1900,7 @@ export function createAcpConnection(
 
     async steer(steer) {
       assertFrameFits(steer)
-      return HgwSteerResponseSchema.parse(
+      return tolerant(HgwSteerResponseSchema).parse(
         await request(
           "medium",
           (agent, options) =>
@@ -1934,7 +1935,7 @@ export function createAcpConnection(
       ).catch((error: unknown) => {
         throw agentUpdateError(error)
       })
-      return HgwAgentUpdateResponseSchema.parse(response)
+      return tolerant(HgwAgentUpdateResponseSchema).parse(response)
     },
 
     subscribeNotification: (method, listener) =>

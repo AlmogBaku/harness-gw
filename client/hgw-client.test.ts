@@ -95,6 +95,33 @@ describe("normalized AOS REST byte client", () => {
     })
   })
 
+  it("reads a response carrying keys it does not know, top level and nested, as the fields it knows, and still refuses a known one it cannot read", async () => {
+    const read = (body: unknown) =>
+      new HgwRemoteClient({
+        fetcher: vi.fn(async () => Response.json(body)),
+      }).runtimeInfo()
+    const known = runtimeInfo()
+    const later = {
+      ...known,
+      region: "eu",
+      runtime: { ...known.runtime, build: "7" },
+      capabilities: {
+        ...known.capabilities,
+        sessionPin: { status: "available", since: 2 },
+      },
+    }
+
+    await expect(read(later)).resolves.toEqual(known)
+    for (const unreadable of [
+      { ...later, status: 5 },
+      // A value an enum does not name is no new key: it still fails.
+      { ...later, status: "paused" },
+    ])
+      await expect(read(unreadable)).rejects.toMatchObject({
+        kind: "gateway-failure",
+      })
+  })
+
   it("uses a normalized error description instead of gateway response details", async () => {
     const client = new HgwRemoteClient({
       fetcher: vi.fn(async () =>

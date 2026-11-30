@@ -34,6 +34,7 @@ import {
   type McpAppToolCallRequest,
 } from "../protocol/mcp-apps"
 
+import { tolerant } from "./tolerant"
 import type { StagedAttachment } from "./workspace"
 
 /**
@@ -105,7 +106,7 @@ export type HgwRemoteClientOptions = {
 }
 
 async function normalizedError(response: Response) {
-  const parsed = ErrorResponseSchema.safeParse(
+  const parsed = tolerant(ErrorResponseSchema).safeParse(
     await response.json().catch(() => undefined)
   )
   return parsed.success ? parsed.data.error : undefined
@@ -175,7 +176,7 @@ export class HgwRemoteClient {
     } catch {
       throw new HgwClientError("gateway-failure", "Invalid gateway response")
     }
-    const parsed = schema.safeParse(payload)
+    const parsed = tolerant(schema).safeParse(payload)
     if (!parsed.success)
       throw new HgwClientError("gateway-failure", "Invalid gateway response")
     return parsed.data

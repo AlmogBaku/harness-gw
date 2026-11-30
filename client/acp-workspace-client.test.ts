@@ -957,6 +957,24 @@ describe("ACP workspace client", () => {
     expect(seen.at(-1)).toEqual([
       { id: "todo-1", label: "Draft", status: "active" },
     ])
+
+    // A later gateway's keys, on the payload and on an item, are left out.
+    const plan = (todo: Record<string, unknown>, sequence: number) =>
+      emitUpdate(
+        {
+          sessionUpdate: "plan_update",
+          plan: { type: "items", planId: HGW_PLAN_ID, entries: [] },
+        },
+        { sequence, turnId: "run-1", source: "later", todos: [todo] }
+      )
+    plan({ id: "todo-2", label: "Send", status: "pending", owner: "a" }, 4)
+    expect(seen.at(-1)).toEqual([
+      { id: "todo-2", label: "Send", status: "pending" },
+    ])
+    plan({ id: "todo-3", label: 5, status: "pending", owner: "a" }, 5)
+    expect(seen.at(-1)).toEqual([
+      { id: "todo-2", label: "Send", status: "pending" },
+    ])
   })
 
   it("maps workspace activity, its preview and the first connection's replay mark, and ignores read-state events", async () => {
