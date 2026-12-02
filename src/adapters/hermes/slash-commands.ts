@@ -16,6 +16,19 @@ const MAX_COMMAND_RESPONSE_BYTES = 1_048_576
 /** The catalog category holding the TUI's own extras, which run only there. */
 const TUI_CATEGORY = "TUI"
 
+/**
+ * Hermes' `desktop` surface for a command Hermes Desktop leaves to a control
+ * of its own. AOS has no such control, so it offers the command instead.
+ */
+const ADVANCED_SURFACE = "advanced"
+
+/**
+ * Hermes aliases listed under their own name, right after their command,
+ * because operators type them from habit; every other alias runs when typed
+ * but is not listed.
+ */
+const LISTED_ALIASES: readonly string[] = ["compact"]
+
 /** Where AOS takes a native command: listed, typed only, or not at all. */
 type SlashDisposition = "offered" | "hidden" | "dropped"
 
@@ -69,10 +82,10 @@ function tuiCommands(categories: unknown): ReadonlySet<string> {
 
 /**
  * Where AOS takes the command `name`, by Hermes' own `desktop` disposition: a
- * command whose surface is elsewhere (`terminal`, `messaging`, `advanced`,
- * `settings`, `composer-voice`) or that the TUI adds of its own is dropped; a
- * `hidden` one runs when typed but is not listed. A name the catalog says
- * nothing about, such as a skill, is offered.
+ * command whose surface is elsewhere (`terminal`, `messaging`, `settings`,
+ * `composer-voice`) or that the TUI adds of its own is dropped; a `hidden` one
+ * runs when typed but is not listed. An `advanced` command, and a name the
+ * catalog says nothing about, such as a skill, is offered.
  */
 function disposition(catalog: NativeCatalog, name: string): SlashDisposition {
   const key = `/${name}`
@@ -82,7 +95,27 @@ function disposition(catalog: NativeCatalog, name: string): SlashDisposition {
     : undefined
   const desktop = isRecord(entry) ? entry.desktop : undefined
   if (desktop === "hidden") return "hidden"
-  return typeof desktop === "string" ? "dropped" : "offered"
+  return typeof desktop === "string" && desktop !== ADVANCED_SURFACE
+    ? "dropped"
+    : "offered"
+}
+
+/** The listed aliases AOS takes, by the name of the command each one runs. */
+function listedAliases(catalog: NativeCatalog): ReadonlyMap<string, string[]> {
+  const aliases = new Map<string, string[]>()
+  for (const alias of LISTED_ALIASES) {
+    const key = `/${alias}`
+    const target =
+      catalog.canon && Object.hasOwn(catalog.canon, key)
+        ? catalog.canon[key]
+        : undefined
+    if (typeof target !== "string" || disposition(catalog, alias) !== "offered")
+      continue
+    const command = target.replace(/^\//u, "")
+    if (command !== alias)
+      aliases.set(command, [...(aliases.get(command) ?? []), alias])
+  }
+  return aliases
 }
 
 function parsedSlashInvocation(text: string) {
@@ -91,14 +124,25 @@ function parsedSlashInvocation(text: string) {
   return { name: match[1]!, args: match[2]?.trim() ?? "" }
 }
 
-/** The commands AOS lists: every offered one, in catalog order. */
+/**
+ * The commands AOS lists: every offered one, in catalog order, each followed
+ * by its listed aliases under the command's own description.
+ */
 export async function nativeSlashCommands(
   transport: HermesRpcTransport,
   params: Readonly<Record<string, unknown>>
 ): Promise<SlashCommand[]> {
   const catalog = await nativeCatalog(transport, params)
+  const aliases = listedAliases(catalog)
   const commands: SlashCommand[] = []
   const seen = new Set<string>()
+  /** Lists `command` once; true when the list is full. */
+  const list = (command: SlashCommand) => {
+    if (seen.has(command.name)) return false
+    seen.add(command.name)
+    commands.push(command)
+    return commands.length === MAX_SLASH_COMMANDS
+  }
   for (const pair of catalog.pairs) {
     if (
       !Array.isArray(pair) ||
@@ -111,15 +155,11 @@ export async function nativeSlashCommands(
       description:
         typeof pair[1] === "string" ? pair[1].slice(0, 4_096) : pair[1],
     })
-    if (
-      !parsed.success ||
-      seen.has(parsed.data.name) ||
-      disposition(catalog, parsed.data.name) !== "offered"
-    )
+    if (!parsed.success || disposition(catalog, parsed.data.name) !== "offered")
       continue
-    seen.add(parsed.data.name)
-    commands.push(parsed.data)
-    if (commands.length === MAX_SLASH_COMMANDS) break
+    const names = [parsed.data.name, ...(aliases.get(parsed.data.name) ?? [])]
+    for (const name of names)
+      if (list({ ...parsed.data, name })) return commands
   }
   return commands
 }

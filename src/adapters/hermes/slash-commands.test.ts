@@ -100,9 +100,13 @@ const PAIRS = [
   ["/quit", "Quit"],
   ["/density", "Toggle compact display"],
   ["/writing-plans", "Write an implementation plan"],
+  ["/compress", "Compress context"],
 ]
 const CANON = {
   "/help": "/help",
+  "/h": "/help",
+  "/compress": "/compress",
+  "/compact": "/compress",
   "/redraw": "/redraw",
   "/model": "/model",
   "/quit": "/quit",
@@ -115,6 +119,9 @@ const DISPOSED_CATALOG = {
   canon: CANON,
   commands: {
     "/help": surface(null),
+    "/h": surface(null),
+    "/compress": surface(null),
+    "/compact": surface(null),
     "/redraw": surface("terminal"),
     "/approve": surface("messaging"),
     "/insights": surface("advanced"),
@@ -133,11 +140,15 @@ const DISPOSED_CATALOG = {
 const OLDER_CATALOG = { pairs: PAIRS, canon: CANON }
 
 it.each([
-  ["with each command's surface", DISPOSED_CATALOG, ["help", "writing-plans"]],
+  [
+    "with each command's surface",
+    DISPOSED_CATALOG,
+    ["help", "insights", "writing-plans", "compress", "compact"],
+  ],
   [
     "without surfaces, as an older Hermes",
     OLDER_CATALOG,
-    PAIRS.map(([name]) => name!.slice(1)),
+    [...PAIRS.map(([name]) => name!.slice(1)), "compact"],
   ],
 ])(
   "lists only the commands AOS runs from a catalog %s",
@@ -150,6 +161,19 @@ it.each([
     expect(commands.map(({ name }) => name)).toEqual(names)
   }
 )
+
+it("lists /compact after /compress under its description, and no other alias", async () => {
+  const commands = await nativeSlashCommands(
+    { request: async () => DISPOSED_CATALOG },
+    {}
+  )
+
+  expect(commands.slice(-2)).toEqual([
+    { name: "compress", description: "Compress context" },
+    { name: "compact", description: "Compress context" },
+  ])
+  expect(commands.map(({ name }) => name)).not.toContain("h")
+})
 
 it("keeps the capability response usable when the native catalog is unavailable", async () => {
   const adapter = new HermesServerAdapter({
@@ -311,6 +335,7 @@ it.each([
 
 it.each([
   ["a hidden command", DISPOSED_CATALOG, "/model fast", "model fast"],
+  ["an advanced command", DISPOSED_CATALOG, "/insights", "insights"],
   [
     "a terminal command, from an older catalog",
     OLDER_CATALOG,
