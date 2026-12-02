@@ -231,7 +231,7 @@ describe("AOS ACP agent", () => {
       authMethods: [],
       _meta: {
         hgw: {
-          version: 3,
+          version: 4,
           role: "operator",
           extensions: {
             steer: true,

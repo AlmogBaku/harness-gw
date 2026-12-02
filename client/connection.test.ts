@@ -711,7 +711,7 @@ describe("ACP connection", () => {
     const connection = connectInProcess(gateway)
 
     await expect(connection.initialized).resolves.toEqual({
-      version: 3,
+      version: 4,
       role: "operator",
       extensions: expect.objectContaining({ readState: true, focus: true }),
     })

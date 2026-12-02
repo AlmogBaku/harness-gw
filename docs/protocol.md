@@ -20,7 +20,7 @@ Native runtimes keep their own transports behind the gateway (`src/adapters/`);
 
 `initialize` answers ACP's `protocolVersion: 2` and, in its top-level
 `_meta.hgw.version`, the version of this extension (`HGW_EXTENSION_VERSION`,
-now `3`). A breaking change to anything in this document raises it; an
+now `4`). A breaking change to anything in this document raises it; an
 addition (a new method, notification, field or extension flag a client may
 ignore) does not.
 
