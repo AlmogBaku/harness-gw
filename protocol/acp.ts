@@ -1,6 +1,8 @@
 import type { UnknownVariant } from "@agentclientprotocol/sdk/experimental/v2/unstable"
 import { z } from "zod"
 
+import { version as packageVersion } from "../package.json"
+
 import {
   AgentCatalogResponseSchema,
   AgentUpdateFields,
@@ -68,7 +70,25 @@ export function hgwAcpAgentPath(agentId: string) {
   return `${HGW_ACP_AGENTS_PATH}/${encodeURIComponent(agentId)}`
 }
 export const HGW_META_KEY = "hgw" as const
-export const HGW_EXTENSION_VERSION = 4 as const
+/**
+ * The harness-gw release, `major.minor.patch`, which the gateway announces as
+ * `_meta.hgw.version` and a client compares with its own. Only the major
+ * decides: a breaking change to the wire raises it, an addition raises the
+ * minor, and the patch never matters.
+ */
+export const HGW_VERSION: string = packageVersion
+
+const HGW_VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+
+/**
+ * The major of a `major.minor.patch` version; undefined for anything else,
+ * a pre-release, a number or a missing value included.
+ */
+export function hgwMajor(version: unknown): number | undefined {
+  if (typeof version !== "string") return undefined
+  const match = HGW_VERSION_PATTERN.exec(version)
+  return match ? Number(match[1]) : undefined
+}
 export const HGW_AUTH_METHOD_INVITE = "hgw-invite" as const
 export const HGW_ATTACHMENT_URI_SCHEME = "hgw-attachment:" as const
 export const HGW_ARTIFACT_URI_SCHEME = "artifact:" as const
@@ -173,7 +193,7 @@ export const HgwClientCapabilitiesMetaSchema = readObject({
 
 /** `InitializeResponse._meta.hgw` */
 export const HgwInitializeMetaSchema = readObject({
-  version: z.literal(HGW_EXTENSION_VERSION),
+  version: z.string().refine((version) => hgwMajor(version) !== undefined),
   role: RoleSchema,
   extensions: HgwExtensionsSchema,
 })

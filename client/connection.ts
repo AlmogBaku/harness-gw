@@ -38,7 +38,8 @@ import {
 import {
   ACP_PROTOCOL_VERSION,
   HGW_AUTH_METHOD_INVITE,
-  HGW_EXTENSION_VERSION,
+  HGW_VERSION,
+  hgwMajor,
   HGW_JSONRPC_ERRORS,
   HGW_MAX_FRAME_BYTES,
   HGW_METHODS,
@@ -1213,12 +1214,14 @@ export function createAcpConnection(
     })
     const announced = hgwMetaOf(response._meta)
     agentCapabilities = response.capabilities ?? undefined
-    // A retry cannot change the gateway's version, so a mismatch ends the
-    // connection instead of reconnecting against it.
-    if (announced?.version !== HGW_EXTENSION_VERSION) {
+    // Only the major decides: a gateway of another minor or patch speaks the
+    // same wire. A retry cannot change the gateway's version, so a mismatch
+    // ends the connection instead of reconnecting against it.
+    const gatewayMajor = hgwMajor(announced?.version)
+    if (gatewayMajor === undefined || gatewayMajor !== hgwMajor(HGW_VERSION)) {
       const error = new HgwVersionMismatchError(
-        typeof announced?.version === "number" ? announced.version : undefined,
-        HGW_EXTENSION_VERSION
+        gatewayMajor === undefined ? undefined : String(announced?.version),
+        HGW_VERSION
       )
       versionMismatch = error
       failInitialized?.(error)

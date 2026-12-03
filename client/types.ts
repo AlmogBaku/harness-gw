@@ -195,7 +195,7 @@ export interface AcpConnection {
   ): () => void
   /**
    * Set, before `status` turns `closed`, once a handshake finds the gateway
-   * speaking another hgw extension version: the first one, which fails
+   * speaking another major of the hgw wire: the first one, which fails
    * `initialized` with the same error, or a reconnect's, after `initialized`
    * has resolved. No other close sets it.
    */
