@@ -1275,6 +1275,8 @@ describe("server-side Hermes history projection", () => {
       { ...assistantText("a3", "Done"), finish_reason: "stop" },
       userRow("u3", "Again"),
       { ...assistantText("a4", "Declined"), finish_reason: "content_filter" },
+      userRow("u5", "Count"),
+      { ...assistantText("a6", "one, two"), finish_reason: "interrupted" },
       userRow("u4", "Then"),
       {
         ...assistantToolCall("a5", [
@@ -1293,6 +1295,7 @@ describe("server-side Hermes history projection", () => {
       undefined,
       StopReason.EndTurn,
       StopReason.Refusal,
+      StopReason.Cancelled,
       undefined,
     ])
   })
@@ -1315,36 +1318,57 @@ describe("server-side Hermes history projection", () => {
     expect(turn?.content.map((part) => part.type)).toEqual(["tool-call"])
   })
 
-  // A turn Hermes closed before it showed anything, a killed one's above all,
-  // ends as a failure, the one reply-less shape a reload shows; the boundary
-  // is never the Agent's words.
+  // A turn Hermes closed before it showed anything, stopped or killed, and
+  // stored no error of reads as stopped; one whose error Hermes stored reads
+  // as that failure. The boundary is never the Agent's words.
+  const stopped = { stopReason: StopReason.Cancelled }
   it.each([
     [
-      "an untyped notice",
+      "an untyped notice: stopped",
       {
         content:
           "Your request was not processed. Send it again if you still want me to carry it out.",
       },
+      stopped,
     ],
     [
-      "an untyped partial notice",
+      "an untyped partial notice: stopped",
       {
         content:
           "This turn did not complete. Some actions may already have run; verify their effects before resending.",
       },
+      stopped,
     ],
     [
-      "a typed row naming no error, as a killed turn's",
+      "a typed row naming no error, as a killed turn's: stopped",
       {
         content:
           "This turn did not complete. Some actions may already have run; verify their effects before resending.",
         display_kind: "failed_turn",
         display_metadata: null,
       },
+      stopped,
+    ],
+    [
+      "a typed row naming its error: failed, with Hermes' words",
+      {
+        content:
+          "Your request was not processed. Send it again if you still want me to carry it out.",
+        display_kind: "failed_turn",
+        display_metadata: { error: "Provider returned 503" },
+      },
+      {
+        status: {
+          type: "incomplete",
+          reason: "error",
+          error: "Hermes could not complete this turn.\nProvider returned 503",
+        },
+        turnErrorCode: "HGW_PROVIDER_RUN_FAILED",
+      },
     ],
   ])(
-    "replays a turn Hermes closed before it showed anything, with %s, as failed",
-    (_case, closing) => {
+    "replays a turn Hermes closed before it showed anything, with %s",
+    (_case, closing, ending) => {
       const messages = projectedMessages([
         userRow("u1", "Describe these"),
         { ...assistantText("a1", ""), ...closing, finish_reason: null },
@@ -1363,12 +1387,7 @@ describe("server-side Hermes history projection", () => {
         role: "assistant",
         content: [],
         createdAt: expect.any(String),
-        status: {
-          type: "incomplete",
-          reason: "error",
-          error: "Hermes could not complete this turn.",
-        },
-        turnErrorCode: "HGW_PROVIDER_RUN_FAILED",
+        ...ending,
       })
       expect(new Set(messages.map(({ id }) => id)).size).toBe(messages.length)
     }
@@ -1376,8 +1395,8 @@ describe("server-side Hermes history projection", () => {
 
   // Hermes types the boundary it closes a reply-less turn with, and names the
   // error of one that failed; a turn stopped or lost before any reply gets the
-  // same row with no error, which reads as stopped once the turn showed a
-  // call. A setup's own boundary is the guest lane's.
+  // same row with no error, which reads as stopped. A setup's own boundary is
+  // the guest lane's.
   const PARTIAL_NOTICE =
     "This turn did not complete. Some actions may already have run; verify their effects before resending."
   const boundary = (display_metadata?: unknown) => ({

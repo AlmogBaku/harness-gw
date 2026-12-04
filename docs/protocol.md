@@ -881,6 +881,15 @@ message, under `turnId: "history"`, and the live `state_update` names the
 turn's own `turnId`, so a reader marks the message failed from the one and
 ends the turn from the other, and the failure reads once.
 
+A turn the provider stored as stopped replays its Stop the same way: after the
+message's own parts, one `agent_message` upsert for the same `messageId`
+carries `_meta.hgw.stopReason: "cancelled"` (`HgwMessageStopMetaSchema`,
+`protocol/acp.ts`), the value the live turn's idle `state_update` ended with,
+and no `failure`. A turn stopped before any output replays as this upsert
+alone, with `content: []`, never with the provider's own notice of the end.
+Only a Stop rides a message so; a turn that ended any other way replays its
+parts alone.
+
 Two refusals end a prompt before anything is stored, so `session/prompt` itself
 answers `-32602` with the refusal's code as the error's `data.code`, for the
 client to word: `HGW_COMMAND_WITH_ATTACHMENTS` ("Slash commands cannot be sent

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 
 import type { SessionHistoryResponse } from "../../../protocol"
 import { guestErrorDescription } from "../../auth/guest-projection"
-import { TurnEventKind } from "../../core/events"
+import { StopReason, TurnEventKind } from "../../core/events"
 import {
   CommandRefusedError,
   type MemberAct,
@@ -208,41 +208,72 @@ describe("guest history projection", () => {
     expect(JSON.stringify(projected)).not.toContain("Hermes")
   })
 
-  it("keeps a restored failed turn that streamed no text", () => {
-    const projected = projectGuestHistory(
+  // A turn that streamed nothing still reads as failed or stopped; one that
+  // ended any other way shows a guest nothing.
+  it.each([
+    [
+      "failed",
       {
-        sessionId: "stored",
-        messages: [
-          {
-            id: "silent",
-            role: "assistant",
-            content: [],
-            createdAt: "2026-09-15T00:00:01.000Z",
-            status: {
-              type: "incomplete",
-              reason: "error",
-              error: "Hermes could not complete this turn.",
-            },
+        status: {
+          type: "incomplete" as const,
+          reason: "error" as const,
+          error: "Hermes could not complete this turn.",
+        },
+      },
+      [
+        {
+          id: "silent",
+          role: "assistant",
+          content: [],
+          createdAt: "2026-09-15T00:00:01.000Z",
+          status: {
+            type: "incomplete",
+            reason: "error",
+            error: guestErrorDescription("request_failed"),
           },
-        ],
-        total: 1,
-        limit: 200,
-        offset: 0,
-        nextOffset: 1,
-      },
-      "ref"
-    )
+        },
+      ],
+    ],
+    [
+      "stopped",
+      { stopReason: StopReason.Cancelled },
+      [
+        {
+          id: "silent",
+          role: "assistant",
+          content: [],
+          createdAt: "2026-09-15T00:00:01.000Z",
+          stopReason: StopReason.Cancelled,
+        },
+      ],
+    ],
+    ["ended", { stopReason: StopReason.EndTurn }, []],
+  ])(
+    "keeps a restored %s turn that streamed no text only when it failed or stopped",
+    (_ended, ending, expected) => {
+      const projected = projectGuestHistory(
+        {
+          sessionId: "stored",
+          messages: [
+            {
+              id: "silent",
+              role: "assistant",
+              content: [],
+              createdAt: "2026-09-15T00:00:01.000Z",
+              ...ending,
+            },
+          ],
+          total: 1,
+          limit: 200,
+          offset: 0,
+          nextOffset: 1,
+        },
+        "ref"
+      )
 
-    expect(projected.messages[0]).toMatchObject({
-      id: "silent",
-      content: [],
-      status: {
-        type: "incomplete",
-        reason: "error",
-        error: guestErrorDescription("request_failed"),
-      },
-    })
-  })
+      expect(projected.messages).toEqual(expected)
+    }
+  )
 
   it("never projects the provider detail of a restored failure to a guest", () => {
     const projected = projectGuestHistory(

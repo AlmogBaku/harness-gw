@@ -194,13 +194,16 @@ const STOP_REASONS: Record<string, StopReason> = {
   stop: StopReason.EndTurn,
   length: StopReason.MaxTokens,
   content_filter: StopReason.Refusal,
+  // A reply the operator stopped keeps its partial text under this reason
+  // (`agent/turn_api_call.py`).
+  interrupted: StopReason.Cancelled,
 }
 
 /**
  * The boundary rows `agent/turn_failure_copy.py` has Hermes append when a turn
  * ends with no assistant reply of its own. Hermes writes them for a stopped
- * turn and a failed one alike, so a failure that showed something reads as
- * stopped once reloaded, and one that showed nothing as failed.
+ * turn and a failed one alike; an untyped one names no error, so a turn it
+ * closes reads as stopped once reloaded.
  */
 const FAILED_TURN_NOTICES: readonly string[] = [
   "Your request was not processed. Send it again if you still want me to carry it out.",
@@ -223,7 +226,7 @@ const FAILED_TURN_DISPLAY_KIND = "failed_turn"
  * names its error (`agent/conversation_loop.py` `_failed_turn_display_metadata`:
  * `error` and `error_surface`), as a retained failed turn restored on the old
  * wire. Hermes writes the same row, with no error, for a turn stopped or lost
- * before any reply, which reads as stopped where its turn showed something.
+ * before any reply, which reads as stopped.
  */
 function failedTurnOutcome(value: JsonRecord) {
   const metadata = isRecord(value.display_metadata)
@@ -611,7 +614,8 @@ export function projectHermesHistory(
     // The boundary Hermes closes a turn with that ended without a reply, a
     // killed one included (`agent/turn_failure_copy.py`
     // `FAILED_TURN_DISPLAY_KIND`): no prose of the model's, but the turn's
-    // failure, which a reload shows as the live turn's was shown.
+    // failure where it names one, which a reload shows as the live turn's
+    // was shown, and its Stop where it names none.
     const failedTurn =
       role === "assistant" && value.display_kind === FAILED_TURN_DISPLAY_KIND
     const row =
@@ -772,15 +776,11 @@ export function projectHermesHistory(
     // Only an assistant message spans more than one row, so only its end is
     // worth recording: every other role completed where it was created.
     if (role === "assistant") contributed(messageIndex, value)
-    // A turn Hermes closed before it showed anything, a killed one's above
-    // all, would replay as nothing: it ends as the failure the catalogue
-    // names, the one shape a reload shows a reply-less turn in. Hermes'
-    // notice is its record of the end, never the Agent's words.
-    const outcome =
-      failure ??
-      (interrupted && content.length === 0 ? failureOutcome({}) : undefined)
-    // A message's newest row says how it stopped.
-    const stopReason = outcome
+    // A message's newest row says how it stopped. Only a turn Hermes stored
+    // the error of failed: one it closed with none, stopped or killed before
+    // it showed anything included, was stopped. Hermes' notice is its record
+    // of the end, never the Agent's words.
+    const stopReason = failure
       ? undefined
       : interrupted
         ? StopReason.Cancelled
@@ -791,7 +791,7 @@ export function projectHermesHistory(
       const merged: SessionMessage = {
         ...previousAssistant,
         content,
-        ...outcome,
+        ...failure,
       }
       if (stopReason) merged.stopReason = stopReason
       else delete merged.stopReason
@@ -815,7 +815,7 @@ export function projectHermesHistory(
         // flag lets a from-start replay announce it once.
         ...(correction ? { correction: true as const } : {}),
         ...(opening ? { opensTurn: true as const } : {}),
-        ...outcome,
+        ...failure,
       })
     }
   })

@@ -5,9 +5,11 @@ import type { SessionHistoryResponse } from "../../../protocol"
 import {
   HGW_META_KEY,
   HgwMessageFailureMetaSchema,
+  HgwMessageStopMetaSchema,
   HgwPlanMetaSchema,
   HgwToolCallMetaSchema,
 } from "../../../protocol/acp"
+import { StopReason } from "../../core/events"
 import { persistedCorrections, withoutLiveRows } from "../../core/replay-page"
 import type { AcpOutbound } from "../types"
 import { translateHistory } from "./history"
@@ -444,24 +446,54 @@ describe("translateHistory", () => {
     ])
   })
 
-  // ACP replays no past state, so a stored failure rides on the message it
-  // ended, after whatever the message streamed, and leaves that content.
+  // ACP replays no past state, so a stored failure or Stop rides on the
+  // message it ended, after whatever the message streamed, and leaves that
+  // content.
+  const failed = {
+    ended: "failed",
+    stored: {
+      status: {
+        type: "incomplete" as const,
+        reason: "error" as const,
+        error: "The model provider rejected this turn.",
+      },
+      turnErrorCode: "provider_rejected",
+    },
+    marker: {
+      failure: {
+        message: "The model provider rejected this turn.",
+        code: "provider_rejected",
+        at: "2026-09-19T09:00:04.000Z",
+      },
+    },
+    schema: HgwMessageFailureMetaSchema,
+  }
+  const stopped = {
+    ended: "stopped",
+    stored: { stopReason: StopReason.Cancelled },
+    marker: { stopReason: "cancelled" },
+    schema: HgwMessageStopMetaSchema,
+  }
+  const nothing = {
+    streamed: "nothing",
+    content: [],
+    parts: [],
+    upsert: { content: [] },
+  }
+  const text = {
+    streamed: "text",
+    content: [{ type: "text" as const, text: "Reading the" }],
+    parts: ["agent_message", "agent_message_chunk"],
+    upsert: {},
+  }
   it.each([
-    {
-      streamed: "nothing",
-      content: [],
-      parts: [],
-      upsert: { content: [] },
-    },
-    {
-      streamed: "text",
-      content: [{ type: "text" as const, text: "Reading the" }],
-      parts: ["agent_message", "agent_message_chunk"],
-      upsert: {},
-    },
+    { ...failed, ...nothing },
+    { ...failed, ...text },
+    { ...stopped, ...nothing },
+    { ...stopped, ...text },
   ])(
-    "replays a failed turn that streamed $streamed as its message, carrying its failure",
-    ({ content, parts, upsert }) => {
+    "replays a $ended turn that streamed $streamed as its message, carrying how it ended",
+    ({ stored, marker, schema, content, parts, upsert }) => {
       const updates = updatesOf(
         translateHistory({
           ...history,
@@ -471,12 +503,7 @@ describe("translateHistory", () => {
               role: "assistant",
               content,
               createdAt: "2026-09-19T09:00:04.000Z",
-              status: {
-                type: "incomplete",
-                reason: "error",
-                error: "The model provider rejected this turn.",
-              },
-              turnErrorCode: "provider_rejected",
+              ...stored,
             },
           ],
         })
@@ -491,20 +518,10 @@ describe("translateHistory", () => {
         messageId: "a3",
         ...upsert,
         _meta: {
-          [HGW_META_KEY]: {
-            sequence: 0,
-            turnId: "history",
-            failure: {
-              message: "The model provider rejected this turn.",
-              code: "provider_rejected",
-              at: "2026-09-19T09:00:04.000Z",
-            },
-          },
+          [HGW_META_KEY]: { sequence: 0, turnId: "history", ...marker },
         },
       })
-      expect(
-        HgwMessageFailureMetaSchema.parse(aosMeta(updates.at(-1)!)).failure
-      ).toMatchObject({ message: "The model provider rejected this turn." })
+      expect(schema.parse(aosMeta(updates.at(-1)!))).toEqual(marker)
     }
   )
 
@@ -537,7 +554,7 @@ describe("translateHistory", () => {
     expect(failure.message).toBe("x".repeat(4_096))
   })
 
-  it("replays a message with no renderable content and no artifact as nothing", () => {
+  it("replays a message with no renderable content, no artifact and no Stop as nothing", () => {
     expect(
       translateHistory({
         ...history,
@@ -549,6 +566,7 @@ describe("translateHistory", () => {
               { type: "data", name: "hgw.artifact", data: { id: "art-2" } },
             ],
             createdAt: "2026-09-19T09:00:03.000Z",
+            stopReason: StopReason.EndTurn,
           },
         ],
       })

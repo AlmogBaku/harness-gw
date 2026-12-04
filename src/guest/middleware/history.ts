@@ -17,7 +17,7 @@ import {
   type MemberEvent,
   type Middleware,
 } from "../../core/member"
-import { TurnEventKind } from "../../core/events"
+import { StopReason, TurnEventKind } from "../../core/events"
 import { appCallPassesWhole } from "./app-servers"
 import { refusedText } from "./commands"
 import { ARTIFACT_PART_NAME, guestArtifact } from "./artifacts"
@@ -99,10 +99,13 @@ export function projectGuestHistory(
       message.role === "assistant" && message.status?.type === "incomplete"
         ? publicTurnError(message.turnErrorCode)
         : undefined
+    // How a turn stopped is the guest's, as its live end is.
+    const { stopReason } = message
     opensTurn ||= message.opensTurn === true
     if (
       content.length === 0 &&
       failure === undefined &&
+      stopReason !== StopReason.Cancelled &&
       !message.attachments?.length
     )
       continue
@@ -119,6 +122,7 @@ export function projectGuestHistory(
       ...(message.role === "user" && message.attachments?.length
         ? { attachments: message.attachments }
         : {}),
+      ...(stopReason ? { stopReason } : {}),
       ...(failure
         ? {
             status: {
