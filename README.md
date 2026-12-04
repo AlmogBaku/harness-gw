@@ -64,7 +64,7 @@ You need a running harness. Hermes is the primary one; see
    docker run --rm \
      -v "$PWD/config.yaml:/run/harness-gw/config.yaml:ro" \
      -v "$PWD/hermes-token:/run/secrets/hermes-token:ro" \
-     ghcr.io/almogbaku/harness-gw:0.20.0 \
+     ghcr.io/almogbaku/harness-gw:1.0.0 \
      config check --config /run/harness-gw/config.yaml
    ```
 
@@ -74,7 +74,7 @@ You need a running harness. Hermes is the primary one; see
    docker run --rm -p 127.0.0.1:4100:4100 \
      -v "$PWD/config.yaml:/run/harness-gw/config.yaml:ro" \
      -v "$PWD/hermes-token:/run/secrets/hermes-token:ro" \
-     ghcr.io/almogbaku/harness-gw:0.20.0 \
+     ghcr.io/almogbaku/harness-gw:1.0.0 \
      serve --config /run/harness-gw/config.yaml
    ```
 
@@ -179,3 +179,12 @@ A `v*` tag matching `package.json`'s version runs `release.yml`. After the
 protected `release` environment is approved, it publishes `@harness-gw/sdk` to
 npm with provenance and pushes a multi-arch image to GHCR with a build
 attestation.
+
+The version's major is a promise about the wire (`docs/protocol.md`, Version).
+A client connects only to a gateway of its own major, so a release that a
+client built on the previous release cannot use raises the major: a changed
+or removed method, field or event, and any breaking change to `@harness-gw/sdk`.
+A release that only adds something a client may ignore raises the minor, and
+one that changes nothing on the wire raises the patch. Deploy a new major
+together with clients built on it: the gateway refuses every client of
+another major.
