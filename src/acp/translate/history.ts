@@ -7,6 +7,7 @@ import {
   HgwMessageMetaSchema,
   type HgwMessageFailureMeta,
   type HgwMessageMeta,
+  type HgwMessageStopMeta,
 } from "../../../protocol/acp"
 import type {
   AcpOutbound,
@@ -14,8 +15,9 @@ import type {
   TranslateContext,
   TranslateHistory,
 } from "../types"
-import { CompactionStatus, TurnEventKind } from "../../core/events"
+import { CompactionStatus, StopReason, TurnEventKind } from "../../core/events"
 import {
+  ACP_STOP_REASON,
   artifactOutbound,
   chunkOutbound,
   compactionUpdate,
@@ -27,6 +29,7 @@ import {
   update,
 } from "./updates"
 import { translateChildUpdate } from "./children"
+import { storedAttachmentUri } from "../prompt-content"
 
 type MessagePart = SessionMessage["content"][number]
 type ToolCallPart = Extract<MessagePart, { type: "tool-call" }>
@@ -63,6 +66,24 @@ function contentBlocks(parts: readonly MessagePart[]): Built<ContentBlock>[] {
   return parts.flatMap((part) =>
     part.type === "text" ? [{ type: "text", text: part.text }] : []
   )
+}
+
+/**
+ * A stored message's files as the `resource_link`s that follow its text, as
+ * its live echo showed them: each by its stored name and content type, under
+ * the link its stored id makes (`storedAttachmentUri`).
+ */
+function attachmentBlocks(
+  attachments: SessionMessage["attachments"]
+): Built<ContentBlock>[] {
+  return (attachments ?? []).map((attachment) => ({
+    type: "resource_link",
+    uri: storedAttachmentUri(attachment.id),
+    name: attachment.name,
+    ...(attachment.contentType === undefined
+      ? {}
+      : { mimeType: attachment.contentType }),
+  }))
 }
 
 /**
@@ -157,25 +178,43 @@ function turnOpeningOutbound(message: SessionMessage): AcpOutbound[] {
 }
 
 /**
- * The failure a provider stored on an assistant message, on the message
- * itself (`HgwMessageFailureMetaSchema`): ACP replays no past `state_update`,
- * and the live turn's current state follows the replay on its own. The upsert
- * follows the message's `parts`, whose content it leaves, and starts one that
- * streamed nothing from empty, so a failure before any output still shows.
- * Its words are cut to what the schema carries, as the live failure's are:
- * the member's stack masked them already, which can lengthen them.
+ * How a stored assistant message's turn ended short, as the live turn's idle
+ * `state_update` said it: the failure the provider stored
+ * (`HgwMessageFailureMetaSchema`), or a Stop (`HgwMessageStopMetaSchema`).
+ * A failure's words are cut to what the schema carries, as the live
+ * failure's are: the member's stack masked them already, which can lengthen
+ * them.
  */
-function failureOutbound(
+function endingMeta(
+  message: SessionMessage
+): HgwMessageFailureMeta | HgwMessageStopMeta | undefined {
+  if (message.status?.type === "incomplete")
+    return {
+      failure: {
+        message: message.status.error.slice(0, FAILURE_MESSAGE_MAX),
+        ...(message.turnErrorCode ? { code: message.turnErrorCode } : {}),
+        at: message.completedAt ?? message.createdAt,
+      },
+    }
+  if (message.stopReason === StopReason.Cancelled)
+    return { stopReason: ACP_STOP_REASON[message.stopReason] }
+  return undefined
+}
+
+/**
+ * How a stored turn ended short, on the message itself (`endingMeta`): ACP
+ * replays no past `state_update`, and the live turn's current state follows
+ * the replay on its own. The upsert follows the message's `parts`, whose
+ * content it leaves, and starts one that streamed nothing from empty, so a
+ * turn that failed or was stopped before any output still shows.
+ */
+function endingOutbound(
   context: TranslateContext,
   message: SessionMessage,
   parts: readonly AcpOutbound[]
 ): AcpOutbound[] {
-  if (message.status?.type !== "incomplete") return []
-  const failure: HgwMessageFailureMeta["failure"] = {
-    message: message.status.error.slice(0, FAILURE_MESSAGE_MAX),
-    ...(message.turnErrorCode ? { code: message.turnErrorCode } : {}),
-    at: message.completedAt ?? message.createdAt,
-  }
+  const ending = endingMeta(message)
+  if (ending === undefined) return []
   const started = parts.some(
     (item) =>
       item.kind === "update" &&
@@ -187,7 +226,7 @@ function failureOutbound(
       sessionUpdate: "agent_message",
       messageId: message.id,
       ...(started ? {} : { content: [] }),
-      _meta: { [HGW_META_KEY]: { ...turnMeta(context), failure } },
+      _meta: { [HGW_META_KEY]: { ...turnMeta(context), ...ending } },
     }),
   ]
 }
@@ -290,8 +329,9 @@ function activityUpdate(message: SessionActivityMessage) {
 
 /**
  * The Session's stored conversation as standard updates: each message once,
- * and no turn state, since no past state still stands; a stored failure rides
- * on its message. The live turn's state follows the replay on its own.
+ * and no turn state, since no past state still stands; a stored failure or
+ * Stop rides on its message. The live turn's state follows the replay on its
+ * own.
  */
 export const translateHistory = ((history) => {
   const context = HISTORY_CONTEXT
@@ -304,7 +344,7 @@ export const translateHistory = ((history) => {
         ...turnOpeningOutbound(message),
         ...partsOutbound(message, context),
       ]
-      outbound.push(...parts, ...failureOutbound(context, message, parts))
+      outbound.push(...parts, ...endingOutbound(context, message, parts))
     } else if (message.role === "system")
       outbound.push(...partsOutbound(message, context))
     else {
@@ -312,7 +352,10 @@ export const translateHistory = ((history) => {
         update({
           sessionUpdate: "user_message",
           messageId: message.id,
-          content: contentBlocks(message.content),
+          content: [
+            ...contentBlocks(message.content),
+            ...attachmentBlocks(message.attachments),
+          ],
         })
       )
       // The turn exists before anything lands on it, so the attachment it

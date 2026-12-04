@@ -506,6 +506,18 @@ export const HgwMessageFailureMetaSchema = readObject({
 })
 export type HgwMessageFailureMeta = z.infer<typeof HgwMessageFailureMetaSchema>
 
+/**
+ * `_meta.hgw` of a replayed `agent_message` upsert whose message the provider
+ * stored as stopped: what the live turn's idle `state_update` said by its
+ * `stopReason`, which a replay does not send. It follows the message's parts
+ * and leaves their content as it stands, as a failure's upsert does; one that
+ * streamed nothing starts from `content: []`.
+ */
+export const HgwMessageStopMetaSchema = readObject({
+  stopReason: z.literal("cancelled"),
+})
+export type HgwMessageStopMeta = z.infer<typeof HgwMessageStopMetaSchema>
+
 const CountSchema = z.number().int().nonnegative()
 
 /** What a turn cost, as the provider priced it; ISO 4217 currency. */

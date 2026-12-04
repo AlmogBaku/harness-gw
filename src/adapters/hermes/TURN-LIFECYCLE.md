@@ -1,17 +1,28 @@
 # Hermes turn lifecycle
 
-This document explains how the Hermes `/api/ws` protocol represents one model
-turn and how the AOS Hermes adapter maps that turn to the gateway-owned turn
-vocabulary defined in `src/core/events.ts`. The ACP layer then
+This document explains how the Hermes gateway's session wire represents one
+model turn and how the AOS Hermes adapter maps that turn to the gateway-owned
+turn vocabulary defined in `src/core/events.ts`. The ACP layer then
 delivers those events to the browser. This is a reference for contributors
 changing `gateway.ts`, `gateway-socket.ts`, `run.ts`, recovery, or history.
 
 ## The socket is not the turn
 
-Hermes exposes a persistent, multiplexed JSON-RPC WebSocket at `/api/ws`. One
-connection carries requests and events for multiple Sessions. Opening or
-closing that socket is a connection-lifecycle event; it does not start or end a
+The Hermes gateway (`hermes gateway run`, Webapp listener) exposes a
+persistent, multiplexed JSON-RPC WebSocket at `/api/ws`. One connection
+carries requests and events for multiple Sessions. Its first frame is the
+`gateway.ready` event, whose payload names the `replay_epoch` and must carry
+`session_authority: true`; a listener whose frame does not, such as the
+standalone dashboard, is refused and nothing is written on it. Opening or
+closing the socket is a connection-lifecycle event; it does not start or end a
 model turn.
+
+Every event of a Session arrives as `{type, session_id, payload, seq,
+replay_epoch, execution_generation?, admission_id?}`. `seq` numbers the
+Session's stream within its `replay_epoch`. `execution_generation` names the
+execution a frame belongs to, which a Stop or a steer presents back, and
+`admission_id` names the admitted prompt it runs for. Events of a background
+helper after its parent turn ended carry no generation.
 
 The layers have separate responsibilities:
 
@@ -26,6 +37,48 @@ The layers have separate responsibilities:
 
 Do not infer turn completion from a request acknowledgement, a tool result, a
 socket close, or the end of an individual assistant text segment.
+
+## Submitting and following a turn
+
+A Session must be resumed or created on the socket before it is written to.
+Every Session-scoped call names the Session and its `profile`. A resume that
+lists a turn Hermes lost when its process died, as an `unknown` admission, is
+followed by `prompt.resolve_unknown` for it, before the Session is used.
+`prompt.submit` carries a fresh `submission_id` and the text (an image rides as
+`attachments`, staged first with `image.attach_bytes`). Hermes answers
+`status: "queued"` with an `admission_id`; the adapter follows that admission,
+and the frames carrying it, as the turn. A frame naming an admission the run
+never followed belongs to another turn and is not applied to this one. The same
+admission id names the prompt's message, live and in history, so a compaction
+that rewrites row ids does not change it. The message id is
+`hermes-admission-<id>`; a row stored without an admission keeps
+`hermes-row-<id>`. A turn recovered after a restart, and a turn Hermes starts
+itself, name their message the same way history does.
+
+Edit and Retry are two writes: `session.mutate` `rewind` to the message, then
+a plain `prompt.submit`. A refused rewind sends nothing. When the edit brings no
+attachments of its own, the replaced message's images are staged again before
+the rewind and ride the send, and its files are sent again by their reference
+lines; if staging fails, nothing is rewound, and the turn handle reports what
+was re-sent (`resentAttachments`).
+
+Stop is `prompt.cancel` for each admission the turn follows, so a Stop sent
+before the turn's first frame names no older execution, and `session.interrupt`
+with the `execution_generation` the turn runs in when no admission is known. A
+steer is `session.redirect` with that generation. A stale generation is
+refused, and the adapter then reads the Session's status and settles as it
+shows. A steer answered `stale_generation`, or `rejected` with `delivered:
+false`, is reported as not applied; a plain `rejected` is reported as
+uncertain. Neither ends or splits the turn.
+
+## Replay
+
+A turn keeps running while the socket is down. After a reconnect the adapter
+asks `session.events.since` for the frames past its `last_sequence` in its
+`replay_epoch`. Hermes answers a cursor it cannot continue (another epoch, or
+behind what its ring still holds) with no frames and as truncated; a changed
+epoch or a truncated answer ends in a reset from history
+(`HGW_RESET_REQUIRED`), not in a guess.
 
 ## Native event boundaries
 
@@ -147,16 +200,19 @@ gateway-owned vocabulary for the browser):
 AOS vendors `JsonRpcGatewayClient` and its companions byte-identical from
 `NousResearch/hermes-agent apps/shared` at commit
 `47685348eaca9d673719003b9e03a71becfa6423` into
-`vendor/hermes-shared/`. The vendored client owns correlation, per-call
-timeouts and `AbortSignal`, JSON-RPC error typing, the `gateway.ping`
-heartbeat, socket generations, and server-to-client request routing. The AOS
-`gateway.ts` wrapper owns the token dial (the token re-read on every dial),
-eager dial and jittered redial, 20 s heal grace, a 4401 latch that holds until
-the token changes, 8 MiB wire-fault guard, 2 MiB event drop, bounded
-JSON, three-way error classification (rejected with code / uncertain when
-written / unavailable when nothing was written), one event fan-out, epoch
-changes, and `close()`. Vendored replay is disabled (`replay: false`) because
-`run.ts` owns native replay and catch-up.
+`vendor/hermes-shared/`. That pin is the client's, not a statement of the
+Hermes release the adapter talks to: the adapter follows the gateway's
+session wire, which the vendored client does not interpret. The vendored client
+owns correlation, per-call timeouts and `AbortSignal`, JSON-RPC error typing,
+the `gateway.ping` heartbeat, socket generations, and server-to-client request
+routing. The AOS `gateway.ts` wrapper owns the token dial (the token re-read on
+every dial), eager dial and jittered redial, 20 s heal grace, a 4401 latch that
+holds until the token changes, the `session_authority` check on `gateway.ready`,
+8 MiB wire-fault guard, 2 MiB event drop, bounded JSON, three-way error
+classification (rejected with code / uncertain when written / unavailable when
+nothing was written), one event fan-out, epoch changes, and `close()`.
+Vendored replay is disabled (`replay: false`) because `run.ts` owns native
+replay and catch-up.
 
 See [`vendor/hermes-shared/UPSTREAM.md`](vendor/hermes-shared/UPSTREAM.md) for
 per-file hashes, the shim rationale, and the sync recipe. When the pinned

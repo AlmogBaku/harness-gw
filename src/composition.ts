@@ -469,19 +469,27 @@ export async function createConfiguredGateway(
           },
         }
       : {}),
-    health: () => ({
-      links: [
-        {
-          name: runtimeInstance.id,
-          state: runtimeInstance.runtime.link.state(),
+    health: () => {
+      const { link } = runtimeInstance.runtime
+      const state = link.state()
+      // Why a lost link is down, where its runtime knows: a credential it
+      // refused reads as `runtime_authentication_required`.
+      const failure = state === "lost" ? link.failure?.() : undefined
+      return {
+        links: [
+          {
+            name: runtimeInstance.id,
+            state,
+            ...(failure === undefined ? {} : { failure }),
+          },
+        ],
+        gauges: {
+          sockets: acpService.sockets() + (guest?.acpService.sockets() ?? 0),
+          memberships: channels.memberships(),
+          ...sessions.gauges(),
         },
-      ],
-      gauges: {
-        sockets: acpService.sockets() + (guest?.acpService.sockets() ?? 0),
-        memberships: channels.memberships(),
-        ...sessions.gauges(),
-      },
-    }),
+      }
+    },
     readiness: async () => {
       try {
         return (await runtimeInstance.runtime.runtimeInfo()).status ===

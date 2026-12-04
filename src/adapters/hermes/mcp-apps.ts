@@ -31,7 +31,7 @@ import {
   mcpToolCatalog,
   type McpToolNames,
 } from "../../mcp-apps/tool-names"
-import { isSessionGone } from "./attachment-registry"
+import { bindingRefused } from "./attachment-registry"
 import {
   HermesRpcRejectedError,
   HermesUnavailableError,
@@ -41,7 +41,13 @@ import {
 } from "./gateway"
 import { MAX_SOCKET_FRAME_BYTES } from "./gateway-socket"
 import { HERMES_MCP_TOOL_NAMES } from "./mcp-tool-names"
-import { isRecord, parseJson, trimmedText, unwrappedToolText } from "./native"
+import {
+  isRecord,
+  parseJson,
+  sessionParams,
+  trimmedText,
+  unwrappedToolText,
+} from "./native"
 import { projectHermesToolCall, unwrapToolCall } from "./tool-data"
 
 /**
@@ -220,15 +226,15 @@ function storedCall(
 
 export type HermesMcpApps = { mcpApps: ServerMcpApps; names: McpToolNames }
 
-/** The socket a view's `mcp.app.*` travel, on its Session's live binding. */
+/** The socket a view's `mcp.app.*` travel, on its Session's binding. */
 export type HermesMcpAppHost = {
   transport: Pick<HermesRpcTransport, "request" | "subscribeConnection">
-  /** The live Session the durable one is bound to on this socket. */
-  live(scope: SessionScope): Promise<string>
-  /** The live Session it is bound to now, never resuming one. */
-  bound(scope: SessionScope): string | undefined
-  /** Hermes no longer holds that live Session: the next `live` binds anew. */
-  invalidate(liveSessionId: string): void
+  /** Binds the Session to this socket, resuming it where nothing is bound. */
+  attach(scope: SessionScope): Promise<void>
+  /** Whether this socket holds the Session's binding now, never resuming it. */
+  attached(scope: SessionScope): boolean
+  /** Hermes refused the binding: the next `attach` resumes the Session. */
+  invalidate(scope: SessionScope): void
 }
 
 /** A view Hermes read for the gateway from `server`, as a view opens. */
@@ -348,8 +354,8 @@ function hermesHostedMcpApps(
   }
 
   /**
-   * One `mcp.app.*` of the call's view, on its Session's live binding. A live
-   * Session Hermes no longer holds refused it before running anything, so the
+   * One `mcp.app.*` of the call's view, on its Session's binding. A binding
+   * Hermes no longer honours refused it before running anything, so the
    * binding is renewed and the request sent once more.
    */
   async function request(
@@ -360,11 +366,15 @@ function hermesHostedMcpApps(
     options?: HermesRpcOptions
   ) {
     for (let attempt = 0; ; attempt += 1) {
-      const liveSessionId = await host.live(scope)
+      await host.attach(scope)
       try {
         return await host.transport.request(
           method,
-          { session_id: liveSessionId, tool_call_id: toolCallId, ...params },
+          {
+            tool_call_id: toolCallId,
+            ...params,
+            ...sessionParams(scope),
+          },
           options
         )
       } catch (error) {
@@ -375,8 +385,8 @@ function hermesHostedMcpApps(
           error.code === NOT_CALLABLE_BY_VIEW
         )
           throw new McpAppRefusedError()
-        if (!isSessionGone(error)) throw error
-        host.invalidate(liveSessionId)
+        if (!bindingRefused(error)) throw error
+        host.invalidate(scope)
         if (attempt > 0) throw new HermesUnavailableError({ cause: error })
       }
     }
@@ -408,21 +418,23 @@ function hermesHostedMcpApps(
       hosted(
         async () => {
           if (call.result === undefined) return false
-          const liveSessionId = host.bound(scope)
-          if (liveSessionId === undefined) return gateway.describe(scope, call)
+          if (!host.attached(scope)) return gateway.describe(scope, call)
           try {
             await host.transport.request(
               "mcp.app.view",
-              { session_id: liveSessionId, tool_call_id: call.toolCallId },
+              {
+                tool_call_id: call.toolCallId,
+                ...sessionParams(scope),
+              },
               { timeoutMs: DESCRIBE_TIMEOUT_MS }
             )
             return true
           } catch (error) {
             if (isUnknownMethod(error)) throw error
-            // A live Session Hermes no longer holds is bound anew by whoever
-            // needs it next; the gateway's own answer stands meanwhile.
-            if (isSessionGone(error)) {
-              host.invalidate(liveSessionId)
+            // A binding Hermes no longer honours is renewed by whoever needs
+            // it next; the gateway's own answer stands meanwhile.
+            if (bindingRefused(error)) {
+              host.invalidate(scope)
               return gateway.describe(scope, call)
             }
             if (

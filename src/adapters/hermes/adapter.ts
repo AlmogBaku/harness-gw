@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 
-import type { Logger } from "../../../lifecycle"
+import { defaultClock, type Clock, type Logger } from "../../../lifecycle"
 import {
   AgentAvatarSchema,
   AgentCatalogEntrySchema,
@@ -34,6 +34,7 @@ import {
 } from "./gateway"
 import {
   hermesHistoryToolNames,
+  hermesSetupReply,
   hermesTurnStart,
   projectHermesHistory,
   type HermesHistoryMessage,
@@ -52,7 +53,7 @@ import {
   HermesTurnPublicError,
   type HermesTurnScope,
 } from "./run"
-import { HermesNativeRuntime, type HermesTurnNative } from "./run-native"
+import { HermesNativeRuntime } from "./run-native"
 import {
   createHermesWorkspaceOperations,
   HermesModelChoiceRefusedError,
@@ -68,6 +69,7 @@ import {
   HermesContentScopeError,
   HermesContentUnavailableError,
   HermesContentUnreadableError,
+  HermesStagedImages,
   type HermesContentAttachment,
 } from "./content"
 import {
@@ -79,16 +81,32 @@ import {
   HermesSessionWriteRefusedError,
 } from "./dashboard-client"
 import {
-  branchLiveSession,
+  branchSession,
+  HermesForkConflictError,
   HermesForkRefusedError,
   HermesForkUncertainError,
 } from "./fork"
 import { createHermesFileReader } from "./file-reader"
 import {
+  GUEST_SETUP_MS,
+  HermesConcealedTurns,
+  invitedSessionState,
+  isInvitedSession,
+  isLocalSource,
+  isSetupEnvelopeRow,
+  runGuestSetup,
+} from "./guest-setup"
+import {
+  bindingRefused,
+  DEFAULT_IDLE_MS,
   HermesAttachmentRegistry,
+  isFenceRefusal,
   HermesSessionGoneError,
   isSessionGone,
+  sessionNumbers,
   type HermesAttachmentScope,
+  type HermesBinding,
+  type HermesSessionNumbers,
 } from "./attachment-registry"
 import {
   ServerAgentUpdateUnsupportedError,
@@ -105,6 +123,7 @@ import type { McpToolNameResolver } from "../../core/aos-tool-names"
 import { loggedId } from "../../core/identifier"
 import type { JsonValue } from "../json-value"
 import { inviteSessionKey } from "../../core/invite-key"
+import { isFirstTurnEnvelope } from "../../auth/guest-runtime-projection"
 import { sessionPlatform } from "../../core/session-platform"
 import type { McpAppClient } from "../../mcp-apps/client"
 import type { McpToolNames } from "../../mcp-apps/tool-names"
@@ -118,6 +137,9 @@ import {
   isRecord,
   nativeId,
   parseJson,
+  publicReason,
+  sessionKey,
+  sessionParams,
   timestampMs,
   trimmedText,
 } from "./native"
@@ -157,6 +179,31 @@ export class HermesSessionConflictError extends Error {
 type NativeRecord = Record<string, unknown>
 
 /**
+ * The source every Session AOS creates runs as: the one Hermes keeps its own
+ * guidance and tool list for (`platform_toolsets.acp`). A Session begun
+ * elsewhere is resumed as Hermes adopted it, so a resume names no source.
+ */
+const HERMES_SESSION_SOURCE = "acp"
+
+/**
+ * The edit policy a Session AOS creates gets: its file edits run without
+ * asking, as on the old dashboard; Hermes still asks for sensitive paths.
+ */
+const SESSION_EDIT_POLICY = "session"
+
+/**
+ * The client every Session AOS creates names itself as (`session.create`
+ * `client`, `gateway/session_client.py`). Hermes returns it in the Session's
+ * `info.client` only: a listed row says `created_source: "acp"` for Hermes' own
+ * editor threads too (`acp_adapter/catalog.py`), so the label is what proves a
+ * leftover Session is this gateway's to delete.
+ */
+const HERMES_CLIENT = { name: "harness-gw" } as const
+
+/** The most leftover Sessions of an Agent one sweep checks, and so deletes. */
+const SWEEP_LIMIT = 5
+
+/**
  * The statuses Hermes' `GET /api/fs/read-data-url` answers when it has read the
  * request and refuses the file itself: 404 for a path it cannot find (a default
  * `text_to_speech` output lives in the media cache Hermes prunes hourly at a
@@ -167,44 +214,6 @@ type NativeRecord = Record<string, unknown>
  * data-URL ceiling. Authentication is never among them: the dashboard answers
  * 401 for a rejected credential. None of these change on a retry.
  */
-/**
- * The platform every Session the gateway opens runs as, so Hermes can tell AOS Sessions
- * apart and scope the `aos-ui` tools to them. Hermes runs a Session opened without one on
- * its own launch surface (`desktop` under `HERMES_DESKTOP=1`, `tui_gateway/server.py`
- * `_resolve_session_platform`) and tells the Agent it now answers there, with that
- * surface's file and widget guidance, so a Session begun elsewhere must be resumed with it.
- */
-const HERMES_SESSION_SOURCE = "aos-ui"
-
-/** The requests that open a live Session, each run as the platform its `source` names. */
-const OPENS_A_SESSION: ReadonlySet<string> = new Set([
-  "session.create",
-  "session.resume",
-])
-
-/**
- * `transport`, naming the AOS platform on every request that opens a live Session, so no
- * caller can open one Hermes runs as another surface.
- */
-function openingAsAos(transport: HermesRpcTransport): HermesRpcTransport {
-  const request: HermesRpcTransport["request"] = (method, params, ...options) =>
-    transport.request(
-      method,
-      OPENS_A_SESSION.has(method)
-        ? { ...params, source: HERMES_SESSION_SOURCE }
-        : params,
-      ...options
-    )
-  return new Proxy(transport, {
-    get(target, key) {
-      if (key === "request") return request
-      const value: unknown = Reflect.get(target, key)
-      // Bound to the transport itself, whose methods read its private fields.
-      return typeof value === "function" ? value.bind(target) : value
-    },
-  })
-}
-
 const UNREADABLE_ARTIFACT_STATUS: ReadonlySet<number> = new Set([
   400, 403, 404, 413,
 ])
@@ -265,11 +274,11 @@ const MAX_EXTRA_HISTORY_PAGE_FETCHES = 32
  * past the first.
  */
 const RAW_HISTORY_PAGE = 500
-/** A Session whose raw rows are read; a lazy draft's `info` reads as none. */
+/** A Session whose raw rows are read. */
 type RawHistoryScope = Pick<
   HermesWorkspaceSession,
   "agentId" | "providerSessionId"
-> & { info?: unknown }
+>
 
 /**
  * A stored Hermes row never says a turn is live. Its `is_active` only means the
@@ -296,24 +305,147 @@ function validLiveSessionId(value: unknown): value is string {
 }
 
 /**
- * A `session.resume` answer for a Session Hermes has never persisted: a lazy
- * live draft with no stored row and no transcript yet.
+ * Whether a `session.resume` answer says no message ever reached the Session:
+ * Hermes' gateway refuses the `lazy` resume that once asked, and counts the
+ * Session's stored rows in every answer instead.
  */
-function isUnpersistedDraft(
-  payload: NativeRecord,
-  profile: string,
-  storedId: string
-) {
-  const info = isRecord(payload.info) ? payload.info : undefined
+function resumedUnused(resumed: unknown) {
+  return isRecord(resumed) && resumed.message_count === 0
+}
+
+/**
+ * Whether a `session.resume` answer says anything still holds the Session:
+ * a turn it runs, an admission it lists, whether queued, started or lost, a
+ * prompt still open, or a title, whoever gave it. A list it does not carry
+ * reads as one that is not empty.
+ */
+function resumedKept(resumed: NativeRecord | undefined) {
+  const info = isRecord(resumed?.info) ? resumed.info : {}
+  const listed = (value: unknown) => !Array.isArray(value) || value.length > 0
   return (
-    validLiveSessionId(payload.session_id) &&
-    payload.stored_session_id === storedId &&
-    (payload.message_count === 0 || payload.message_count === 1) &&
-    Array.isArray(payload.messages) &&
-    payload.messages.length === 0 &&
-    info?.lazy === true &&
-    info.profile_name === profile
+    resumedRunning(resumed) ||
+    listed(resumed?.pending) ||
+    listed(resumed?.prompts) ||
+    trimmedText(info.title) !== undefined
   )
+}
+
+/**
+ * Whether a sweep's resume proves a leftover Session this gateway's own and
+ * still unused: created under its client label, and nothing holds it.
+ */
+function sweptLeftover(resumed: unknown): resumed is NativeRecord {
+  if (!isRecord(resumed) || !resumedUnused(resumed) || resumedKept(resumed))
+    return false
+  const info = isRecord(resumed.info) ? resumed.info : {}
+  return isRecord(info.client) && info.client.name === HERMES_CLIENT.name
+}
+
+/**
+ * Whether anything in a stored row, besides its message count, says a turn
+ * reached the Session. Hermes counts only the rows a chat still holds, so a
+ * chat it rewound, or compacted until only archived rows keep it, can count
+ * none: its first prompt's preview, a rewind, a parent it continues, a
+ * compression lineage (`_store/session_list.py`), a search's content match,
+ * or a model call it ran still tell.
+ */
+function rowShowsUse(row: NativeRecord) {
+  const positive = (key: string) =>
+    typeof row[key] === "number" && (row[key] as number) > 0
+  return (
+    trimmedText(row.preview) !== undefined ||
+    trimmedText(row.parent_session_id) !== undefined ||
+    trimmedText(row._lineage_root_id) !== undefined ||
+    trimmedText(row.continuation_kind) !== undefined ||
+    typeof row.role === "string" ||
+    [
+      "rewind_count",
+      "api_call_count",
+      "tool_call_count",
+      "input_tokens",
+      "output_tokens",
+    ].some(positive)
+  )
+}
+
+/**
+ * Whether a stored row is a Session no message reached and nobody named: no
+ * message and no sign of one, and no title. Hermes' gateway stores a
+ * Session's row, and when it did, at its create, and its clients, this
+ * gateway's browser among them, open Sessions ahead of use; such a Session is
+ * shown with neither title nor date until a message reaches it, as one the
+ * old dashboard had not stored yet. A row that carries no message count is
+ * taken as used.
+ */
+function untouchedRow(row: NativeRecord) {
+  return (
+    row.message_count === 0 &&
+    !rowShowsUse(row) &&
+    trimmedText(row.title) === undefined
+  )
+}
+
+/**
+ * Whether a stored row is a Session nothing used and nobody kept: untouched,
+ * and neither pinned nor archived.
+ */
+function unusedRow(row: NativeRecord) {
+  return (
+    untouchedRow(row) &&
+    nativeFlag(row.pinned) !== true &&
+    nativeFlag(row.archived) !== true
+  )
+}
+
+/**
+ * The admission a resume lists as running: its `pending[]` entry Hermes'
+ * drain claimed (`status: "started"`, `PendingAdmission`,
+ * `gateway/session_authority.py` `_pending_receipt`), and the identity its
+ * prompt row carries. A send's row is stamped with its admission; a turn
+ * Hermes starts itself is stamped with the input it was admitted under, its
+ * `input_id` (the automation's identity, such as
+ * `["async_delegation","deleg_…",""]`), which is not its admission's id.
+ */
+function runningAdmission(resumed: NativeRecord | undefined) {
+  const started = Array.isArray(resumed?.pending)
+    ? resumed.pending.find(
+        (entry) => isRecord(entry) && entry.status === "started"
+      )
+    : undefined
+  if (!isRecord(started)) return {}
+  const admission = nativeId(started.admission_id, 512)
+  if (admission === undefined) return {}
+  const input = nativeId(started.input_id, 256)
+  return {
+    admission,
+    ...(started.automation === true && input !== undefined
+      ? { identity: input }
+      : {}),
+  }
+}
+
+/** A `pending[]` row Hermes recovered as lost when its process died. */
+function lostAdmission(row: unknown): row is {
+  status: "unknown"
+  admission_id: string
+  execution_generation: number
+} {
+  return (
+    isRecord(row) &&
+    row.status === "unknown" &&
+    nativeId(row.admission_id, 512) !== undefined &&
+    Number.isSafeInteger(row.execution_generation)
+  )
+}
+
+/** How many Sessions and models the measured context is kept for. */
+const MAX_MEASURED = 1_024
+
+/** Sets `key` as the newest entry, forgetting the oldest past the bound. */
+function remember<V>(map: Map<string, V>, key: string, value: V) {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > MAX_MEASURED) map.delete(map.keys().next().value!)
 }
 
 /** Whether a `session.resume` answer says a turn of the Session is live. */
@@ -464,15 +596,18 @@ const PROFILE_FANOUT = 4
  * Native Session rows of one profile, each validated on its own: a list
  * page's and a search's alike. A row that is not one of this profile's
  * Sessions costs that row alone, and `skipped` hears its id; of two rows with
- * one id, the first stands.
+ * one id, the first stands. A row `hidden` keeps out is read, not skipped:
+ * it comes back apart from the Sessions.
  */
 function nativeSessions(
   profile: string,
   rows: readonly unknown[],
-  skipped: (sessionId: string | undefined) => void
-): Session[] {
+  skipped: (sessionId: string | undefined) => void,
+  hidden: (row: NativeRecord, storedId: string) => boolean
+): { sessions: Session[]; hidden: NativeRecord[] } {
   const seen = new Set<string>()
   const sessions: Session[] = []
+  const unlisted: NativeRecord[] = []
   for (const row of rows) {
     const session = nativeSession(profile, row)
     if (!session || seen.has(session.id)) {
@@ -480,9 +615,11 @@ function nativeSessions(
       continue
     }
     seen.add(session.id)
-    sessions.push(session)
+    if (hidden(row as NativeRecord, session.id))
+      unlisted.push(row as NativeRecord)
+    else sessions.push(session)
   }
-  return sessions
+  return { sessions, hidden: unlisted }
 }
 
 /**
@@ -508,8 +645,9 @@ function nativeSession(profile: string, row: unknown): Session | undefined {
       agentId: profile,
       ...titled(row),
       archived: row.archived === true,
-      ...createdAt(row.started_at),
-      ...updatedAt(row),
+      ...(untouchedRow(row)
+        ? {}
+        : { ...createdAt(row.started_at), ...updatedAt(row) }),
       status: SETTLED,
       ...(typeof row.unread === "boolean" ? { unread: row.unread } : {}),
       ...(typeof row.pinned === "boolean" ? { pinned: row.pinned } : {}),
@@ -555,6 +693,9 @@ const MAX_CHILD_DEPTH = 3
  */
 const RESTORE_SNAPSHOT_FRESH_MS = 3_000
 
+/** The turn id an invitation's setup message is sent under; no run has it. */
+const GUEST_SETUP_TURN = "aos-guest-setup"
+
 export class HermesServerAdapter implements ServerRuntime {
   /** The gateway's socket; a transport that owns none is taken as up. */
   readonly link: ServerLink
@@ -563,6 +704,8 @@ export class HermesServerAdapter implements ServerRuntime {
   readonly #workspace: HermesWorkspaceOperations
   readonly #content: ReturnType<typeof createHermesContentOperations>
   readonly #publishedArtifacts = new HermesPublishedArtifacts()
+  /** The images staged for each Session, which its next send carries. */
+  readonly #stagedImages = new HermesStagedImages()
   /** The children each Session's turns announced, which history replays. */
   readonly #childSessions = new HermesChildSessions()
   readonly #media: HermesMediaOptions
@@ -572,9 +715,34 @@ export class HermesServerAdapter implements ServerRuntime {
     string,
     Promise<{ providerSessionId: ids.ProviderSessionId; created: boolean }>
   >()
+  /** The invited Sessions' setup turns, which no viewer is shown. */
+  readonly #concealed = new HermesConcealedTurns()
+  /**
+   * Each turn Hermes lost to an unclean exit that this process acknowledged,
+   * by Session and admission, so none is acknowledged twice.
+   */
+  readonly #resolvedLost = new Set<string>()
+  /**
+   * The context a turn last measured of each Session (`session.usage`), and
+   * the window it measured for each model: what an agentless breakdown,
+   * which carries no window, reads its occupancy against.
+   */
+  readonly #measuredUsage = new Map<string, NativeRecord>()
+  readonly #modelWindows = new Map<string, number>()
+  /**
+   * The invited Sessions read as able to take a guest's message, set up or in
+   * use, so each is read once per process.
+   */
+  readonly #invitesReady = new Set<string>()
+  readonly #clock: Clock
+  readonly #guestSetupMs: number
+  /** How long a Session nothing uses stays: attached here, or left over. */
+  readonly #idleMs: number
+  /** When each Agent's leftovers were last swept, on `#clock`. */
+  readonly #sweptAt = new Map<string, number>()
   readonly interactions: HermesInteractions
   /** The typed native turn boundary; `run-native.ts` owns every native outcome. */
-  readonly native: HermesTurnNative
+  readonly native: HermesNativeRuntime
   readonly turns: HermesTurnEngine
   /**
    * Hermes keeps unread role- and running-blind and moves its watermark only
@@ -605,7 +773,7 @@ export class HermesServerAdapter implements ServerRuntime {
   private readonly transport: HermesRpcTransport
 
   constructor(
-    native: HermesRpcTransport,
+    transport: HermesRpcTransport,
     options: {
       sessionIdleMs?: number
       log?: Logger
@@ -620,11 +788,16 @@ export class HermesServerAdapter implements ServerRuntime {
       rawHistoryPage?: number
       /** Whether the media an Agent delivers becomes Artifacts; on by default. */
       media?: HermesMediaOptions
+      /** The clock an invitation's setup turn is timed on. */
+      clock?: Clock
+      /** How long that turn may run; `GUEST_SETUP_MS`. */
+      guestSetupMs?: number
     } = {}
   ) {
-    // Everything below, and every part it hands the transport to, opens
-    // Sessions through this one.
-    const transport = (this.transport = openingAsAos(native))
+    this.transport = transport
+    this.#clock = options.clock ?? defaultClock
+    this.#idleMs = options.sessionIdleMs ?? DEFAULT_IDLE_MS
+    this.#guestSetupMs = options.guestSetupMs ?? GUEST_SETUP_MS
     this.#media = options.media ?? {}
     this.#log = options.log
     this.link = transport.link ?? READY_LINK
@@ -647,14 +820,15 @@ export class HermesServerAdapter implements ServerRuntime {
         servers: (profile) => dashboard.listMcpServers(profile),
         scanHistory: (scope, find) => this.#scanRawHistory(scope, find),
         ...options.mcp,
-        // A view's requests name the live Session this socket resumed.
+        // A view's requests name a Session this socket resumed.
         host: {
           transport,
-          live: async (scope) =>
-            (await this.#attachments.ensure(scope)).liveSessionId,
-          bound: (scope) => this.#attachments.bound(scope),
-          invalidate: (liveSessionId) =>
-            this.#attachments.invalidate(liveSessionId),
+          attach: async (scope) => {
+            await this.#attachments.ensure(scope)
+          },
+          attached: (scope) => this.#attachments.bound(scope) !== undefined,
+          invalidate: (scope) =>
+            this.#attachments.invalidate(scope.providerSessionId),
         },
       })
       this.mcpApps = apps.mcpApps
@@ -673,6 +847,15 @@ export class HermesServerAdapter implements ServerRuntime {
       authority: { requireSession },
       transport: {
         request: (method, params) => this.transport.request(method, params),
+        // A model or effort pick re-applies its value, so a fence refused as
+        // stale is sent once more on the numbers the refusal carried.
+        mutate: (scope, operation, payload) =>
+          this.native.mutate(
+            this.#scope(scope.agentId, scope.providerSessionId),
+            operation,
+            payload,
+            { retry: true }
+          ),
         history: (scope) => this.#rawHistory(scope),
         // Read the retained record, not the snapshot the scope was built from:
         // Hermes pushes `session.info` after every model or effort change, and a
@@ -688,6 +871,7 @@ export class HermesServerAdapter implements ServerRuntime {
         },
         storedSession: async (scope) =>
           this.#dashboard?.getSession(scope.agentId, scope.providerSessionId),
+        measured: (scope) => this.#measured(scope),
         recordSessionInfo: (scope, patch) =>
           this.#recordSessionInfo(
             scope.agentId,
@@ -697,6 +881,7 @@ export class HermesServerAdapter implements ServerRuntime {
       },
     })
     this.#content = createHermesContentOperations({
+      images: this.#stagedImages,
       authority: {
         requireSession,
         requireArtifact: async (scope, artifactId) => {
@@ -767,7 +952,8 @@ export class HermesServerAdapter implements ServerRuntime {
     this.#attachments = new HermesAttachmentRegistry(
       {
         resume: (scope) => this.#resumeNative(scope),
-        close: (liveSessionId) => this.#closeNativeSession(liveSessionId),
+        detach: (scope, subscriptionId) =>
+          this.#detachSession(scope, subscriptionId),
         forget: (scope) =>
           this.#attachmentInfo.delete(
             attachmentInfoKey(scope.agentId, scope.providerSessionId)
@@ -779,20 +965,24 @@ export class HermesServerAdapter implements ServerRuntime {
       // through it.
       {
         // Every observed `session.info` is retained on its way through, so a
-        // workspace read never answers from the attach-time snapshot.
+        // workspace read never answers from the attach-time snapshot, and
+        // every frame moves its Session's numbers. A frame of an invitation's
+        // setup reaches no observer but its place in the stream.
         subscribeEvents: (listener) =>
           transport.subscribeEvents?.((event) => {
             this.#retainObservedInfo(event)
-            listener(event)
+            this.#observeNumbers(event)
+            this.#observeUsage(event)
+            listener(this.#concealed.observe(event))
           }) ?? (() => undefined),
         subscribeConnection: (handler) =>
           transport.subscribeConnection?.(handler) ?? (() => undefined),
       },
-      { idleMs: options.sessionIdleMs, log: options.log }
+      { idleMs: this.#idleMs, log: options.log }
     )
     // `refresh` must reach the registry: a caller reconciling a Session (an
-    // interactions `resume`) needs Hermes' own answer, whose `open_requests`
-    // re-deliver whatever is still waiting on it.
+    // interactions `resume`) needs Hermes' own answer, whose `prompts` list
+    // whatever is still waiting on it.
     const ensureResumed = async (
       scope: HermesTurnScope,
       resume: { refresh?: boolean } = {}
@@ -801,15 +991,23 @@ export class HermesServerAdapter implements ServerRuntime {
         .liveSessionId,
       running: this.#resumedRunning(scope.agentId, scope.providerSessionId),
       info: this.#retainedInfo(scope.agentId, scope.providerSessionId)?.info,
+      ...runningAdmission(
+        this.#attachmentInfo.get(
+          attachmentInfoKey(scope.agentId, scope.providerSessionId)
+        )
+      ),
     })
     this.interactions = new HermesInteractions(
       {
-        // A transport that cannot carry server→client requests answers none:
-        // read-only surfaces still work, no interaction is ever presented.
+        // A transport that cannot carry server→client requests claims none:
+        // read-only surfaces still work, no held prompt is ever reported.
         subscribeRequests: (handler) =>
           transport.subscribeRequests?.(handler) ?? (() => undefined),
+        // A setup's prompts are its own to decline: none is raised here.
         subscribeEvents: (listener) =>
-          transport.subscribeEvents?.(listener) ?? (() => undefined),
+          transport.subscribeEvents?.((event) => {
+            if (!this.#concealed.conceals(event)) listener(event)
+          }) ?? (() => undefined),
         // Only the gateway knows its socket; a transport that cannot say is
         // taken at its word when a write does not throw.
         connected: () => transport.connected?.() ?? true,
@@ -818,7 +1016,11 @@ export class HermesServerAdapter implements ServerRuntime {
       {
         ensure: ensureResumed,
         retain: (scope, reason) => this.#attachments.retain(scope, reason),
-        scopeFor: (liveSessionId) => this.#attachments.scopeFor(liveSessionId),
+        scopeFor: (sessionId) => this.#attachments.scopeFor(sessionId),
+        updateNumbers: (scope, reported) =>
+          this.#attachments.updateNumbers(scope, reported),
+        invalidate: (scope) =>
+          this.#attachments.invalidate(scope.providerSessionId),
       },
       ...(options.log ? [{ log: options.log }] : [])
     )
@@ -827,14 +1029,21 @@ export class HermesServerAdapter implements ServerRuntime {
       attachments: {
         ensure: ensureResumed,
         retain: (scope, reason) => this.#attachments.retain(scope, reason),
-        subscribeLive: (liveSessionId, observer) =>
-          this.#attachments.subscribeLive(liveSessionId, observer),
-        invalidate: (liveSessionId) =>
-          this.#attachments.invalidate(liveSessionId),
+        subscribe: (scope, observer) =>
+          this.#attachments.subscribe(scope, observer),
+        invalidate: (scope) =>
+          this.#attachments.invalidate(scope.providerSessionId),
+        numbers: (scope) => this.#attachments.numbers(scope),
+        updateNumbers: (scope, reported) =>
+          this.#attachments.updateNumbers(scope, reported),
       },
       interactions: this.interactions,
       history: (scope) => this.#rawHistory(scope),
+      images: this.#stagedImages,
+      restage: (scope, images) => this.#content.restage(scope, images),
+      compacted: (scope) => this.#forgetOccupancy(scope),
       retry: this.#retry,
+      conceal: (event) => this.#concealed.shown(event),
       ...(options.log ? { log: options.log } : {}),
     })
     this.turns = new HermesTurnEngine(this.native, {
@@ -843,6 +1052,8 @@ export class HermesServerAdapter implements ServerRuntime {
       publishedArtifacts: this.#publishedArtifacts,
       childSessions: this.#childSessions,
       media: this.#media,
+      // An invitation's setup is no turn anyone joins.
+      conceals: (scope) => this.#concealed.running(scope.providerSessionId),
       // A watch stops where the adapter reports a Session gone or the token
       // refused, and redials once the gateway is up again.
       watch: {
@@ -882,7 +1093,11 @@ export class HermesServerAdapter implements ServerRuntime {
     const key = `${agentId}\u0000${ref}`
     const existing = this.#invitedSessionCreates.get(key)
     if (existing) return existing
-    const pending = this.#reuseOrCreateInvitedSession(agentId, title, create)
+    const pending = this.#openInvitedSession(
+      agentId,
+      title,
+      create.firstTurnInstruction
+    )
     this.#invitedSessionCreates.set(key, pending)
     try {
       return await pending
@@ -892,6 +1107,16 @@ export class HermesServerAdapter implements ServerRuntime {
     }
   }
 
+  /**
+   * The invited Session titled `title`, if Hermes holds one: a title nobody
+   * holds lists none. Hermes refuses as not found a title held by a Session
+   * this caller may not use, a messaging platform's among them, and a title
+   * it resolves to a Session a platform took over lists that platform's
+   * source; both are refused, and nothing is created under them, so a guest
+   * can never have a reply posted to an outside chat. A compaction may
+   * continue the Session under a numbered title; the lookup still names the
+   * title it began with.
+   */
   async #findInvitedSession(agentId: string, title: string) {
     let payload: unknown
     try {
@@ -901,6 +1126,7 @@ export class HermesServerAdapter implements ServerRuntime {
         include_hidden: true,
       })
     } catch (error) {
+      if (isSessionGone(error)) throw new HermesSessionNotFoundError()
       throwUnavailable(error)
     }
     if (!isRecord(payload) || !Array.isArray(payload.sessions))
@@ -911,62 +1137,75 @@ export class HermesServerAdapter implements ServerRuntime {
     if (
       !isRecord(row) ||
       (row.profile !== undefined && row.profile !== agentId) ||
-      row.title !== title ||
+      (row.title !== title && row.root_title !== title) ||
       !validLiveSessionId(row.id) ||
       (row.resolved_id !== undefined &&
         row.resolved_id !== "" &&
         !validLiveSessionId(row.resolved_id))
     )
       throw new HermesUnavailableError()
+    if (!isLocalSource(row.source)) throw new HermesSessionNotFoundError()
     return ids.providerSessionId(
       validLiveSessionId(row.resolved_id) ? row.resolved_id : row.id
     )
   }
 
-  async #reuseOrCreateInvitedSession(
+  /**
+   * The invited Session, found by its title or made under it, ready for a
+   * guest's message. An invite with an instruction has its Session set up
+   * first, in place, and no guest message reaches it before that; one
+   * without opens its Session as it stands. No invited Session is deleted.
+   */
+  async #openInvitedSession(
     agentId: string,
     title: string,
-    create: { readonly firstTurnInstruction?: string }
+    instruction: string | undefined
   ) {
-    const existing = await this.#findInvitedSession(agentId, title)
-    if (existing) return { providerSessionId: existing, created: false }
+    let storedId: string | undefined = await this.#findInvitedSession(
+      agentId,
+      title
+    )
+    let created = false
+    // Another opener's Session, when it holds the title first, is the
+    // invite's as a found one is.
+    if (!storedId) {
+      const made = await this.#createInvitedSession(agentId, title)
+      storedId = made.storedId
+      created = made.fresh
+    }
+    const scope = this.#scope(agentId, storedId)
+    if (instruction !== undefined)
+      await this.#prepareInvitedSession(scope, instruction, created)
+    // Relaxed only once the Session is set up, so the Agent edits nothing for
+    // a guest who has not written yet.
+    else if (created) await this.#allowSessionEdits(scope)
+    return { providerSessionId: ids.providerSessionId(storedId), created }
+  }
 
-    // A lost answer from either write below is unavailable, not uncertain:
-    // the create already carries the title, so a retry finds by it, above,
-    // a Session that landed.
+  /**
+   * Makes the invited Session under its title, as `acp`, bound to this
+   * socket. A lost answer is unavailable, not uncertain: the create carries
+   * the title, so the next open finds by it a Session that landed. Hermes
+   * answers a create under a title it holds with that Session, and refuses
+   * one another opener won meanwhile, whose Session is then read again;
+   * either way it is not this create's own (`fresh: false`).
+   */
+  async #createInvitedSession(agentId: string, title: string) {
     let payload: unknown
     try {
       payload = await this.transport.request("session.create", {
         profile: agentId,
+        source: HERMES_SESSION_SOURCE,
         title,
-        close_on_disconnect: false,
         // Hermes writes a seeded row at create time with the launch profile's
         // model, not this Agent's; following the profile keeps the Agent's.
         follow_profile_config: true,
-        ...(create.firstTurnInstruction === undefined
-          ? {}
-          : {
-              messages: [
-                {
-                  role: "user",
-                  content: JSON.stringify({
-                    v: 1,
-                    type: "aos.guest.first-turn",
-                    instruction: create.firstTurnInstruction,
-                  }),
-                },
-                // Hermes merges consecutive user rows, which would erase the
-                // guest's first message id and so its Edit target. A hidden
-                // row is model-facing only: no client, the gateway included, shows it.
-                {
-                  role: "assistant",
-                  content: "Understood.",
-                  display_kind: "hidden",
-                },
-              ],
-            }),
       })
     } catch (error) {
+      if (error instanceof HermesRpcRejectedError) {
+        const winner = await this.#findInvitedSession(agentId, title)
+        if (winner) return { storedId: winner as string, fresh: false }
+      }
       throwUnavailable(error)
     }
     if (
@@ -975,22 +1214,239 @@ export class HermesServerAdapter implements ServerRuntime {
       !validLiveSessionId(payload.stored_session_id)
     )
       throw new HermesUnavailableError()
+    if (
+      !isLocalSource(isRecord(payload.info) ? payload.info.source : undefined)
+    )
+      throw new HermesSessionNotFoundError()
+    const storedId = payload.stored_session_id
+    const scope = this.#scope(agentId, storedId)
+    // A titled create answers the Session already under the title, which a
+    // crash may have left a lost turn on.
+    this.#attachments.attached(
+      scope,
+      this.#bindingOf(scope, await this.#resolveLostTurns(scope, payload))
+    )
+    return { storedId, fresh: resumedUnused(payload) }
+  }
+
+  /**
+   * Makes an invited Session ready for a guest's message, read once per
+   * process: one set up, or one holding anything else, as it stands; one
+   * with no row is set up; one whose setup did not complete is taken back
+   * to before its envelope and set up again, in the same Session. While a
+   * setup runs in it, Hermes' own or one it lists as pending, no guest
+   * message is let in, and one that ran past its time is stopped.
+   */
+  async #prepareInvitedSession(
+    scope: HermesAttachmentScope,
+    instruction: string,
+    created: boolean
+  ) {
+    const key = attachmentInfoKey(scope.agentId, scope.providerSessionId)
+    if (this.#invitesReady.has(key)) return
+    if (!created) {
+      const read = await this.#readInvitedSession(scope)
+      // A Session set up, or in use, is ready whatever turn runs in it.
+      if (read.state === "set-up" || read.state === "in-use") {
+        // A summary of a long conversation, or a rewind, can drop the
+        // envelope.
+        if (!read.envelope)
+          this.#log?.warn(
+            { profile: scope.agentId, sessionId: scope.providerSessionId },
+            "hermes.invite.envelope_unread"
+          )
+        this.#invitesReady.add(key)
+        return
+      }
+      if (read.running) {
+        const stalled = this.#concealed.stalled(
+          scope.providerSessionId,
+          this.#clock.now(),
+          this.#guestSetupMs
+        )
+        if (stalled)
+          await this.native
+            .interrupt(this.#turnScope(scope), stalled.generation)
+            .catch((error: unknown) =>
+              this.#log?.warn(
+                { reason: publicReason(error) },
+                "hermes.invite.setup_stop_failed"
+              )
+            )
+        throw new HermesUnavailableError()
+      }
+      if (read.state === "broken" && !(await this.#rewindSetup(scope, read)))
+        throw new HermesUnavailableError()
+    }
+    await this.#setUpInvitedSession(scope, instruction)
+    // The setup turn moved the numbers the edit policy is fenced on.
+    await this.#attachments.ensure(scope, { refresh: true })
+    await this.#allowSessionEdits(scope)
+  }
+
+  /** The turn scope of an invited Session, as its turns are sent under. */
+  #turnScope(scope: HermesAttachmentScope) {
+    return {
+      agentId: scope.agentId,
+      providerSessionId: ids.providerSessionId(scope.providerSessionId),
+      sessionId: ids.sessionId(scope.sessionId),
+    }
+  }
+
+  /**
+   * An invited Session's state, as a fresh resume and its stored rows tell
+   * it. A Session longer than one page holds more than a setup turn, so all
+   * that is left to read is whether its envelope is still there, on its first
+   * rows: a compaction rewrites the rows and keeps the envelope first.
+   */
+  async #readInvitedSession(scope: HermesAttachmentScope) {
+    await this.#attachments.ensure(scope, { refresh: true })
+    const running = resumedRunning(
+      this.#retainedInfo(scope.agentId, scope.providerSessionId)
+    )
+    // The numbers the rows are read on, which a rewind of it is fenced on.
+    const fence = this.#attachments.numbers(scope)
+    const page = this.#rawHistoryPage
+    const newest = await this.#rawPage(scope, 0)
+    if (newest.rows.length < page)
+      return { ...invitedSessionState(newest.rows), running, fence }
+    const { total } = historyPagination(
+      page,
+      0,
+      newest.rows.length,
+      newest.pagination
+    )
+    let envelope = newest.rows.some(
+      (row) => isRecord(row) && isSetupEnvelopeRow(row)
+    )
+    // From the first rows Hermes counts, or back to them where it counts none.
+    for (
+      let offset = Math.max(total - page, page), fetches = 0;
+      !envelope && fetches < MAX_EXTRA_HISTORY_PAGE_FETCHES;
+      offset += page, fetches += 1
+    ) {
+      const older = await this.#rawHistory(scope, offset)
+      envelope = older.some((row) => isRecord(row) && isSetupEnvelopeRow(row))
+      if (older.length < page) break
+    }
+    return { state: "in-use" as const, envelope, running, fence }
+  }
+
+  /**
+   * Takes an invited Session back to before its envelope, the first of a
+   * broken setup's rows, fenced on the numbers its rows were read on: a
+   * Session written to since refuses the rewind as a conflict, and nothing
+   * changes. Answers whether Hermes took it back.
+   */
+  async #rewindSetup(
+    scope: HermesAttachmentScope,
+    read: {
+      envelopeRowId?: number
+      fence?: Readonly<HermesSessionNumbers>
+    }
+  ) {
+    const { envelopeRowId, fence } = read
+    if (envelopeRowId === undefined || !fence) return false
+    let receipt: unknown
     try {
-      await this.transport.request("session.title", {
-        session_id: payload.session_id,
-        title,
+      receipt = await this.transport.request("session.mutate", {
+        request_id: randomUUID(),
+        expected_revision: fence.revision,
+        expected_generation: fence.executionGeneration,
+        operation: "rewind",
+        payload: { target_message_id: envelopeRowId },
+        ...sessionParams(scope),
       })
     } catch (error) {
-      throwUnavailable(error)
+      if (!(error instanceof HermesRpcRejectedError)) throwUnavailable(error)
+      if (isFenceRefusal(error))
+        this.#attachments.updateNumbers(scope, error.data)
+      this.#log?.warn(
+        {
+          profile: scope.agentId,
+          sessionId: scope.providerSessionId,
+          ...(error.reason ? { refusal: error.reason } : {}),
+        },
+        "hermes.invite.setup_rewind_refused"
+      )
+      return false
     }
-    // Hermes keeps no row ids on the seed rows it holds live, so a turn run
-    // there never reports its rows saved and an Edit before any reload has
-    // nothing to rewind to. The first prompt resumes from the store instead.
-    await this.#closeNativeSession(payload.session_id)
-    const authoritative = await this.#findInvitedSession(agentId, title)
-    if (!authoritative || authoritative !== payload.stored_session_id)
-      throw new HermesSessionConflictError()
-    return { providerSessionId: authoritative, created: true }
+    this.#attachments.updateNumbers(scope, receipt)
+    return true
+  }
+
+  /**
+   * Runs the invitation's setup turn on a Session with no row. A setup that
+   * ends without the Agent's reply was stopped already; it is taken back to
+   * before its envelope once, and the open is unavailable, so the next one
+   * sets it up again; one the rewind cannot take back is read again then.
+   */
+  async #setUpInvitedSession(
+    scope: HermesAttachmentScope,
+    instruction: string
+  ) {
+    const turn = this.#turnScope(scope)
+    let replied = false
+    let cause: unknown
+    try {
+      replied = await runGuestSetup(
+        {
+          concealed: this.#concealed,
+          submit: (text) =>
+            this.native.submit({
+              scope: turn,
+              text,
+              turnId: GUEST_SETUP_TURN,
+              hidden: true,
+            }),
+          interrupt: (generation) => this.native.interrupt(turn, generation),
+          respond: async (method, params) =>
+            this.#attachments.updateNumbers(
+              scope,
+              await this.transport.request(method, {
+                ...params,
+                ...sessionParams(scope),
+              })
+            ),
+          hold: (lost) =>
+            this.#attachments.subscribe(scope, (signal) => {
+              if (signal.kind === "lost") lost()
+            }),
+          clock: this.#clock,
+          timeoutMs: this.#guestSetupMs,
+          ...(this.#log ? { log: this.#log } : {}),
+        },
+        scope.providerSessionId,
+        instruction
+      )
+    } catch (error) {
+      cause = error
+    }
+    const fields = {
+      profile: scope.agentId,
+      sessionId: scope.providerSessionId,
+    }
+    if (replied) {
+      this.#invitesReady.add(
+        attachmentInfoKey(scope.agentId, scope.providerSessionId)
+      )
+      return
+    }
+    this.#log?.warn(
+      { ...fields, ...(cause ? { reason: publicReason(cause) } : {}) },
+      "hermes.invite.setup_failed"
+    )
+    try {
+      const read = await this.#readInvitedSession(scope)
+      if (read.state === "broken" && !read.running)
+        await this.#rewindSetup(scope, read)
+    } catch (error) {
+      this.#log?.warn(
+        { ...fields, reason: publicReason(error) },
+        "hermes.invite.setup_rewind_failed"
+      )
+    }
+    throw new HermesUnavailableError({ cause })
   }
 
   publicError(cause: unknown) {
@@ -1010,7 +1466,8 @@ export class HermesServerAdapter implements ServerRuntime {
       return failureOf("gone", cause)
     if (
       cause instanceof HermesRevisionConflictError ||
-      cause instanceof HermesSessionConflictError
+      cause instanceof HermesSessionConflictError ||
+      cause instanceof HermesForkConflictError
     )
       return failureOf("revision_conflict", cause)
     // Hermes holds the Session and keeps refusing this write: no retry helps.
@@ -1102,23 +1559,104 @@ export class HermesServerAdapter implements ServerRuntime {
     })
   }
 
+  /**
+   * Each frame of a bound Session moves the numbers its binding holds: its
+   * sequence and replay epoch, and the execution it ran in. A turn moves the
+   * Session's revision with no write receipt, so its `session.info` is where
+   * the revision a later write presents is learnt, as a mutation's
+   * `session.updated` names the one it committed.
+   */
+  /**
+   * A turn's measured context (`session.usage`, and the `usage` its
+   * completion carries): kept for the Session and its model, newest last,
+   * so a breakdown with no agent behind it still reads against a window.
+   */
+  #observeUsage(event: unknown) {
+    if (
+      !isRecord(event) ||
+      (event.type !== "session.usage" && event.type !== "message.complete") ||
+      !validLiveSessionId(event.session_id)
+    )
+      return
+    const bound = this.#attachments.scopeFor(event.session_id)
+    const usage =
+      isRecord(event.payload) && isRecord(event.payload.usage)
+        ? event.payload.usage
+        : undefined
+    const window = usage?.context_max
+    if (
+      !bound ||
+      !usage ||
+      typeof window !== "number" ||
+      !Number.isSafeInteger(window) ||
+      window <= 0
+    )
+      return
+    remember(
+      this.#measuredUsage,
+      attachmentInfoKey(bound.agentId, bound.providerSessionId),
+      usage
+    )
+    const model = trimmedText(usage.model)
+    if (model) remember(this.#modelWindows, model, window)
+  }
+
+  /**
+   * What this process measured of a Session's context, for its reading: the
+   * occupancy its last turn measured, and the window of its model.
+   */
+  #measured(scope: { agentId: string; providerSessionId: string }) {
+    const usage = this.#measuredUsage.get(
+      attachmentInfoKey(scope.agentId, scope.providerSessionId)
+    )
+    const info = this.#retainedInfo(scope.agentId, scope.providerSessionId)
+    const model =
+      trimmedText(usage?.model) ??
+      (isRecord(info?.info) ? trimmedText(info.info.model) : undefined)
+    const window =
+      (model ? this.#modelWindows.get(model) : undefined) ??
+      (typeof usage?.context_max === "number" ? usage.context_max : undefined)
+    return {
+      ...(usage && usage.context_used !== undefined ? { usage } : {}),
+      ...(window ? { window } : {}),
+    }
+  }
+
+  /**
+   * A compaction moved the Session's occupancy, not its model's window: only
+   * the window it measured is kept, until its next turn measures again.
+   */
+  #forgetOccupancy(scope: { agentId: string; providerSessionId: string }) {
+    const key = attachmentInfoKey(scope.agentId, scope.providerSessionId)
+    const usage = this.#measuredUsage.get(key)
+    if (usage)
+      this.#measuredUsage.set(key, {
+        model: usage.model,
+        context_max: usage.context_max,
+      })
+  }
+
+  #observeNumbers(event: unknown) {
+    if (!isRecord(event) || !validLiveSessionId(event.session_id)) return
+    const bound = this.#attachments.scopeFor(event.session_id)
+    if (!bound) return
+    this.#attachments.updateNumbers(bound, event)
+    if (event.type === "session.info" || event.type === "session.updated")
+      this.#attachments.updateNumbers(bound, event.payload)
+  }
+
   async #requireResumedSession(agentId: string, publicSessionId: string) {
     const storedId = storedSessionIdentity(agentId, publicSessionId)
     if (!storedId) throw new HermesSessionNotFoundError()
     await this.getSession(agentId, storedId)
-    const binding = await this.#attachments.ensure({
-      agentId,
-      providerSessionId: storedId,
-      sessionId: publicSessionId,
-    })
+    await this.#attachments.ensure(this.#scope(agentId, storedId))
     const resumed = this.#attachmentInfo.get(
       attachmentInfoKey(agentId, storedId)
     )
     const info = resumed && isRecord(resumed.info) ? resumed.info : undefined
     return {
       agentId,
-      providerSessionId: publicSessionId,
-      liveSessionId: binding.liveSessionId,
+      providerSessionId: storedId,
       resumed: true,
       active: this.#resumedRunning(agentId, storedId),
       usage: info?.usage,
@@ -1154,6 +1692,11 @@ export class HermesServerAdapter implements ServerRuntime {
   }
 
   async #rawHistory(scope: RawHistoryScope, offset = 0) {
+    return (await this.#rawPage(scope, offset)).rows
+  }
+
+  /** One raw page of rows, newest first, with the pagination Hermes sent. */
+  async #rawPage(scope: RawHistoryScope, offset: number) {
     if (!this.#dashboard) throw new HermesUnavailableError()
     const storedId = storedSessionIdentity(
       scope.agentId,
@@ -1169,13 +1712,13 @@ export class HermesServerAdapter implements ServerRuntime {
         offset
       )
     } catch (error) {
+      // No row is a transcript of none for a Session Hermes holds unused.
       if (
         error instanceof HermesHttpError &&
         error.status === 404 &&
-        isRecord(scope.info) &&
-        scope.info.lazy === true
+        resumedUnused(this.#retainedInfo(scope.agentId, storedId))
       )
-        return []
+        return { rows: [] as unknown[], pagination: undefined }
       throw error
     }
     if (
@@ -1184,7 +1727,10 @@ export class HermesServerAdapter implements ServerRuntime {
       !Array.isArray(value.messages)
     )
       throw new HermesUnavailableError()
-    return value.messages
+    // A stored envelope names a setup admission, which no replay shows, in a
+    // Session its latest resume answer named invited.
+    this.#concealed.stored(storedId, value.messages)
+    return { rows: value.messages, pagination: value.pagination }
   }
 
   async workspaceCapabilities(agentId: string, publicSessionId: string) {
@@ -1570,9 +2116,8 @@ export class HermesServerAdapter implements ServerRuntime {
       payload = await retryTransient(
         () =>
           this.transport.request("session.resume", {
-            session_id: scope.providerSessionId,
-            profile: scope.agentId,
             omit_messages: true,
+            ...sessionParams(scope),
           }),
         this.#retry
       )
@@ -1583,42 +2128,104 @@ export class HermesServerAdapter implements ServerRuntime {
         throw new HermesSessionGoneError({ cause: error })
       throwUnavailable(error)
     }
-    const liveSessionId =
-      isRecord(payload) && validLiveSessionId(payload.session_id)
-        ? payload.session_id
-        : undefined
-    if (!liveSessionId || !isRecord(payload)) throw new HermesUnavailableError()
+    return this.#bindingOf(scope, await this.#resolveLostTurns(scope, payload))
+  }
+
+  /**
+   * Acknowledges each turn a resume lists as lost before anything else is
+   * admitted for the Session. Hermes recovers a turn its process died in as
+   * an `unknown` admission and pauses the Session's queue behind it: a send
+   * waits there forever and a rewind is refused (`unknown_execution`), until
+   * a client acknowledges it with `prompt.resolve_unknown` under that row's
+   * own generation (`gateway/session_authority.py` `resolve_unknown`, as
+   * Hermes Desktop does, `apps/desktop/src/api/canonical-protocol.ts:428`).
+   * The turn itself was ended when its link was lost; one Hermes refuses to
+   * acknowledge leaves the Session unavailable rather than paused.
+   */
+  async #resolveLostTurns(scope: HermesAttachmentScope, payload: unknown) {
+    if (!isRecord(payload) || !Array.isArray(payload.pending)) return payload
+    const lost = payload.pending.filter(lostAdmission)
+    for (const { admission_id, execution_generation } of lost) {
+      const key = `${sessionKey(scope)}\u0000${admission_id}`
+      if (this.#resolvedLost.has(key)) continue
+      try {
+        await this.transport.request("prompt.resolve_unknown", {
+          admission_id,
+          execution_generation,
+          ...sessionParams(scope),
+        })
+      } catch (error) {
+        this.#log?.warn(
+          {
+            profile: scope.agentId,
+            sessionId: scope.providerSessionId,
+            ...(error instanceof HermesRpcRejectedError && error.reason
+              ? { refusal: error.reason }
+              : {}),
+          },
+          "hermes.session.lost_turn_unresolved"
+        )
+        throw new HermesUnavailableError({ cause: error })
+      }
+      this.#resolvedLost.add(key)
+      this.#log?.info(
+        { profile: scope.agentId, sessionId: scope.providerSessionId },
+        "hermes.session.lost_turn_resolved"
+      )
+    }
+    return lost.length === 0
+      ? payload
+      : {
+          ...payload,
+          pending: payload.pending.filter((row) => !lost.includes(row)),
+        }
+  }
+
+  /**
+   * What a resume or create answer binds the Session to, its answer retained
+   * as the Session's latest state, and the prompts it lists as still open
+   * reconciled, as every resume's must be.
+   */
+  #bindingOf(scope: HermesAttachmentScope, payload: unknown): HermesBinding {
+    if (!isRecord(payload) || !validLiveSessionId(payload.session_id))
+      throw new HermesUnavailableError()
     this.#attachmentInfo.set(
       attachmentInfoKey(scope.agentId, scope.providerSessionId),
       payload
     )
+    // A setup Hermes runs is known by its envelope among the pending
+    // admissions of an invited Session, whichever process sent it.
+    this.#concealed.listed(
+      payload.session_id,
+      payload.pending,
+      this.#clock.now(),
+      isInvitedSession(payload.info)
+    )
+    // What a setup turn asks is the setup's to decline, never a prompt here.
+    if (!this.#concealed.running(payload.session_id))
+      this.interactions.reconcile(scope, payload)
     return {
-      liveSessionId,
-      saved: !isUnpersistedDraft(
-        payload,
-        scope.agentId,
-        scope.providerSessionId
-      ),
+      liveSessionId: payload.session_id,
+      numbers: sessionNumbers(payload),
     }
   }
 
-  async #closeNativeSession(liveSessionId: string) {
-    try {
-      await this.transport.request("session.close", {
-        session_id: liveSessionId,
-      })
-    } catch {
-      // Idle retention is best-effort; it must never close the shared socket.
-    }
+  /**
+   * Releases this socket's viewer of an idle Session. Nothing is freed:
+   * Hermes marks an idle `acp` row ended, keeps listing it, and reopens it on
+   * its next turn.
+   */
+  async #detachSession(scope: HermesAttachmentScope, subscriptionId: string) {
+    await this.transport.request("session.detach", {
+      subscription_id: subscriptionId,
+      ...sessionParams(scope),
+    })
   }
 
   async slashCommands(agentId: string, publicSessionId: string) {
     const scope = await this.#requireResumedSession(agentId, publicSessionId)
     try {
-      return await nativeSlashCommands(this.transport, {
-        session_id: scope.liveSessionId,
-        profile: agentId,
-      })
+      return await nativeSlashCommands(this.transport, sessionParams(scope))
     } catch (error) {
       throwUnavailable(error)
     }
@@ -1635,7 +2242,12 @@ export class HermesServerAdapter implements ServerRuntime {
     profile: string,
     limit: number,
     offset: number
-  ): Promise<{ sessions: Session[]; rows: number; total: number }> {
+  ): Promise<{
+    sessions: Session[]
+    hidden: NativeRecord[]
+    rows: number
+    total: number
+  }> {
     if (!this.#dashboard) throw new HermesUnavailableError()
     let payload: unknown
     try {
@@ -1646,10 +2258,11 @@ export class HermesServerAdapter implements ServerRuntime {
     if (!isRecord(payload) || !Array.isArray(payload.sessions))
       throw new HermesUnavailableError()
     const rows = payload.sessions.length
-    const sessions = nativeSessions(
+    const { sessions, hidden } = nativeSessions(
       profile,
       payload.sessions.slice(0, limit),
-      (sessionId) => this.#skippedSession(profile, sessionId)
+      (sessionId) => this.#skippedSession(profile, sessionId),
+      (row, storedId) => this.#unlisted(profile, row, storedId)
     )
     // A malformed count stays an error even where a short page replaces it.
     if (
@@ -1658,7 +2271,21 @@ export class HermesServerAdapter implements ServerRuntime {
     )
       throw new HermesUnavailableError()
     const total = typeof payload.total === "number" ? payload.total : rows
-    return { sessions, rows, total }
+    return { sessions, hidden, rows, total }
+  }
+
+  /**
+   * Whether a list or search leaves a row out: a Session nothing used, which
+   * this process holds no binding, turn, admission or prompt of. A Session
+   * this gateway created and nobody prompted is the shared catalog's to hide
+   * while it holds it (`src/core/catalog.ts`); this rule hides what that misses
+   * once nothing holds it here: one left over by a restart, a lost create
+   * answer or a failed discard, and one another Hermes client opened and left.
+   */
+  #unlisted(profile: string, row: NativeRecord, storedId: string) {
+    return (
+      unusedRow(row) && !this.#attachments.holds(this.#scope(profile, storedId))
+    )
   }
 
   /** Warns that one stored row was left out, by its ids alone. */
@@ -1677,10 +2304,15 @@ export class HermesServerAdapter implements ServerRuntime {
    *
    * A row that cannot be read costs that row alone, and the next page refills
    * the gap. Only the whole read keeping nothing of the rows Hermes sent is an
-   * unreadable list: a refill page can hold nothing but skipped rows. Pages
-   * keep one size, so a run of skipped rows costs a page rather than a call
-   * per row, and no row past the catalog window is read: with rows skipped, a
-   * readable one beyond it is left unlisted, and the list ends there.
+   * unreadable list: a refill page can hold nothing but skipped rows. A row
+   * left unlisted as unused was read, and refilled the same way. Pages keep
+   * one size, so a run of skipped or unlisted rows costs a page rather than a
+   * call per row, and no row past the catalog window is read: a listable row
+   * beyond it is left unlisted, and the list ends there. Hermes' `total`
+   * counts the unlisted rows read too, so they come off it.
+   *
+   * The unused rows read are this Agent's leftovers a sweep may delete, once
+   * the list has answered.
    */
   async #sessionPrefix(
     profile: string,
@@ -1690,9 +2322,11 @@ export class HermesServerAdapter implements ServerRuntime {
       throw new HermesUnavailableError()
     const sessions: Session[] = []
     const seen = new Set<string>()
+    const unused = new Map<string, NativeRecord>()
     let offset = 0
     let total = 0
     let read = 0
+    let readable = 0
     let exhausted = false
     const limit = Math.min(100, length)
     while (sessions.length < length) {
@@ -1703,6 +2337,8 @@ export class HermesServerAdapter implements ServerRuntime {
       const page = await this.#nativeSessionPage(profile, limit, offset)
       total = page.total
       read += Math.min(limit, page.rows)
+      readable += page.sessions.length + page.hidden.length
+      for (const row of page.hidden) unused.set(trimmedText(row.id)!, row)
       for (const session of page.sessions) {
         if (seen.has(session.id)) continue
         seen.add(session.id)
@@ -1715,10 +2351,13 @@ export class HermesServerAdapter implements ServerRuntime {
       }
       if (offset >= total) break
     }
-    if (read > 0 && sessions.length === 0) throw new HermesUnavailableError()
+    if (read > 0 && readable === 0) throw new HermesUnavailableError()
+    this.#sweepLater(profile, [...unused.values()])
     return {
       sessions: sessions.slice(0, length),
-      total: exhausted ? sessions.length : total,
+      total: exhausted
+        ? sessions.length
+        : Math.max(sessions.length, total - unused.size),
     }
   }
 
@@ -1787,13 +2426,19 @@ export class HermesServerAdapter implements ServerRuntime {
       const results = payload.results.filter(
         (row) => !isRecord(row) || trimmedText(row.source) !== SUBAGENT_SOURCE
       )
-      const matches = nativeSessions(profile, results, (sessionId) =>
-        this.#skippedSession(profile, sessionId)
+      const matches = nativeSessions(
+        profile,
+        results,
+        (sessionId) => this.#skippedSession(profile, sessionId),
+        (row, storedId) => this.#unlisted(profile, row, storedId)
       )
       // Results none of which can be read are this profile's outage.
-      if (results.length > 0 && matches.length === 0)
+      if (
+        results.length > 0 &&
+        matches.sessions.length + matches.hidden.length === 0
+      )
         throw new HermesUnavailableError()
-      return matches
+      return matches.sessions
     })
     const sessions = found
       .flat()
@@ -1852,12 +2497,13 @@ export class HermesServerAdapter implements ServerRuntime {
   ) {
     const dashboard = this.#dashboard
     if (!dashboard) throw new HermesUnavailableError()
-    const { branched } = await this.#storedSession(profile, storedId)
+    const { branched, invited } = await this.#storedSession(profile, storedId)
     const scope = { agentId: profile, providerSessionId: storedId }
     // The children its turns announced, each after the call that spawned it.
     const announced = this.#childSessions.childrenOf(scope)
     const projection = {
       branched,
+      invited,
       children: (toolCallId: string) =>
         announced.flatMap((report) =>
           report.toolCallId === toolCallId ? [childActivity(report)] : []
@@ -1886,8 +2532,9 @@ export class HermesServerAdapter implements ServerRuntime {
           scanOffset
         )
       } catch (error) {
-        // Only the first fetch can mean "nothing persisted yet"; a 404 part way
-        // through the scan contradicts the pages Hermes already served.
+        // Only the first fetch's 404 is read as the Session's own
+        // (`#unpersistedDraft`); one part way through the scan contradicts
+        // the pages Hermes already served.
         if (
           error instanceof HermesHttpError &&
           error.status === 404 &&
@@ -1912,6 +2559,7 @@ export class HermesServerAdapter implements ServerRuntime {
       )
         throw new HermesUnavailableError()
       const page = payload.messages
+      this.#concealed.stored(storedId, page, invited)
       // Validate every fetch against the offset it asked for. The last fetch's
       // arithmetic also carries the whole scan, because its offset already
       // includes every row read before it.
@@ -1939,8 +2587,13 @@ export class HermesServerAdapter implements ServerRuntime {
     }
     if (!pagination) throw new HermesUnavailableError()
     // The plan is the Session's current one, so only the newest page carries
-    // it, read before the page drops any row.
-    const todos = offset === 0 ? latestHermesTodos(rows) : undefined
+    // it, read before the page drops any row, from the rows the projection
+    // shows: a setup's own plan is the setup's.
+    const setupReply = hermesSetupReply(rows, invited)
+    const todos =
+      offset === 0
+        ? latestHermesTodos(rows.filter((_, index) => !setupReply.has(index)))
+        : undefined
     // A page that stops short of the start begins at its oldest turn start, so
     // no turn is split across two pages; the rows before it are re-read as the
     // newest rows of the next page.
@@ -1967,9 +2620,11 @@ export class HermesServerAdapter implements ServerRuntime {
             )
           )
         : undefined
-    const restored = prompt
-      ? await this.#restoredFailedTurn(profile, storedId, prompt)
-      : undefined
+    // A failed setup turn is the setup's, which no reader is shown.
+    const restored =
+      prompt && !(invited && isFirstTurnEnvelope(prompt.content))
+        ? await this.#restoredFailedTurn(profile, storedId, prompt)
+        : undefined
     if (restored) messages.push(restored)
     // A child whose spawning call the turn never showed has no place among the
     // messages: the newest page carries it last.
@@ -2161,14 +2816,18 @@ export class HermesServerAdapter implements ServerRuntime {
   }
 
   /**
-   * The Session as Hermes stores it, whether Hermes has stored it yet, and
-   * whether `session.branch` made it: Hermes marks a fork's row with
-   * `model_config._branched_from`.
+   * The Session as Hermes stores it, whether `session.branch` made it (Hermes
+   * marks a fork's row with `model_config._branched_from`), and whether it is
+   * an invited one.
    */
   async #storedSession(
     profile: string,
     storedId: string
-  ): Promise<{ session: Session; stored: boolean; branched: boolean }> {
+  ): Promise<{
+    session: Session
+    branched: boolean
+    invited: boolean
+  }> {
     if (!this.#dashboard) throw new HermesUnavailableError()
     let payload: unknown
     try {
@@ -2177,8 +2836,8 @@ export class HermesServerAdapter implements ServerRuntime {
       if (error instanceof HermesHttpError && error.status === 404)
         return {
           session: await this.#unpersistedDraft(profile, storedId),
-          stored: false,
           branched: false,
+          invited: false,
         }
       throwUnavailable(error)
     }
@@ -2197,8 +2856,9 @@ export class HermesServerAdapter implements ServerRuntime {
       // This read reports the stored flags as SQLite integers, so an archived
       // Session arrives as `1`; an unreadable flag stays the archive default.
       archived: nativeFlag(payload.archived) ?? false,
-      ...createdAt(payload.started_at),
-      ...updatedAt(payload),
+      ...(untouchedRow(payload)
+        ? {}
+        : { ...createdAt(payload.started_at), ...updatedAt(payload) }),
       status: SETTLED,
       ...(pinned === undefined ? {} : { pinned }),
       // `unread` is omitted: the Session detail read carries no derived
@@ -2208,66 +2868,52 @@ export class HermesServerAdapter implements ServerRuntime {
     const config = parseJson(payload.model_config)
     return {
       session: result.data,
-      stored: true,
       branched:
         isRecord(config) && trimmedText(config._branched_from) !== undefined,
+      invited: isInvitedSession(payload),
+    }
+  }
+
+  /** The registry scope of an ordinary Session, by its stored id. */
+  #scope(profile: string, storedId: string): HermesAttachmentScope {
+    return {
+      agentId: profile,
+      providerSessionId: storedId,
+      sessionId: sessionId(profile, storedId),
     }
   }
 
   /**
-   * A Session Hermes has not stored yet: a draft never prompted, or one this
-   * gateway holds live while Hermes stores its first turn. Read with a lazy
-   * `session.resume`, as a discard probes a draft: Hermes answers it from the
-   * live Session, and finds a key it holds neither a row nor a live draft
-   * for gone, where any other resume writes that key an empty row
-   * (`_resume_materialize_minted`), bringing back a draft discarded, deleted,
-   * or lost to a Hermes restart.
+   * A Session Hermes' REST detail read finds no row of. Hermes writes a
+   * Session's row in the commit of its `session.create`, before it answers,
+   * so the read misses only a Session that is gone or was never made; a
+   * fresh resume settles which: one Hermes holds no record of, or holds
+   * messages of, is not found, and one it holds with no message is shown
+   * untitled and idle.
    */
   async #unpersistedDraft(profile: string, storedId: string) {
-    let payload: unknown
     try {
-      payload = await this.transport.request("session.resume", {
-        session_id: storedId,
-        profile,
-        lazy: true,
-        omit_messages: true,
+      await this.#attachments.ensure(this.#scope(profile, storedId), {
+        refresh: true,
       })
     } catch (error) {
-      // Hermes holds no record of it, stored or live.
-      if (isSessionGone(error)) throw new HermesSessionNotFoundError()
+      if (error instanceof HermesSessionGoneError)
+        throw new HermesSessionNotFoundError()
       throwUnavailable(error)
     }
-    if (
-      !isRecord(payload) ||
-      !(
-        isUnpersistedDraft(payload, profile, storedId) ||
-        this.#holdsLive(payload, profile, storedId)
-      )
-    )
+    if (!resumedUnused(this.#retainedInfo(profile, storedId)))
       throw new HermesSessionNotFoundError()
-    // Hermes stores no title or date before the first turn, so it has neither.
+    // No turn named it or ran in it, so it has neither title nor date.
     const result = SessionSchema.safeParse({
       id: sessionId(profile, storedId),
       agentId: profile,
       archived: false,
       status: "idle" as const,
-      // `unread` is omitted: an unpersisted draft has no derived activity
+      // `unread` is omitted: an unused Session has no derived activity
       // timestamp for Hermes to compare a read marker against.
     })
     if (!result.success) throw new HermesUnavailableError()
     return result.data
-  }
-
-  /**
-   * Whether Hermes resumed the live Session this gateway bound to that stored
-   * id. Until the first turn is stored, Hermes answers from the live record,
-   * which names no stored id or profile.
-   */
-  #holdsLive(payload: NativeRecord, profile: string, storedId: string) {
-    const held = validLiveSessionId(payload.session_id)
-      ? this.#attachments.scopeFor(payload.session_id)
-      : undefined
-    return held?.agentId === profile && held.providerSessionId === storedId
   }
 
   async createSession(profile: string, title?: string) {
@@ -2278,18 +2924,23 @@ export class HermesServerAdapter implements ServerRuntime {
     try {
       payload = await this.transport.request("session.create", {
         profile,
-        close_on_disconnect: false,
+        source: HERMES_SESSION_SOURCE,
+        client: HERMES_CLIENT,
         ...(title ? { title } : {}),
       })
     } catch (error) {
-      // Unavailable even if it landed: Hermes lists no Session before its
-      // first turn, so a retry leaves at most an empty one nobody sees.
+      // Unavailable even if it landed: a retry leaves at most an empty
+      // Session behind, holding nothing.
       throwUnavailable(error)
     }
-    if (!isRecord(payload)) throw new HermesUnavailableError()
-    const storedId = trimmedText(payload.stored_session_id)
-    const liveId = trimmedText(payload.session_id)
-    if (!storedId || !liveId) throw new HermesUnavailableError()
+    const storedId = isRecord(payload)
+      ? trimmedText(payload.stored_session_id)
+      : undefined
+    if (!storedId) throw new HermesUnavailableError()
+    const scope = this.#scope(profile, storedId)
+    // The create attached the Session to this socket, as a resume does.
+    this.#attachments.attached(scope, this.#bindingOf(scope, payload))
+    await this.#allowSessionEdits(scope)
     return SessionCreateResponseSchema.parse({
       session: {
         id: sessionId(profile, storedId),
@@ -2299,9 +2950,47 @@ export class HermesServerAdapter implements ServerRuntime {
   }
 
   /**
-   * Forks a Session through `session.branch`, which needs it live: the fork
-   * keeps the visible conversation and stays listed, and the original is left
-   * as it was. Answered as `createSession` answers.
+   * Sets a new Session's edit policy, fenced on the numbers its create
+   * answered. A refusal or a lost answer leaves Hermes' default, under which
+   * every file edit asks: the safe side, so the Session still opens and the
+   * failure is only logged.
+   */
+  async #allowSessionEdits(scope: HermesAttachmentScope) {
+    const unset = (fields: Readonly<Record<string, unknown>>) =>
+      this.#log?.warn(
+        {
+          profile: scope.agentId,
+          sessionId: scope.providerSessionId,
+          ...fields,
+        },
+        "hermes.session.edit_policy_unset"
+      )
+    const numbers = this.#attachments.numbers(scope)
+    if (!numbers) return unset({ reason: "unnumbered" })
+    try {
+      const receipt = await this.transport.request("session.mutate", {
+        request_id: randomUUID(),
+        expected_revision: numbers.revision,
+        expected_generation: numbers.executionGeneration,
+        operation: "edit_policy",
+        payload: { policy: SESSION_EDIT_POLICY },
+        ...sessionParams(scope),
+      })
+      this.#attachments.updateNumbers(scope, receipt)
+    } catch (error) {
+      unset({
+        reason: publicReason(error),
+        ...(error instanceof HermesRpcRejectedError && error.reason
+          ? { refusal: error.reason }
+          : {}),
+      })
+    }
+  }
+
+  /**
+   * Forks a Session through `session.mutate` `branch` on its binding: the
+   * fork keeps the conversation and stays listed, and the original is left as
+   * it was. Answered as `createSession` answers.
    */
   async forkSession(profile: string, storedId: string) {
     const branch = await this.#branch(profile, storedId)
@@ -2314,174 +3003,175 @@ export class HermesServerAdapter implements ServerRuntime {
   }
 
   /**
-   * Branches the Session on its live binding. A live Session Hermes no longer
-   * holds refused the branch before writing anything, so the binding is
-   * renewed and the branch sent once more.
+   * Branches the Session on its binding, fenced on its numbers. A binding
+   * Hermes no longer honours refused the branch before writing anything, so
+   * the binding is renewed and the branch sent once more; a fork refused for
+   * a Session that moved is never sent again.
    */
   async #branch(profile: string, storedId: string) {
+    const scope = this.#scope(profile, storedId)
     for (let attempt = 0; ; attempt += 1) {
-      const { liveSessionId } = await this.#requireResumedSession(
-        profile,
-        storedId
-      )
+      await this.#requireResumedSession(profile, storedId)
       try {
-        return await branchLiveSession(this.transport, liveSessionId, {
-          retry: this.#retry,
-          ...(this.#log ? { log: this.#log } : {}),
-        })
+        return await branchSession(
+          this.transport,
+          (operation, payload) => this.native.mutate(scope, operation, payload),
+          profile,
+          this.#log ? { log: this.#log } : {}
+        )
       } catch (error) {
-        if (!isSessionGone(error)) throw error
-        this.#attachments.invalidate(liveSessionId)
+        if (!bindingRefused(error)) throw error
         if (attempt > 0) throw new HermesUnavailableError({ cause: error })
       }
     }
   }
 
   async updateSession(profile: string, storedId: string, patch: SessionPatch) {
-    // A Session Hermes has not stored yet has no row to patch, and the
-    // dashboard answers 404 as for a deleted one: refused as unavailable, it
-    // stays, and the write can be sent again once its first turn is stored.
-    if (!(await this.#storedSession(profile, storedId)).stored)
-      throw new HermesUnavailableError()
+    await this.#storedSession(profile, storedId)
     // The native patch owns every flag's side effects: pinning a Session also
-    // clears `hidden` and exempts the row from auto-archive.
-    try {
-      return await this.#mutateSession((dashboard) =>
-        dashboard.updateSession(profile, storedId, patch)
-      )
-    } catch (error) {
-      // The dashboard socket still renames and archives a Session the REST
-      // authority refuses; Hermes has no other route for a pin or read state.
-      if (!(error instanceof HermesSessionWriteRefusedError)) throw error
-      if ("title" in patch) return this.#retitle(profile, storedId, patch.title)
-      if ("archived" in patch)
-        return this.#socketWrite("session.archive", {
-          session_id: storedId,
-          profile,
-          archived: patch.archived,
-        })
-      throw error
-    }
+    // clears `hidden` and exempts the row from auto-archive. It carries a
+    // rename and an archive too, Hermes' own sidebar write for both.
+    await this.#mutateSession((dashboard) =>
+      dashboard.updateSession(profile, storedId, patch)
+    )
   }
 
   async deleteSession(profile: string, storedId: string) {
-    // A draft Hermes has not stored lives in its live Session alone, which
-    // closing frees, as its discard does; one Hermes holds no draft for is
-    // gone already, as the read finds it.
-    if (!(await this.#storedSession(profile, storedId)).stored) {
-      if (await this.discardSession(profile, storedId)) return
-      // Running, or stored since: Hermes refuses to delete a live Session.
-      throw new HermesSessionConflictError()
-    }
+    // One Hermes holds no record of is gone already, as the read finds it.
+    await this.#storedSession(profile, storedId)
     await this.#deleteStored(profile, storedId)
     this.turns.forgetSession({ agentId: profile, providerSessionId: storedId })
   }
 
-  /** Deletes a Session's stored row: through the dashboard, else its socket. */
+  /**
+   * Deletes a Session through the dashboard's fenced delete, and drops its
+   * binding here, since nothing is left to release.
+   */
   async #deleteStored(profile: string, storedId: string) {
-    try {
-      return await this.#mutateSession((dashboard) =>
-        dashboard.deleteSession(profile, storedId)
-      )
-    } catch (error) {
-      if (!(error instanceof HermesSessionWriteRefusedError)) throw error
-    }
-    // The socket delete refuses a Session live in Hermes' process, this
-    // gateway's own idle binding included; a running one stays refused.
-    const live = this.#attachments.bound({
-      agentId: profile,
-      providerSessionId: storedId,
-      sessionId: storedId,
-    })
-    if (live && !this.#resumedRunning(profile, storedId)) {
-      await this.#closeNativeSession(live)
-      this.#attachments.invalidate(live)
-    }
-    await this.#socketWrite("session.delete", {
-      session_id: storedId,
-      profile,
-    })
+    await this.#mutateSession((dashboard) =>
+      dashboard.deleteSession(profile, storedId)
+    )
+    this.#forgetDeleted(profile, storedId)
+  }
+
+  /** Drops what this gateway kept of a Session Hermes deleted. */
+  #forgetDeleted(profile: string, storedId: string) {
+    const live = this.#attachments.bound(this.#scope(profile, storedId))
+    if (live) this.#attachments.invalidate(live)
+    this.#concealed.forget(storedId)
+    this.#invitesReady.delete(attachmentInfoKey(profile, storedId))
   }
 
   /**
-   * Frees a Session this gateway created and never prompted. Hermes lists no
-   * Session before its first turn and keeps such a draft only in its live
-   * Session, so closing that frees it. A lazy resume says whether it is still
-   * that draft, and writes nothing: Hermes answers it from the live draft,
-   * and finds a key it holds neither a row nor a live draft for gone, where
-   * any other resume writes that key an empty row (`_resume_locate`). Such a
-   * row, which a resume of a draft Hermes restarted out of left, holds no
-   * message, so it is deleted too, as OpenCode's and OpenClaw's discards
-   * delete a Session with none. One Hermes since stored a message of, or
-   * runs, is kept.
+   * Frees a Session this gateway created and never prompted. Hermes' gateway
+   * stores a Session when it creates it, so the unused one is deleted as any
+   * Session is, as OpenCode's and OpenClaw's discards delete a Session with
+   * no message. A fresh resume says whether it is still unused: a Session
+   * Hermes since stored a message of, runs a turn of, lists an admission or
+   * a prompt of, or holds a title of, is kept. A title given at create is
+   * the operator's as much as one given since.
    */
   async discardSession(profile: string, storedId: string) {
-    let resumed: unknown
-    try {
-      resumed = await retryTransient(
-        () =>
-          this.transport.request("session.resume", {
-            session_id: storedId,
-            profile,
-            lazy: true,
-            omit_messages: true,
-          }),
-        this.#retry
-      )
-    } catch (error) {
-      if (isSessionGone(error))
-        throw new HermesSessionGoneError({ cause: error })
-      throwUnavailable(error)
-    }
-    if (
-      !isRecord(resumed) ||
-      !validLiveSessionId(resumed.session_id) ||
-      resumedRunning(resumed)
-    )
-      return false
-    const draft = isUnpersistedDraft(resumed, profile, storedId)
-    const emptyRow =
-      !draft && resumed.session_key === storedId && resumed.message_count === 0
-    if (!draft && !emptyRow) return false
-    await this.#closeNativeSession(resumed.session_id)
-    this.#attachments.invalidate(resumed.session_id)
-    if (emptyRow) await this.#deleteStored(profile, storedId)
+    // Rejects a Session Hermes holds no record of as gone.
+    await this.#attachments.ensure(this.#scope(profile, storedId), {
+      refresh: true,
+    })
+    const resumed = this.#retainedInfo(profile, storedId)
+    if (!resumedUnused(resumed) || resumedKept(resumed)) return false
+    await this.#deleteStored(profile, storedId)
     this.turns.forgetSession({ agentId: profile, providerSessionId: storedId })
     return true
   }
 
-  /** Renames the Session through its live binding, rebound once if stale. */
-  async #retitle(profile: string, storedId: string, title: string) {
-    for (let attempt = 0; ; attempt += 1) {
-      const { liveSessionId } = await this.#requireResumedSession(
-        profile,
-        storedId
+  /**
+   * Starts, once the list read that found them has answered, the eviction of
+   * an Agent's leftovers: Sessions this gateway created that nothing used and
+   * nothing here holds, idle a whole window, which no discard freed (a restart
+   * lost the shared layer's marks, a create's answer was lost, or a discard
+   * kept failing). At most once per idle window per Agent, `SWEEP_LIMIT`
+   * Sessions a run; a read finding none due starts no window.
+   */
+  #sweepLater(profile: string, unused: readonly NativeRecord[]) {
+    const now = this.#clock.now()
+    const last = this.#sweptAt.get(profile)
+    if (last !== undefined && now - last < this.#idleMs) return
+    const due = unused.filter((row) => this.#leftOver(row))
+    if (due.length === 0) return
+    this.#sweptAt.set(profile, now)
+    this.#sweep(profile, due.slice(0, SWEEP_LIMIT)).catch((error: unknown) =>
+      this.#log?.debug(
+        { profile, reason: publicReason(error) },
+        "hermes.session.sweep_skipped"
       )
+    )
+  }
+
+  /**
+   * Whether an unused row may be one of this gateway's leftovers: created as
+   * `acp`, as Hermes' own editor threads are too, and last active a whole
+   * idle window ago by Hermes' wall-clock stamp. Its resume settles whose it
+   * is.
+   */
+  #leftOver(row: NativeRecord) {
+    const active = timestampMs(row.last_active ?? row.started_at)
+    return (
+      trimmedText(row.created_source) === HERMES_SESSION_SOURCE &&
+      active !== undefined &&
+      Date.now() - active >= this.#idleMs
+    )
+  }
+
+  /**
+   * Deletes each leftover a fresh resume proves this gateway's own and still
+   * unused: created under this gateway's client label, no message, nothing
+   * running, listed or open, and no title. The resume attaches the Session to
+   * this socket, so one it keeps is detached again, unless this process took
+   * the Session up meanwhile. A refusal or a failure skips that Session until
+   * the next run. Never awaited by the list read that started it.
+   */
+  async #sweep(profile: string, rows: readonly NativeRecord[]) {
+    for (const row of rows) {
+      const scope = this.#scope(profile, trimmedText(row.id)!)
       try {
-        return await this.#socketWrite("session.title", {
-          session_id: liveSessionId,
-          title,
-        })
+        if (this.#attachments.holds(scope)) continue
+        const resumed: unknown = await this.transport.request(
+          "session.resume",
+          { omit_messages: true, ...sessionParams(scope) }
+        )
+        if (this.#attachments.holds(scope)) continue
+        if (!sweptLeftover(resumed)) {
+          await this.#releaseSwept(scope, resumed)
+          continue
+        }
+        await this.#mutateSession((dashboard) =>
+          dashboard.deleteSession(profile, scope.providerSessionId)
+        )
+        this.#forgetDeleted(profile, scope.providerSessionId)
+        this.turns.forgetSession(scope)
+        this.#log?.info(
+          { profile, sessionId: scope.providerSessionId },
+          "hermes.session.swept"
+        )
       } catch (error) {
-        if (!(error instanceof HermesSessionNotFoundError) || attempt > 0)
-          throw error
-        this.#attachments.invalidate(liveSessionId)
+        this.#log?.debug(
+          {
+            profile,
+            sessionId: scope.providerSessionId,
+            reason: publicReason(error),
+          },
+          "hermes.session.sweep_skipped"
+        )
       }
     }
   }
 
-  /** One Session write on the dashboard socket, its refusals mapped. */
-  async #socketWrite(method: string, params: Record<string, unknown>) {
-    try {
-      await this.transport.request(method, params)
-    } catch (error) {
-      if (isSessionGone(error)) throw new HermesSessionNotFoundError()
-      // "cannot delete an active session" (`tui_gateway/methods_session.py`).
-      if (error instanceof HermesRpcRejectedError && error.code === 4023)
-        throw new HermesSessionConflictError()
-      if (error instanceof HermesRpcUncertainError) throw error
-      throwUnavailable(error)
-    }
+  /** Detaches the viewer a sweep's resume opened, as nothing here holds it. */
+  async #releaseSwept(scope: HermesAttachmentScope, resumed: unknown) {
+    const subscription = isRecord(resumed)
+      ? nativeId(resumed.subscription_id, 256)
+      : undefined
+    if (subscription !== undefined)
+      await this.#detachSession(scope, subscription)
   }
 
   /** One dashboard write to a Session already read, its refusals mapped. */

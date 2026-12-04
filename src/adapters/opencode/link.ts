@@ -21,7 +21,8 @@ type WatchOptions = Pick<LinkOptions, "dial" | "onError" | "bindings">
  * gone Session says nothing of OpenCode, so its watch does not count.
  */
 export class OpenCodeLink implements ServerLink {
-  readonly #down = new Set<object>()
+  /** Each watch that is down, and whether OpenCode refused it the password. */
+  readonly #down = new Map<object, boolean>()
   readonly #stops = new Set<() => void>()
   readonly #listeners = new Set<(state: LinkState) => void>()
   readonly #credential: Link
@@ -59,6 +60,13 @@ export class OpenCodeLink implements ServerLink {
     return this.#down.size > 0 ? "lost" : "ready"
   }
 
+  /** Why the link is lost, where a watch says: OpenCode refused the password. */
+  failure() {
+    return [...this.#down.values()].includes(true)
+      ? ("runtime_authentication_required" as const)
+      : undefined
+  }
+
   subscribe(listener: (state: LinkState) => void) {
     this.#listeners.add(listener)
     return () => {
@@ -84,7 +92,12 @@ export class OpenCodeLink implements ServerLink {
       },
       publicError: openCodeFailure,
       onError: (cause) => {
-        this.#mark(watch, openCodeFailure(cause)?.kind !== "gone")
+        const kind = openCodeFailure(cause)?.kind
+        this.#mark(
+          watch,
+          kind !== "gone",
+          kind === "runtime_authentication_required"
+        )
         onError?.(cause)
       },
       upstream: this.#credential,
@@ -117,9 +130,9 @@ export class OpenCodeLink implements ServerLink {
       this.#refuse?.(cause)
   }
 
-  #mark(watch: object, down: boolean) {
+  #mark(watch: object, down: boolean, refused = false) {
     const before = this.state()
-    if (down) this.#down.add(watch)
+    if (down) this.#down.set(watch, refused)
     else this.#down.delete(watch)
     const after = this.state()
     if (after === before) return

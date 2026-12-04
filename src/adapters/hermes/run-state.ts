@@ -7,14 +7,17 @@
  * do (accept a frame, seal a generation, end the run), so attach, catch-up and
  * settlement stay plain functions over the run instead of engine methods.
  */
+import type { Clock } from "../../../lifecycle"
 import type {
   Cost,
   PendingRequest,
   TokenUsage,
   TurnEvent,
+  TurnEventKind,
+  TurnEventOf,
 } from "../../core/events"
 
-import type { SessionScope } from "../../core/runtime"
+import type { ServerResentAttachment, SessionScope } from "../../core/runtime"
 import type { storageReceipt } from "../../core/storage-receipt"
 import type { Todo } from "../todos"
 import type { HermesChildReport } from "./child-sessions"
@@ -67,7 +70,6 @@ export type ProcessTerminal = {
 export type ActiveTurn = {
   scope: HermesTurnScope
   turnId: string
-  liveSessionId: string
   queue: EventQueue
   unsubscribe: () => void
   epoch: string
@@ -77,8 +79,37 @@ export type ActiveTurn = {
    * response, the id history gives it too. Its thought is `<id>-thought`.
    */
   messageId?: string
-  /** The prompt's row id the response ids number from, once Hermes names it. */
+  /**
+   * The id the run's prompt is known by, live and in history, once Hermes
+   * admitted it: its admission's. The turn's model responses, thoughts and
+   * compactions number from it, as history numbers them.
+   */
   messageBase?: string
+  /**
+   * The admission this run follows now: its prompt's, or a correction's
+   * Hermes queued as the next prompt. Hermes stamps each frame of an
+   * execution with its admission.
+   */
+  admissionId?: string
+  /**
+   * Every admission the run followed: a frame stamped with any other belongs
+   * to another prompt's execution, never to this run's turn.
+   */
+  followed: Set<string>
+  /** The admission of the last `message.start` the run saw. */
+  startedAdmission?: string
+  /** What the run's rewind re-sent from the message it replaces. */
+  resent?: readonly ServerResentAttachment[]
+  /**
+   * A turn this engine recovered or discovered rather than sent: it is the
+   * admission the first frame naming one names.
+   */
+  adoptsAdmission?: boolean
+  /**
+   * The execution Hermes runs the run's turn in, from its frames: what a Stop
+   * or a steer presents, so neither lands on a later execution.
+   */
+  executionGeneration?: number
   /** How many model responses this run opened. */
   responses: number
   /**
@@ -113,7 +144,10 @@ export type ActiveTurn = {
   /** The turn ended, and its children at work report to the Session. */
   background?: true
   terminal: boolean
-  /** Hermes accepted this turn but has not started it yet (queue, steer). */
+  /**
+   * Hermes admitted this turn but has not started it yet: every prompt its
+   * gateway takes is queued until its execution's `message.start`.
+   */
   awaitingStart: boolean
   /**
    * This run answered a pending interaction, so it continues a native turn
@@ -140,10 +174,9 @@ export type ActiveTurn = {
    */
   promptMessageId?: string
   /**
-   * The storage receipt of a prompt Hermes accepted: resolved with its row's
-   * message id by the submit answer that names the row or, failing that, by
-   * the completion receipt of the turn this run owns; rejected once the run
-   * ends without either.
+   * The storage receipt of a prompt Hermes accepted: resolved with its
+   * message id once Hermes admitted it, since its gateway's admission is
+   * durable; rejected when the run ends with the prompt never admitted.
    */
   stored?: ReturnType<typeof storageReceipt>
   usage?: TokenUsage[]
@@ -176,17 +209,47 @@ export type ChildRun = {
   parent?: string
   /** Hermes reported the child's work over. */
   done: boolean
-  /** The child's own stream, from its watch: none for a child's child. */
-  stream: {
-    started: boolean
-    /** Its prose so far, which a completion's full text continues. */
-    text: string
-    /** Its calls still open. */
-    tools: Set<string>
-    ended: boolean
-  }
-  /** Closes the child's watch, once one opened. */
-  stopWatch?: () => void
+  /** What the run last reported of the child, so a report restates no fact. */
+  reported: Record<string, unknown>
+  /** The child's own stream, read from its transcript: none for a child's child. */
+  transcript?: ChildTranscript
+}
+
+/** What a report of a child says of how it stands. */
+export type ChildFacts = Partial<
+  Pick<
+    TurnEventOf<typeof TurnEventKind.ChildSessionUpdated>,
+    "status" | "model" | "summary" | "durationMs" | "filesRead" | "filesWritten"
+  >
+>
+
+/** How Hermes completed a child: the facts its report says, and its tokens. */
+export type ChildEnding = { facts: ChildFacts; usage?: TokenUsage[] }
+
+/** The reading of one child's transcript, and the stream it is shown as. */
+export type ChildTranscript = {
+  /** Where the next read goes on from: the cursor of the last page read. */
+  cursor?: string
+  /** Each row already shown, by what still names it on a page read again. */
+  shown: Set<string>
+  /** The id the child's responses number from: its prompt row's, as history's. */
+  base: string
+  /** How many responses the stream opened since its prompt. */
+  responses: number
+  /** The response a call joins, and whether one of its calls finished. */
+  response?: { id: string; toolSince: boolean }
+  started: boolean
+  /** A reply was shown, so a completion's summary is not one. */
+  replied: boolean
+  /** A read is out; the next waits for it. */
+  reading: boolean
+  /** The next read's timer. */
+  timer?: unknown
+  /** The last read failed, which is logged once until one succeeds. */
+  failing: boolean
+  /** How Hermes completed the child: its stream ends once one more read is in. */
+  ending?: ChildEnding
+  ended: boolean
 }
 
 /** How a cleanly finished run ended, beyond the fact that it did. */
@@ -205,6 +268,10 @@ export type TurnEnding = {
 export type TurnEngineHost = {
   readonly native: HermesTurnNative
   readonly log: HermesLog
+  /** The clock a child's transcript is read again on. */
+  readonly clock: Clock
+  /** How long after a read of a child's transcript the next one goes out. */
+  readonly childReadMs: number
   /** The one run currently fencing each Session. */
   readonly turns: Map<string, ActiveTurn>
   readonly settling: Map<string, SettlingWatcher>
@@ -225,6 +292,8 @@ export type TurnEngineHost = {
     report: HermesChildReport,
     parent?: string
   ): void
+  /** A child the run followed ended: a background run following none ends. */
+  childEnded(active: ActiveTurn): void
 }
 
 /**
@@ -279,7 +348,6 @@ export function createActiveTurn(
   return {
     scope,
     turnId,
-    liveSessionId: "",
     queue: startedTurnQueue(),
     unsubscribe: () => undefined,
     epoch: "",
@@ -300,6 +368,7 @@ export function createActiveTurn(
     resumedInteraction: false,
     terminals: new Map(),
     children: new Map(),
+    followed: new Set(),
     compaction: { count: 0 },
     ...turnSettlement(),
   }
@@ -316,10 +385,10 @@ export function safelyUnsubscribe(unsubscribe: (() => void) | undefined) {
 /** Hermes' status, or `undefined` when the read itself failed. */
 export async function readStatus(
   host: TurnEngineHost,
-  liveSessionId: string
+  scope: HermesTurnScope
 ): Promise<HermesNativeStatus | undefined> {
   try {
-    return await host.native.status(liveSessionId)
+    return await host.native.status(scope)
   } catch {
     return undefined
   }

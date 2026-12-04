@@ -123,11 +123,21 @@ export class FakeSocket implements HermesSocket {
     this.deliver({ method: "event", params })
   }
 
-  /** Deliver the first frame of the pinned protocol. */
+  /**
+   * Deliver the first frame of the pinned protocol, as Hermes' gateway sends
+   * it: naming itself the session authority. `sessionAuthority: false` sends
+   * it as the standalone dashboard does, without that.
+   */
   deliverReady(
-    payload: Record<string, unknown> = { heartbeat: true, replay_epoch: "e1" }
+    payload: Record<string, unknown> = { heartbeat: true, replay_epoch: "e1" },
+    { sessionAuthority = true }: { sessionAuthority?: boolean } = {}
   ): void {
-    this.deliverEvent({ type: "gateway.ready", payload })
+    this.deliverEvent({
+      type: "gateway.ready",
+      payload: sessionAuthority
+        ? { session_authority: true, ...payload }
+        : payload,
+    })
   }
 
   /** Answer every `gateway.ping` frame sent so far with the upstream pong. */

@@ -63,13 +63,16 @@ export { JSON_RPC_METHOD_NOT_FOUND } from "./vendor/hermes-shared/json-rpc-chann
  * Hermes authoritatively rejected a dispatched JSON-RPC request. The error's own
  * message stays generic; Hermes' words ride in `nativeMessage`, which only a
  * caller applying the adapter's redaction rule may publish, and `reason` is the
- * machine-readable `error.data.reason` some refusals carry.
+ * machine-readable `error.data.reason` some refusals carry. `data` is the rest
+ * of `error.data`, such as the current numbers a fenced write's refusal
+ * carries; it is native and never published.
  */
 export class HermesRpcRejectedError extends Error {
   constructor(
     readonly code?: number,
     readonly nativeMessage?: string,
-    readonly reason?: string
+    readonly reason?: string,
+    readonly data?: Readonly<Record<string, unknown>>
   ) {
     super("Hermes RPC request was rejected")
     this.name = "HermesRpcRejectedError"
@@ -168,6 +171,15 @@ export type HermesGatewayLog = HermesLog & Pick<Logger, "debug" | "info">
 /** A caller parked in `#awaitOpen` until a socket is open. */
 type OpenWaiter = { resolve(): void; reject(error: Error): void }
 
+/**
+ * What a socket's `gateway.ready` frame made of it: the same Hermes, a
+ * restarted one, refused as no session authority, or closed first.
+ */
+type ReadyVerdict = "restored" | "restarted" | "refused" | "closed"
+
+/** Why a socket that opened is not used. */
+type ListenerRefusal = "not_session_authority" | "no_ready_frame"
+
 /** One dispatched request: its response bound and its oversized rejector. */
 type PendingResponse = {
   limit: number
@@ -178,8 +190,11 @@ type PendingResponse = {
 const REQUEST_ID_PREFIX = "aos-"
 /** Hermes' own orphan-reap grace: past this the Session is treated as lost. */
 const DEFAULT_HEAL_GRACE_MS = 20_000
-/** How long a generation may take to announce its epoch in `gateway.ready`. */
-const READY_EPOCH_WAIT_MS = 2_000
+/**
+ * How long an open socket may take to send its `gateway.ready` frame, which
+ * Hermes writes before it reads any request (`tui_gateway/ws.py`).
+ */
+const READY_WAIT_MS = 2_000
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 /** A request slower than this, queue wait included, warns; any other is debug. */
 const SLOW_REQUEST_MS = 2_000
@@ -275,15 +290,27 @@ export class HermesGateway implements HermesRpcTransport {
         this.#linkListeners.delete(listener)
       }
     },
+    // Hermes refused the credential: the latch holds until a new one is read.
+    failure: () =>
+      this.#refusal ? "runtime_authentication_required" : undefined,
   }
   /** Live requests by minted id, so the wire guard can find their bound. */
   readonly #inFlightById = new Map<string, PendingResponse>()
   /** The request being dispatched, awaiting the id `#mintRequestId` gives it. */
   #dispatching: PendingResponse | undefined
   readonly #queue = boundedQueue(REQUEST_QUEUE)
-  /** The socket generation currently dialled or open, and its dial token. */
-  #generation: { token: string | null } | undefined
+  /**
+   * The socket generation currently dialled or open, its dial token, and
+   * whether its ready frame named it Hermes' session authority.
+   */
+  #generation: { token: string | null; accepted: boolean } | undefined
   #dialFailureLogged = false
+  /**
+   * A dial failed since the last accepted socket: the link is known down, so
+   * a request is told so at once rather than held for a socket that is not
+   * coming. The redial ladder still runs, and its next accepted socket ends it.
+   */
+  #down = false
   /** When the current socket opened, while it is open. */
   #openedAt: number | undefined
   #dial: Promise<void> | undefined
@@ -297,10 +324,16 @@ export class HermesGateway implements HermesRpcTransport {
    * read that returns a different one clears this.
    */
   #refusal: { token: unknown } | undefined
+  /**
+   * The last socket was refused as no session authority: callers fail fast
+   * as unavailable until a dial is accepted, which the redial ladder keeps
+   * trying.
+   */
+  #listenerRefused = false
   #closed = false
   #epoch: string | undefined
   /** The bounded wait for this generation's first `gateway.ready` frame. */
-  #readyWaiter: { settle(changed: boolean): void } | undefined
+  #readyWaiter: { settle(verdict: ReadyVerdict): void } | undefined
 
   constructor(options: HermesGatewayOptions) {
     this.#baseUrl = options.baseUrl
@@ -344,9 +377,14 @@ export class HermesGateway implements HermesRpcTransport {
     try {
       await dial
     } catch (error) {
-      // Parked callers learn a refused token now; the ladder still re-reads it.
-      if (error instanceof HermesAuthenticationError)
-        this.#failOpenWaiters(error)
+      // Parked callers learn now that no socket is coming, a refused token
+      // included; the ladder still redials and re-reads the token.
+      this.#down = true
+      this.#failOpenWaiters(
+        error instanceof HermesAuthenticationError
+          ? error
+          : new HermesUnavailableError({ cause: error })
+      )
       this.#scheduleRedial()
       throw error
     } finally {
@@ -370,6 +408,14 @@ export class HermesGateway implements HermesRpcTransport {
       await this.#client.connect(url)
     } catch (error) {
       if (this.#refusal) throw new HermesAuthenticationError()
+      // Hermes refuses a token at the upgrade with an HTTP 403, which no
+      // socket close code reports, while its REST surface refuses the same
+      // token with 401 alone: one authenticated read tells them apart.
+      if (await this.#tokenRefused()) {
+        this.#refusal = { token }
+        this.#log?.warn({}, "hermes.gateway.authentication_rejected")
+        throw new HermesAuthenticationError()
+      }
       this.#logDialFailure("handshake_failed", { error })
       throw new HermesUnavailableError({ cause: error })
     }
@@ -382,17 +428,23 @@ export class HermesGateway implements HermesRpcTransport {
     // `connect()` is no proof of an open socket: fail, and let `connect()`
     // arm the redial ladder.
     if (this.#client.connectionState !== "open")
-      throw new HermesUnavailableError()
-    this.#advertiseCapabilities().catch((err: unknown) =>
-      this.#log?.warn({ err }, "hermes.gateway.capabilities_failed")
-    )
+      throw this.#refusal
+        ? new HermesAuthenticationError()
+        : new HermesUnavailableError()
   }
 
   /**
-   * Hermes sends a clarify or approval only to a connection that announced it
-   * answers server→client requests (`tui_gateway/server_requests.py`); one that
-   * never did gets every such request failed fast, which the agent reports as a
-   * cancelled question. Announced once per socket, so a redial announces again.
+   * On Hermes' gateway a question and an approval arrive as events
+   * (`clarify.request`, `approval.request`) whatever a connection announced;
+   * only `sudo`, `secret` and `vault.*` are server→client requests, which the
+   * adapter holds unanswered. The announcement still matters for those: Hermes
+   * fails every server request at once when no WebSocket client attached to
+   * its Session announced it answers them (`client.capabilities`,
+   * `tui_gateway/methods_voice.py`; `_unanswerable`,
+   * `tui_gateway/server_requests.py`), so announced, a held request stays open
+   * until its deadline for another Hermes renderer to answer. Announced once
+   * per accepted socket, so a redial announces again and a refused one is
+   * written nothing.
    */
   async #advertiseCapabilities() {
     try {
@@ -403,8 +455,23 @@ export class HermesGateway implements HermesRpcTransport {
       )
     } catch {
       // An older Hermes has no such method and sends no server requests; the
-      // dial itself stands, and interactions simply stay unavailable.
+      // dial itself stands, and questions and approvals still arrive as events.
       this.#log?.warn({}, "hermes.gateway.capabilities_unacknowledged")
+    }
+  }
+
+  /**
+   * Whether Hermes' REST surface refuses the credential the dial presented:
+   * the cheapest authenticated read the adapter makes, sent where every
+   * dashboard read goes, with the same header. Any other answer, a failure to
+   * answer included, says nothing of the token.
+   */
+  async #tokenRefused() {
+    try {
+      await this.#httpClient.http("/api/sessions?limit=1&offset=0")
+      return false
+    } catch (error) {
+      return error instanceof HermesAuthenticationError
     }
   }
 
@@ -430,7 +497,10 @@ export class HermesGateway implements HermesRpcTransport {
    * still being the current generation.
    */
   #createSocket(url: string) {
-    const generation = { token: new URL(url).searchParams.get("token") }
+    const generation = {
+      token: new URL(url).searchParams.get("token"),
+      accepted: false,
+    }
     this.#generation = generation
     const current = () => this.#generation === generation
     let raw: HermesSocket
@@ -461,7 +531,7 @@ export class HermesGateway implements HermesRpcTransport {
    */
   #logDialFailure(
     reason: string,
-    detail: { error: unknown } | { close_code: number }
+    detail?: { error: unknown } | { close_code: number }
   ) {
     if (this.#dialFailureLogged) return
     this.#dialFailureLogged = true
@@ -489,23 +559,23 @@ export class HermesGateway implements HermesRpcTransport {
     if (state === "open") {
       this.#log?.info({ redials: this.#attempt }, "hermes.gateway.opened")
       this.#openedAt = defaultClock.now()
-      this.#attempt = 0
-      this.#lostAnnounced = false
-      this.#dialFailureLogged = false
-      this.#clearHealGrace()
       // Rebinding first: a parked request must not be written before
       // `restored` handlers have re-registered their Sessions.
       const generation = this.#generation
-      const release = () => {
+      const release = (accepted: boolean) => {
+        // A refused socket's callers were already told; a closed one's wait
+        // for the next.
+        if (!accepted) return
         this.#resolveOpenWaiters()
         // A socket that closed while its handlers ran is not up.
         if (this.#generation === generation && this.connected())
           this.#setLink("ready")
       }
-      void this.#announceOpen().then(release, release)
+      void this.#announceOpen().then(release, () => release(this.connected()))
       return
     }
     if (state !== "closed" && state !== "error") return
+    this.#readyWaiter?.settle("closed")
     if (this.#openedAt !== undefined) {
       const openMs = Math.round(defaultClock.now() - this.#openedAt)
       this.#openedAt = undefined
@@ -520,7 +590,7 @@ export class HermesGateway implements HermesRpcTransport {
     if (this.#healTimer !== undefined || this.#lostAnnounced) return
     this.#healTimer = setTimeout(() => {
       this.#healTimer = undefined
-      if (this.#closed || this.#client.connectionState === "open") return
+      if (this.#closed || this.connected()) return
       this.#lostAnnounced = true
       this.#notify("lost", (handler) => handler.lost?.())
     }, this.#healGraceMs)
@@ -546,29 +616,37 @@ export class HermesGateway implements HermesRpcTransport {
   }
 
   /**
-   * Announce a new socket generation once, as a restore or a restart. Hermes
-   * reports its replay epoch in the generation's first `gateway.ready` frame, so
-   * that frame is briefly awaited first: a restarted Hermes must not have every
-   * binding re-resumed only to discard it again. No epoch in time is unchanged.
+   * Announce a new socket generation once, as a restore or a restart, and
+   * answer whether it is used. Hermes' gateway opens every socket with a
+   * `gateway.ready` frame naming it the session authority and carrying its
+   * replay epoch, so that frame is awaited first: a socket without it in time
+   * is refused, and a restarted Hermes must not have every binding re-resumed
+   * only to discard it again.
    */
-  async #announceOpen() {
-    this.#readyWaiter?.settle(false)
-    let resolveVerdict!: (changed: boolean) => void
-    const verdict = new Promise<boolean>((resolve) => {
+  async #announceOpen(): Promise<boolean> {
+    this.#readyWaiter?.settle("closed")
+    let resolveVerdict!: (verdict: ReadyVerdict) => void
+    const verdict = new Promise<ReadyVerdict>((resolve) => {
       resolveVerdict = resolve
     })
     // Only ever settled from a later task, so `timer` is already bound.
     const waiter = {
-      settle: (changed: boolean) => {
+      settle: (settled: ReadyVerdict) => {
         clearTimeout(timer)
         if (this.#readyWaiter === waiter) this.#readyWaiter = undefined
-        resolveVerdict(changed)
+        resolveVerdict(settled)
       },
     }
-    const timer = setTimeout(() => waiter.settle(false), READY_EPOCH_WAIT_MS)
+    const timer = setTimeout(
+      () => this.#refuseListener("no_ready_frame"),
+      READY_WAIT_MS
+    )
     this.#readyWaiter = waiter
-    if (await verdict) this.#notifyEpochChanged()
+    const settled = await verdict
+    if (settled === "refused" || settled === "closed") return false
+    if (settled === "restarted") this.#notifyEpochChanged()
     else await this.#notifyRestored()
+    return true
   }
 
   #notifyEpochChanged() {
@@ -620,7 +698,7 @@ export class HermesGateway implements HermesRpcTransport {
 
   #onGatewayEvent(event: GatewayEvent) {
     if (this.#closed) return
-    if (event.type === "gateway.ready") this.#observeEpoch(event)
+    if (event.type === "gateway.ready" && !this.#observeReady(event)) return
     for (const listener of [...this.#eventListeners]) {
       try {
         listener(event)
@@ -630,32 +708,92 @@ export class HermesGateway implements HermesRpcTransport {
     }
   }
 
-  #observeEpoch(event: GatewayEvent) {
-    const epoch = (event as GatewayEvent<"gateway.ready">).payload?.replay_epoch
-    if (typeof epoch !== "string" || !epoch) return
-    const previous = this.#epoch
-    this.#epoch = epoch
-    const changed = previous !== undefined && previous !== epoch
+  /**
+   * Hermes' gateway names itself the session authority in every ready frame
+   * (`session_authority: true`); the standalone dashboard, which answers the
+   * same dial, sends the frame without it and speaks a Session vocabulary
+   * this adapter no longer does. Answers whether the socket is kept.
+   */
+  #observeReady(event: GatewayEvent) {
+    const payload: unknown = event.payload
+    const generation = this.#generation
+    if (
+      !generation ||
+      !isRecord(payload) ||
+      payload.session_authority !== true
+    ) {
+      this.#refuseListener("not_session_authority")
+      return false
+    }
+    if (!generation.accepted) this.#accept(generation)
+    const epoch =
+      typeof payload.replay_epoch === "string" && payload.replay_epoch
+        ? payload.replay_epoch
+        : undefined
+    const changed =
+      epoch !== undefined && this.#epoch !== undefined && this.#epoch !== epoch
+    if (epoch !== undefined) this.#epoch = epoch
     if (changed) this.#log?.warn({}, "hermes.gateway.replay_epoch_changed")
     // The wait armed by this generation's open owns the verdict, so handlers
     // learn a restart instead of a restore rather than both in turn.
     if (this.#readyWaiter) {
-      this.#readyWaiter.settle(changed)
-      return
+      this.#readyWaiter.settle(changed ? "restarted" : "restored")
+      return true
     }
     if (changed) this.#notifyEpochChanged()
+    return true
   }
 
   /**
-   * Resolve once a socket is open, joining an in-flight dial. Nothing has been
-   * written, so the request's wait budget, `signal`, reports it unavailable.
+   * The socket is the session authority: requests may be written on it, and
+   * the outage it ends is over, its redial ladder and lost report included.
+   */
+  #accept(generation: { accepted: boolean }) {
+    generation.accepted = true
+    this.#listenerRefused = false
+    this.#down = false
+    this.#attempt = 0
+    this.#lostAnnounced = false
+    this.#dialFailureLogged = false
+    this.#clearHealGrace()
+    this.#advertiseCapabilities().catch((err: unknown) =>
+      this.#log?.warn({ err }, "hermes.gateway.capabilities_failed")
+    )
+  }
+
+  /**
+   * Nothing is written on a socket that is not the session authority: every
+   * caller waiting for it, and every later one until a dial is accepted, is
+   * told Hermes is unavailable, and the redial ladder keeps dialling, so a
+   * listener that becomes the gateway is picked up without a restart.
+   */
+  #refuseListener(reason: ListenerRefusal) {
+    this.#listenerRefused = true
+    this.#readyWaiter?.settle("refused")
+    this.#logDialFailure(reason)
+    this.#failOpenWaiters(new HermesUnavailableError())
+    this.#client.invalidate(GENERATION_CLOSED)
+  }
+
+  /**
+   * Resolve once an accepted socket is open, joining an in-flight dial. Nothing
+   * has been written, so the request's wait budget, `signal`, reports it
+   * unavailable.
    */
   #awaitOpen(signal: AbortSignal): Promise<void> {
     if (signal.aborted) return Promise.reject(new HermesUnavailableError())
     if (this.#closed) return Promise.reject(new HermesUnavailableError())
-    if (this.#client.connectionState === "open") return Promise.resolve()
+    if (this.connected()) return Promise.resolve()
     if (this.#refusal) return Promise.reject(new HermesAuthenticationError())
-    if (!this.#dial && this.#redialTimer === undefined)
+    if (this.#down) return Promise.reject(new HermesUnavailableError())
+    if (this.#listenerRefused)
+      return Promise.reject(new HermesUnavailableError())
+    // An open socket still owes its ready frame; only a closed one is dialled.
+    if (
+      !this.#dial &&
+      this.#redialTimer === undefined &&
+      this.#client.connectionState !== "open"
+    )
       this.connect().catch((err: unknown) =>
         this.#log?.debug({ err }, "hermes.gateway.redial_failed")
       )
@@ -691,6 +829,7 @@ export class HermesGateway implements HermesRpcTransport {
   ): Promise<unknown> {
     if (this.#closed) throw new HermesUnavailableError()
     if (this.#refusal) throw new HermesAuthenticationError()
+    if (this.#listenerRefused) throw new HermesUnavailableError()
     let limit: number
     try {
       limit = responseLimit(
@@ -803,7 +942,8 @@ export class HermesGateway implements HermesRpcTransport {
       return new HermesRpcRejectedError(
         Number.isSafeInteger(error.code) ? error.code : undefined,
         trimmedText(error.message),
-        isRecord(error.data) ? nativeId(error.data.reason, 128) : undefined
+        isRecord(error.data) ? nativeId(error.data.reason, 128) : undefined,
+        isRecord(error.data) ? error.data : undefined
       )
     // Nothing was written: the generation was gone before the send.
     if (error instanceof Error && error.message === NOT_CONNECTED)
@@ -832,14 +972,18 @@ export class HermesGateway implements HermesRpcTransport {
   }
 
   /**
-   * Whether a frame written now reaches Hermes. A server→client request is
-   * answered synchronously on the socket that carried it, and a dead socket
-   * swallows that write, so the answering surface checks this first instead of
-   * reporting an answer Hermes never received.
+   * Whether a frame written now reaches Hermes' session authority. A
+   * server→client request is answered synchronously on the socket that
+   * carried it, and a dead socket swallows that write, so the answering
+   * surface checks this first instead of reporting an answer Hermes never
+   * received.
    */
   connected(): boolean {
     return (
-      !this.#closed && !this.#refusal && this.#client.connectionState === "open"
+      !this.#closed &&
+      !this.#refusal &&
+      this.#client.connectionState === "open" &&
+      this.#generation?.accepted === true
     )
   }
 
@@ -856,7 +1000,7 @@ export class HermesGateway implements HermesRpcTransport {
     this.#clearHealGrace()
     clearTimeout(this.#redialTimer)
     this.#redialTimer = undefined
-    this.#readyWaiter?.settle(false)
+    this.#readyWaiter?.settle("closed")
     this.#failOpenWaiters(new HermesUnavailableError())
     this.#eventListeners.clear()
     this.#connectionHandlers.clear()

@@ -572,6 +572,7 @@ describe("a delete's wait for its members", () => {
         ...HOLDING,
         snapshot: () => ({ state: "running" }),
         state: () => "running",
+        atRest: () => false,
         stop: async () => "stopping",
         idle: async () => undefined,
       } as unknown as SessionCoordinator,

@@ -899,40 +899,54 @@ describe("AOS ACP agent", () => {
 
   // ACP answers a cancelled prompt with -32800 only before its message is
   // inserted; after, with its id, and only session/cancel stops its work.
-  it("answers a prompt its client cancelled before its runtime had it as cancelled, starting nothing", async () => {
-    const preparing = gate()
-    const test = await harness()
-    await test.create()
-    const cleanup = vi.fn(async () => undefined)
-    const attachmentStageId = test.attachmentStages.create(AGENT, CREATED, {
-      public: [],
-      appendTo: async (text) => {
-        await preparing.held
-        return text
-      },
-      cleanup,
-    })
-    const cancelled = new AbortController()
-    const sent = test.agent.request(
-      methods.agent.session.prompt,
-      {
-        sessionId: CREATED,
-        prompt: [{ type: "text", text: "Long job" }],
-        _meta: { [HGW_META_KEY]: { attachmentStageId } },
-      },
-      { cancellationSignal: cancelled.signal }
-    )
-    await settled()
-    cancelled.abort()
-    preparing.release()
+  it.each([
+    ["its client cancelled", (cancelled: AbortController) => cancelled.abort()],
+    [
+      "session/cancel stopped",
+      (
+        _cancelled: AbortController,
+        test: Awaited<ReturnType<typeof harness>>
+      ) =>
+        test.agent.notify(methods.agent.session.cancel, { sessionId: CREATED }),
+    ],
+  ])(
+    "answers a prompt %s before its runtime had it as cancelled, starting nothing",
+    async (_how, cancel) => {
+      const preparing = gate()
+      const test = await harness()
+      await test.create()
+      const cleanup = vi.fn(async () => undefined)
+      const attachmentStageId = test.attachmentStages.create(AGENT, CREATED, {
+        public: [],
+        appendTo: async (text) => {
+          await preparing.held
+          return text
+        },
+        cleanup,
+      })
+      const cancelled = new AbortController()
+      const sent = test.agent.request(
+        methods.agent.session.prompt,
+        {
+          sessionId: CREATED,
+          prompt: [{ type: "text", text: "Long job" }],
+          _meta: { [HGW_META_KEY]: { attachmentStageId } },
+        },
+        { cancellationSignal: cancelled.signal }
+      )
+      await settled()
+      await cancel(cancelled, test)
+      await settled()
+      preparing.release()
 
-    await expect(sent).rejects.toMatchObject({
-      code: RequestError.requestCancelled().code,
-    })
-    expect(test.start).not.toHaveBeenCalled()
-    await waitFor(() => expect(cleanup).toHaveBeenCalledOnce())
-    test.close()
-  })
+      await expect(sent).rejects.toMatchObject({
+        code: RequestError.requestCancelled().code,
+      })
+      expect(test.start).not.toHaveBeenCalled()
+      await waitFor(() => expect(cleanup).toHaveBeenCalledOnce())
+      test.close()
+    }
+  )
 
   it("answers a prompt its client cancelled once its runtime had it with its id, then reports the stop session/cancel asks and the cancelled turn", async () => {
     const admission = gate()
@@ -994,6 +1008,81 @@ describe("AOS ACP agent", () => {
         stopReason: "cancelled",
       },
     })
+    test.close()
+  })
+
+  it("stops a prompt's turn that session/cancel reached before its runtime answered the start, and shows it cancelled", async () => {
+    const admission = gate()
+    const test = await harness({ onStart: () => admission.held })
+    await test.create()
+    const sent = test.agent.request(methods.agent.session.prompt, {
+      sessionId: CREATED,
+      prompt: [{ type: "text", text: "Long job" }],
+      _meta: { [HGW_META_KEY]: {} },
+    })
+    await waitFor(() => expect(test.start).toHaveBeenCalledTimes(1))
+    const from = test.recorder.entries.length
+
+    await test.agent.notify(methods.agent.session.cancel, {
+      sessionId: CREATED,
+    })
+    await settled()
+    // No turn stands yet, so no state is reported for one.
+    expect(
+      test.recorder.entries
+        .slice(from)
+        .filter((entry) =>
+          JSON.stringify(entry.params).includes("state_update")
+        )
+    ).toEqual([])
+    admission.release()
+
+    await expect(sent).resolves.toMatchObject({
+      messageId: expect.any(String),
+    })
+    const source = test.sources[0]
+    await waitFor(() => expect(source?.stop).toHaveBeenCalledTimes(1))
+    source?.emit(turnStarted())
+    source?.emit({ kind: TurnEventKind.TurnEnded })
+    const ended = await test.recorder.wait(
+      (entry) => JSON.stringify(entry.params).includes('"state":"idle"'),
+      'an update carrying "state":"idle"'
+    )
+    expect(ended.params).toMatchObject({
+      sessionId: CREATED,
+      update: {
+        sessionUpdate: "state_update",
+        state: "idle",
+        stopReason: "cancelled",
+      },
+    })
+    test.close()
+  })
+
+  it("closes a Session whose prompt's start is unanswered by stopping the turn it lands, answering once that turn ended", async () => {
+    const admission = gate()
+    const test = await harness({ onStart: () => admission.held })
+    await test.create()
+    const sent = test.agent.request(methods.agent.session.prompt, {
+      sessionId: CREATED,
+      prompt: [{ type: "text", text: "Long job" }],
+      _meta: { [HGW_META_KEY]: {} },
+    })
+    await waitFor(() => expect(test.start).toHaveBeenCalledTimes(1))
+    let closed = false
+    const closing = test.agent
+      .request(methods.agent.session.close, { sessionId: CREATED })
+      .then(() => (closed = true))
+    await settled()
+    expect(closed).toBe(false)
+    admission.release()
+
+    await sent
+    const source = test.sources[0]
+    await waitFor(() => expect(source?.stop).toHaveBeenCalledTimes(1))
+    expect(closed).toBe(false)
+    source?.emit({ kind: TurnEventKind.TurnEnded })
+    await closing
     test.close()
   })
 
@@ -3257,6 +3346,99 @@ describe("Session rooms", () => {
     uri: formatArtifactUri("notes"),
     name: "notes.txt",
   }
+
+  // The file link a replay shows the replaced message's file under.
+  const storedLink = {
+    type: "resource_link" as const,
+    uri: `${HGW_ATTACHMENT_URI_SCHEME}user-1%3Aattachment%3A0`,
+    name: "notes.txt",
+    mimeType: "text/plain",
+  }
+  it.each([
+    ["a Retry", false],
+    ["an Edit that stages a new file", true],
+  ])(
+    "echoes %s with what its runtime re-attached in place of the links it resent",
+    async (_rewind, staging) => {
+      const test = await harness({
+        providerIds: true,
+        onStart: (source) => {
+          Object.assign(source, {
+            resentAttachments: [
+              {
+                type: "image",
+                artifactId: "plot-artifact",
+                filename: "plot.png",
+                mimeType: "image/png",
+              },
+              { type: "file", name: "notes.txt", contentType: "text/plain" },
+            ],
+          })
+        },
+      })
+      await test.list()
+      await open(test)
+      const stageId = staging
+        ? test.attachmentStages.create(AGENT, SESSION, {
+            public: [],
+            appendTo: (text) => text,
+            cleanup: async () => undefined,
+          })
+        : undefined
+      const staged = {
+        type: "resource_link" as const,
+        uri: `${HGW_ATTACHMENT_URI_SCHEME}${stageId}/one`,
+        name: "draft.txt",
+      }
+
+      const messageId = await prompt(
+        test,
+        [
+          { type: "text", text: "Again" },
+          resentLink,
+          storedLink,
+          ...(stageId ? [staged] : []),
+        ],
+        SESSION,
+        {
+          rewindSourceId: "user-1",
+          ...(stageId ? { attachmentStageId: stageId } : {}),
+        }
+      )
+
+      await test.recorder.wait(
+        (entry) => JSON.stringify(entry.params).includes('"user_message"'),
+        "the prompt echo"
+      )
+      expect(
+        updates(test.recorder).find(
+          ({ update }) => update.sessionUpdate === "user_message"
+        )?.update
+      ).toEqual({
+        sessionUpdate: "user_message",
+        messageId,
+        content: [
+          { type: "text", text: "Again" },
+          ...(stageId ? [staged] : []),
+          {
+            type: "resource_link",
+            uri: formatArtifactUri("plot-artifact"),
+            name: "plot.png",
+            mimeType: "image/png",
+          },
+          {
+            type: "resource_link",
+            uri: `${HGW_ATTACHMENT_URI_SCHEME}resent-1`,
+            name: "notes.txt",
+            mimeType: "text/plain",
+          },
+        ],
+      })
+      expect(test.start.mock.calls[0]?.[1]).toMatchObject({ prompt: "Again" })
+      test.close()
+    }
+  )
+
   it.each([
     [
       "a Retry of attachments alone",

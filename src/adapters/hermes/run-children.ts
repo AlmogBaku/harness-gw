@@ -2,15 +2,18 @@
  * The child Sessions a Hermes turn delegates to.
  *
  * `delegate_task` runs each child as a Session of its own, stored under its
- * own id, while the delegating call is open. Hermes reports a child on the
- * parent's live Session only as `subagent.*` frames: `subagent.start` with its
- * goal and `subagent.complete` with its outcome, each carrying the child's
- * stored id (`tools/delegate_tool_progress.py` `_identity_kwargs`). A child's
- * own transcript reaches a client only through the watch mirror a lazy
- * `session.resume` of the child opens, which Hermes fills from that same
- * relayed progress (`tui_gateway/agent_callbacks.py`
- * `_mirror_subagent_to_child`): what the child did before the watch opened is
- * never mirrored, so its live transcript is thin and its history whole.
+ * own id. Hermes' gateway reports a child on its parent's stream only as
+ * `subagent.*` frames, each carrying the child's `subagent_id` and stored id
+ * (`tui_gateway/tool_progress.py` `_progress_subagent`): `subagent.start`
+ * with its goal, `subagent.thinking`, `subagent.tool` and `subagent.progress`
+ * as it works, and `subagent.complete` with its outcome and tokens. In an
+ * `acp` Session a delegation runs in the background: the parent's turn ends
+ * first, and the child's later frames name no admission.
+ *
+ * The child's own messages are never streamed: they are read from its
+ * stored transcript (`session.transcript` with its `subagent_id`, through the
+ * parent), on a short interval while it works, once more after it completed,
+ * each row shown once.
  */
 import {
   ChildSessionStatus,
@@ -20,22 +23,39 @@ import {
   type TokenUsage,
   type TurnEventOf,
 } from "../../core/events"
+import type { HermesChildReport } from "./child-sessions"
 import { publicReason } from "./native"
+import { hermesRowMessageId } from "./history"
 import { TURN_FAILURES } from "./run-failures"
+import { boundedText, durationMs, stableNativeId } from "./run-frames"
+import type {
+  ActiveTurn,
+  ChildEnding,
+  ChildRun,
+  ChildTranscript,
+  TurnEngineHost,
+} from "./run-state"
 import {
-  boundedText,
-  durationMs,
-  nativeEvent,
-  payloadOf,
-  stableNativeId,
-} from "./run-frames"
-import type { ActiveTurn, ChildRun, TurnEngineHost } from "./run-state"
-import { hermesToolKind, projectHermesToolCall, publicPath } from "./tool-data"
+  hermesToolKind,
+  hermesToolLocations,
+  projectHermesToolCall,
+  projectHermesToolOutcome,
+  publicPath,
+} from "./tool-data"
 
 type ChildPatch = Omit<
   TurnEventOf<typeof TurnEventKind.ChildSessionUpdated>,
   "kind"
 >
+
+/** The `subagent.*` frames that report a child the run follows. */
+export const SUBAGENT_EVENTS: ReadonlySet<string> = new Set([
+  "subagent.start",
+  "subagent.thinking",
+  "subagent.tool",
+  "subagent.progress",
+  "subagent.complete",
+])
 
 /** Hermes' lifecycle of a child (`SubagentStatus`), as the child's own state. */
 const CHILD_STATUSES: Record<string, ChildSessionStatus> = {
@@ -50,6 +70,12 @@ const CHILD_STATUSES: Record<string, ChildSessionStatus> = {
 
 /** How much of a goal's first line a child's title keeps. */
 const MAX_TITLE_CHARS = 120
+
+/**
+ * How many pages one read of a child's transcript reads on before it waits
+ * for the next; the next goes on from where it stopped.
+ */
+const MAX_TRANSCRIPT_PAGES = 8
 
 function count(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
@@ -95,6 +121,19 @@ function childFacts(payload: Record<string, unknown>) {
   })
 }
 
+/**
+ * How Hermes completed a child, from its `subagent.complete`, as the report a
+ * reload replays it with; a frame naming no stored id names no child.
+ */
+export function completedChild(
+  payload: Record<string, unknown>
+): HermesChildReport | undefined {
+  const childSessionId = stableNativeId(payload.child_session_id)
+  return childSessionId === undefined
+    ? undefined
+    : { childSessionId, ...childFacts(payload) }
+}
+
 /** The tokens a child spent, as the usage its own turn ends with. */
 function childUsage(
   payload: Record<string, unknown>
@@ -125,9 +164,19 @@ function following(active: ActiveTurn) {
   return !active.detached && (!active.terminal || active.background === true)
 }
 
-/** Whether a child the turn spawned is still at work. */
+/** Whether Hermes still runs a child the turn spawned. */
 export function childrenAtWork(active: ActiveTurn) {
   for (const child of active.children.values()) if (!child.done) return true
+  return false
+}
+
+/**
+ * Whether the run still follows a child: one at work, or one Hermes completed
+ * whose transcript is read once more.
+ */
+export function followsChildren(active: ActiveTurn) {
+  for (const child of active.children.values())
+    if (!child.done || child.transcript?.ending) return true
   return false
 }
 
@@ -160,6 +209,7 @@ function report(
 ) {
   // Whether a child stops alone is a fact of the live turn, not of its replay.
   const { cancellable, ...stored } = patch
+  Object.assign(child.reported, stored)
   host.recordChild(active, stored, child.parent)
   const event = {
     kind: TurnEventKind.ChildSessionUpdated,
@@ -178,127 +228,275 @@ function report(
   )
 }
 
-/** One event of the child's own stream. */
+/** One event of the child's own stream, which opens it. */
 function emitOwn(
   host: TurnEngineHost,
   active: ActiveTurn,
   child: ChildRun,
+  transcript: ChildTranscript,
   event: OwnTurnEvent
 ) {
-  host.emit(active, {
-    kind: TurnEventKind.ChildSessionEvent,
-    childSessionId: child.childSessionId,
-    event,
-  })
+  const own = (ownEvent: OwnTurnEvent) =>
+    host.emit(active, {
+      kind: TurnEventKind.ChildSessionEvent,
+      childSessionId: child.childSessionId,
+      event: ownEvent,
+    })
+  if (!transcript.started) {
+    transcript.started = true
+    own({ kind: TurnEventKind.TurnStarted })
+  }
+  own(event)
 }
 
-/** The one reply a child's mirrored stream carries. */
-function replyId(child: ChildRun) {
-  return `${child.childSessionId}:reply`
+/**
+ * The response a row of the child joins, numbered as history numbers it: a
+ * prompt starts the count again, and prose after one of its calls finished,
+ * or a row with none open, opens the next.
+ */
+function responseFor(transcript: ChildTranscript, prose: boolean) {
+  const open = transcript.response
+  if (open && !(prose && open.toolSince)) return open
+  transcript.responses += 1
+  const response = {
+    id: `${transcript.base}-${transcript.responses}`,
+    toolSince: false,
+  }
+  transcript.response = response
+  return response
 }
 
-function startStream(
-  host: TurnEngineHost,
-  active: ActiveTurn,
-  child: ChildRun
-) {
-  if (child.stream.started) return
-  child.stream.started = true
-  emitOwn(host, active, child, { kind: TurnEventKind.TurnStarted })
-}
-
-function appendText(
+function showReply(
   host: TurnEngineHost,
   active: ActiveTurn,
   child: ChildRun,
+  transcript: ChildTranscript,
   text: string
 ) {
-  startStream(host, active, child)
-  child.stream.text += text
-  emitOwn(host, active, child, {
+  const { id } = responseFor(transcript, true)
+  transcript.replied = true
+  emitOwn(host, active, child, transcript, {
     kind: TurnEventKind.MessageChunk,
-    messageId: replyId(child),
+    messageId: id,
     text,
   })
 }
 
 /**
- * Ends the child's own stream once, closing its watch, as Hermes completed it
- * on the parent's Session: only that frame says how, and with what tokens, so
- * the mirror's own completion ends nothing. A child the mirror relayed nothing
- * of still ends where Hermes reported its tokens or summary.
+ * What names a transcript row on every page that holds it: a call's id, or a
+ * message's author and the time it was written. Hermes writes rows at least
+ * a microsecond apart and keeps that time when a compaction rewrites a row
+ * under a new id, as its own display identity does (`append_messages`,
+ * `_display_dedupe_key`, `persistence/sqlite/conversation/_store/messages.py`).
+ */
+function rowKey(row: Record<string, unknown>) {
+  if (row.role === "tool") {
+    const toolCallId = stableNativeId(row.tool_call_id)
+    return toolCallId && `tool:${toolCallId}`
+  }
+  const { timestamp } = row
+  if (typeof timestamp === "number" && Number.isFinite(timestamp))
+    return `${String(row.role)}@${timestamp}`
+  const rowId = count(row.row_id)
+  return rowId === undefined ? undefined : `${String(row.role)}#${rowId}`
+}
+
+/**
+ * One transcript row, as events of the child's own stream: a reply as its
+ * message, a call, already finished when Hermes stores it, as the call. A
+ * prompt is the goal the child was announced with, which a child's stream
+ * has no event for, so it opens the count of responses and shows nothing.
+ */
+function showRow(
+  host: TurnEngineHost,
+  active: ActiveTurn,
+  child: ChildRun,
+  transcript: ChildTranscript,
+  row: Record<string, unknown>
+) {
+  const key = rowKey(row)
+  if (key === undefined || transcript.shown.has(key)) return
+  transcript.shown.add(key)
+  switch (row.role) {
+    case "user": {
+      const rowId = count(row.row_id)
+      if (rowId !== undefined) transcript.base = hermesRowMessageId(rowId)
+      transcript.responses = 0
+      transcript.response = undefined
+      return
+    }
+    case "assistant": {
+      const text = boundedText(row.text)
+      if (text) showReply(host, active, child, transcript, text)
+      return
+    }
+    case "tool": {
+      const toolCallId = stableNativeId(row.tool_call_id)
+      const nativeName = stableNativeId(row.name)
+      if (!toolCallId || !nativeName) return
+      const response = responseFor(transcript, false)
+      response.toolSince = true
+      const { toolName, args } = projectHermesToolCall(nativeName, row.args)
+      const locations = hermesToolLocations(toolName, args)
+      // Hermes keeps a call's result on its row only for a few tools.
+      const outcome =
+        row.content === undefined
+          ? { isError: false, result: { status: "completed" } }
+          : projectHermesToolOutcome(toolName, row.content)
+      for (const event of [
+        {
+          kind: TurnEventKind.ToolCallStarted,
+          toolCallId,
+          title: toolName,
+          name: toolName,
+          toolKind: hermesToolKind(toolName),
+          ...(locations ? { locations } : {}),
+          parentMessageId: response.id,
+        },
+        {
+          kind: TurnEventKind.ToolCallInputChunk,
+          toolCallId,
+          delta: JSON.stringify(args),
+        },
+        { kind: TurnEventKind.ToolCallInputEnded, toolCallId },
+        {
+          kind: TurnEventKind.ToolCallFinished,
+          toolCallId,
+          output: JSON.stringify(outcome.result),
+          failed: outcome.isError,
+        },
+      ] as const)
+        emitOwn(host, active, child, transcript, event)
+    }
+  }
+}
+
+/** Whether the child's transcript is still read. */
+function reading(active: ActiveTurn, transcript: ChildTranscript) {
+  return following(active) && !transcript.ended
+}
+
+/**
+ * Reads the child's transcript on from its cursor until a page is empty, as
+ * Hermes asks a poller to, and shows each row new to the stream. A read that
+ * began after Hermes completed the child is its last: the stream ends with
+ * it. Otherwise the next read goes out after `childReadMs`, or at once for a
+ * child Hermes completed while this one was out.
+ */
+async function readTranscript(
+  host: TurnEngineHost,
+  active: ActiveTurn,
+  child: ChildRun
+) {
+  const transcript = child.transcript!
+  host.clock.clearTimeout(transcript.timer)
+  transcript.timer = undefined
+  transcript.reading = true
+  const last = transcript.ending
+  try {
+    for (let page = 0; page < MAX_TRANSCRIPT_PAGES; page += 1) {
+      const { rows, cursor } = await host.native.childTranscript(
+        active.scope,
+        child.subagentId,
+        transcript.cursor
+      )
+      if (!reading(active, transcript)) return
+      transcript.failing = false
+      transcript.cursor = cursor ?? transcript.cursor
+      for (const row of rows) showRow(host, active, child, transcript, row)
+      if (rows.length === 0) break
+    }
+  } catch (error) {
+    // The next read tries again; a child it cannot read still ends as
+    // Hermes reports it.
+    if (!transcript.failing)
+      host.log.warn(
+        { reason: publicReason(error) },
+        "hermes.child.transcript_failed"
+      )
+    transcript.failing = true
+  } finally {
+    transcript.reading = false
+  }
+  if (!reading(active, transcript)) return
+  if (last) return conclude(host, active, child, last)
+  if (transcript.ending) return read(host, active, child)
+  transcript.timer = host.clock.setTimeout(
+    () => read(host, active, child),
+    host.childReadMs
+  )
+}
+
+/** Reads the child's transcript now, as `readTranscript` reads it. */
+function read(host: TurnEngineHost, active: ActiveTurn, child: ChildRun) {
+  readTranscript(host, active, child).catch((error: unknown) =>
+    host.log.warn(
+      { reason: publicReason(error) },
+      "hermes.child.transcript_failed"
+    )
+  )
+}
+
+/**
+ * Ends the child's own stream once, as Hermes completed it: only
+ * `subagent.complete` says how, and with what tokens. A child whose
+ * transcript showed no reply replies with the summary Hermes completed it
+ * with, and one that showed nothing and has nothing to say has no stream.
  */
 function endStream(
   host: TurnEngineHost,
   active: ActiveTurn,
   child: ChildRun,
-  ending: {
-    status?: ChildSessionStatus
-    usage?: TokenUsage[]
-    summary?: string
-  } = {}
+  { facts, usage }: ChildEnding
 ) {
-  const { stream } = child
-  if (stream.ended) return
-  stream.ended = true
-  child.stopWatch?.()
-  child.stopWatch = undefined
-  if (!stream.started) {
-    if (!ending.usage && !ending.summary) return
-    startStream(host, active, child)
-  }
-  // The mirror streams a reply only as the child relays it; one it never
-  // relayed is the summary Hermes completed the child with.
-  if (!stream.text && ending.summary)
-    appendText(host, active, child, ending.summary)
-  const stopped = ending.status === ChildSessionStatus.Cancelled
-  for (const toolCallId of stream.tools)
-    emitOwn(host, active, child, {
-      kind: TurnEventKind.ToolCallFinished,
-      toolCallId,
-      output: JSON.stringify({ status: stopped ? "stopped" : "completed" }),
-      failed: false,
-    })
-  stream.tools.clear()
-  if (ending.status === ChildSessionStatus.Failed) {
+  const { transcript } = child
+  if (!transcript || transcript.ended) return
+  transcript.ended = true
+  transcript.ending = undefined
+  host.clock.clearTimeout(transcript.timer)
+  transcript.timer = undefined
+  if (!transcript.started && !usage && !facts.summary) return
+  if (!transcript.replied && facts.summary)
+    showReply(host, active, child, transcript, facts.summary)
+  if (facts.status === ChildSessionStatus.Failed) {
     const { code, message } = TURN_FAILURES.turnFailed
-    emitOwn(host, active, child, {
+    emitOwn(host, active, child, transcript, {
       kind: TurnEventKind.TurnFailed,
       code,
       message,
     })
     return
   }
-  emitOwn(host, active, child, {
+  emitOwn(host, active, child, transcript, {
     kind: TurnEventKind.TurnEnded,
-    stopReason: stopped ? StopReason.Cancelled : StopReason.EndTurn,
-    ...(ending.usage ? { usage: ending.usage } : {}),
+    stopReason:
+      facts.status === ChildSessionStatus.Cancelled
+        ? StopReason.Cancelled
+        : StopReason.EndTurn,
+    ...(usage ? { usage } : {}),
   })
 }
 
-/**
- * Opens the child's watch. A child Hermes cannot reach is followed without
- * one, so the caller logs the failure and goes on.
- */
-async function watch(
+/** Reports the child as Hermes completed it, and ends its stream. */
+function conclude(
   host: TurnEngineHost,
   active: ActiveTurn,
-  child: ChildRun
+  child: ChildRun,
+  ending: ChildEnding
 ) {
-  const stop = await host.native.watchChild(
-    active.scope,
-    child.childSessionId,
-    (event) => acceptChildFrame(host, active, child, event)
-  )
-  // The child, or the run, ended while its watch opened.
-  if (child.stream.ended || !following(active)) stop()
-  else child.stopWatch = stop
+  report(host, active, child, {
+    childSessionId: child.childSessionId,
+    ...ending.facts,
+  })
+  endStream(host, active, child, ending)
+  host.childEnded(active)
 }
 
 /**
- * A `subagent.start` or `subagent.complete` on the parent's live Session. The
- * first report of a child announces it, under Hermes' stored id of the child,
- * before anything of its own; a report naming no stored id names no child.
+ * A `subagent.*` frame on the parent's stream. The first report of a child
+ * announces it, under Hermes' stored id of the child, before anything of its
+ * own; a report naming no stored id names no child. A child's progress
+ * reports what changed of it, and its completion ends it.
  */
 export function acceptSubagent(
   host: TurnEngineHost,
@@ -309,11 +507,12 @@ export function acceptSubagent(
   const subagentId = stableNativeId(payload.subagent_id)
   const childSessionId = stableNativeId(payload.child_session_id)
   if (!subagentId || !childSessionId) return
+  const known = active.children.get(subagentId)
   const child =
-    active.children.get(subagentId) ??
-    announce(host, active, subagentId, childSessionId, payload)
+    known ?? announce(host, active, subagentId, childSessionId, payload)
   if (child?.childSessionId !== childSessionId) return
   if (type === "subagent.complete") complete(host, active, child, payload)
+  else if (known) progress(host, active, child, payload)
 }
 
 function announce(
@@ -341,7 +540,7 @@ function announce(
     subagentId,
     ...(parent ? { parent: parent.childSessionId } : {}),
     done: false,
-    stream: { started: false, text: "", tools: new Set(), ended: false },
+    reported: {},
   }
   active.children.set(subagentId, child)
   const toolCallId = parent ? undefined : openDelegation(active)
@@ -356,18 +555,47 @@ function announce(
     cancellable: !parent,
     ...(model ? { model } : {}),
   })
-  // Only a child the turn spawned is watched: Hermes relays no more than the
-  // start and the end of a child's child.
-  if (!parent)
-    watch(host, active, child).catch((error: unknown) =>
-      host.log.warn(
-        { reason: publicReason(error) },
-        "hermes.child.watch_failed"
-      )
-    )
+  // Only a child the turn spawned is read: a child's child shows only as its
+  // parent's report.
+  if (parent) return child
+  child.transcript = {
+    shown: new Set(),
+    base: childSessionId,
+    responses: 0,
+    started: false,
+    replied: false,
+    reading: false,
+    failing: false,
+    ended: false,
+  }
+  read(host, active, child)
   return child
 }
 
+/** A child's progress, as a report of what it changed of the child. */
+function progress(
+  host: TurnEngineHost,
+  active: ActiveTurn,
+  child: ChildRun,
+  payload: Record<string, unknown>
+) {
+  if (child.done) return
+  const changed = Object.entries(childFacts(payload)).filter(
+    ([field, value]) =>
+      JSON.stringify(child.reported[field]) !== JSON.stringify(value)
+  )
+  if (changed.length > 0)
+    report(host, active, child, {
+      childSessionId: child.childSessionId,
+      ...Object.fromEntries(changed),
+    })
+}
+
+/**
+ * Hermes completed the child. Its last rows were stored before, so its
+ * transcript is read once more, after any read still out, and the child ends
+ * with that read; a child's child, which nothing reads, ends at once.
+ */
 function complete(
   host: TurnEngineHost,
   active: ActiveTurn,
@@ -377,89 +605,15 @@ function complete(
   if (child.done) return
   child.done = true
   const facts = childFacts(payload)
-  report(host, active, child, {
-    childSessionId: child.childSessionId,
-    ...facts,
-  })
-  endStream(host, active, child, {
-    ...(facts.status ? { status: facts.status } : {}),
-    ...(facts.summary ? { summary: facts.summary } : {}),
-    ...present({ usage: childUsage(payload) }),
-  })
-}
-
-/**
- * One frame of a child's watch, as an event of the child's own stream. The
- * mirror carries the reply the child relays, its calls with no arguments or
- * results, and the completion; its reasoning is Hermes' spinner text, which
- * no turn of this gateway reads as thought.
- */
-export function acceptChildFrame(
-  host: TurnEngineHost,
-  active: ActiveTurn,
-  child: ChildRun,
-  value: unknown
-) {
-  if (!following(active) || child.stream.ended) return
-  const event = nativeEvent(value)
-  if (!event) return
-  const payload = payloadOf(event)
-  const { stream } = child
-  switch (event.type) {
-    case "message.start":
-      return startStream(host, active, child)
-    case "message.delta": {
-      const text = boundedText(payload.text)
-      if (text) appendText(host, active, child, text)
-      return
-    }
-    case "tool.start": {
-      const toolCallId = stableNativeId(payload.tool_id)
-      const nativeName = stableNativeId(payload.name)
-      if (!toolCallId || !nativeName || stream.tools.has(toolCallId)) return
-      startStream(host, active, child)
-      stream.tools.add(toolCallId)
-      const { toolName, args } = projectHermesToolCall(nativeName, {})
-      emitOwn(host, active, child, {
-        kind: TurnEventKind.ToolCallStarted,
-        toolCallId,
-        title: toolName,
-        name: toolName,
-        toolKind: hermesToolKind(toolName),
-        parentMessageId: replyId(child),
-      })
-      emitOwn(host, active, child, {
-        kind: TurnEventKind.ToolCallInputChunk,
-        toolCallId,
-        delta: JSON.stringify(args),
-      })
-      emitOwn(host, active, child, {
-        kind: TurnEventKind.ToolCallInputEnded,
-        toolCallId,
-      })
-      return
-    }
-    case "tool.complete": {
-      const toolCallId = stableNativeId(payload.tool_id)
-      if (!toolCallId || !stream.tools.delete(toolCallId)) return
-      emitOwn(host, active, child, {
-        kind: TurnEventKind.ToolCallFinished,
-        toolCallId,
-        output: JSON.stringify({ status: "completed" }),
-        failed: false,
-      })
-      return
-    }
-    case "message.complete": {
-      // The completion's text is the child's summary, cut short: only what
-      // continues the streamed reply is new.
-      const text = boundedText(payload.text)
-      if (text && text.startsWith(stream.text))
-        if (text.length > stream.text.length)
-          appendText(host, active, child, text.slice(stream.text.length))
-      return
-    }
+  const usage = childUsage(payload)
+  const ending = { facts, ...(usage ? { usage } : {}) }
+  const { transcript } = child
+  if (!transcript || transcript.ended) {
+    conclude(host, active, child, ending)
+    return
   }
+  transcript.ending = ending
+  if (!transcript.reading) read(host, active, child)
 }
 
 /**
@@ -474,7 +628,17 @@ export async function stopChild(
 ) {
   const child = childOf(active, childSessionId)
   if (!child || child.parent !== undefined || child.done) return
-  await host.native.interruptChild(active.liveSessionId, child.subagentId)
+  await host.native.interruptChild(active.scope, child.subagentId)
+}
+
+/**
+ * Reading stops with the turn: a child Hermes completed whose last read is
+ * still out ends with what was read of it.
+ */
+export function concludeChildren(host: TurnEngineHost, active: ActiveTurn) {
+  for (const child of active.children.values())
+    if (child.transcript?.ending)
+      conclude(host, active, child, child.transcript.ending)
 }
 
 /**
@@ -483,6 +647,7 @@ export async function stopChild(
  * reported as ACP's unknown state, with nothing left here to stop it by.
  */
 export function abandonChildren(host: TurnEngineHost, active: ActiveTurn) {
+  concludeChildren(host, active)
   for (const child of active.children.values()) {
     if (child.done) continue
     child.done = true
@@ -508,10 +673,11 @@ export function restateChildren(host: TurnEngineHost, active: ActiveTurn) {
       })
 }
 
-/** Closes every watch the run holds open: nothing reads its frames any more. */
-export function releaseChildren(active: ActiveTurn) {
-  for (const child of active.children.values()) {
-    child.stopWatch?.()
-    child.stopWatch = undefined
+/** Cancels every read the run has waiting: nothing shows its rows any more. */
+export function releaseChildren(host: TurnEngineHost, active: ActiveTurn) {
+  for (const { transcript } of active.children.values()) {
+    if (!transcript) continue
+    host.clock.clearTimeout(transcript.timer)
+    transcript.timer = undefined
   }
 }

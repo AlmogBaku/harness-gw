@@ -683,9 +683,10 @@ describe("configured gateway composition", () => {
       logger: captureLogs().logger,
       credentials: new CredentialValues(),
     })
-    vi.spyOn(configured.runtimeInstance.runtime.link, "state").mockReturnValue(
-      "lost"
-    )
+    const { link } = configured.runtimeInstance.runtime
+    vi.spyOn(link, "state").mockReturnValue("lost")
+    // The link says why it is down, as one its runtime refused would.
+    link.failure = () => "runtime_authentication_required"
 
     const health = await configured.app.request(
       "https://aos.example.test/api/v1/healthz"
@@ -693,7 +694,13 @@ describe("configured gateway composition", () => {
     expect(health.status).toBe(200)
     await expect(health.json()).resolves.toEqual({
       status: "degraded",
-      links: [{ name: "hermes-main", state: "lost" }],
+      links: [
+        {
+          name: "hermes-main",
+          state: "lost",
+          failure: "runtime_authentication_required",
+        },
+      ],
       gauges: {
         sockets: 0,
         memberships: 0,

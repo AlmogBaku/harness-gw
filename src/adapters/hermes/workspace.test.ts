@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest"
 
-import { HermesAgentNotFoundError, HermesSessionNotFoundError } from "./adapter"
+import {
+  HermesAgentNotFoundError,
+  HermesSessionConflictError,
+  HermesSessionNotFoundError,
+} from "./adapter"
+import { HermesRpcUncertainError, HermesUnavailableError } from "./gateway"
+import { gatewayRefusal } from "./test-utils/rpc-router"
 import {
   HermesModelChoiceRefusedError,
   HermesWorkspaceScopeError,
@@ -11,7 +17,6 @@ import {
 const scope = {
   agentId: "research",
   providerSessionId: "hermes:research:stored-1",
-  liveSessionId: "live-private-1",
   resumed: true,
   active: true,
 }
@@ -50,9 +55,16 @@ function harness(overrides?: {
     method: string,
     params: Readonly<Record<string, unknown>>
   ) => unknown
+  /** Hermes' receipt of a fenced `session.mutate` of the Session. */
+  mutate?: (
+    operation: string,
+    payload: Readonly<Record<string, unknown>>
+  ) => Readonly<Record<string, unknown>>
   history?: readonly unknown[]
   historyAvailable?: boolean
   sessionInfo?: unknown
+  /** What the adapter measured of the Session's context in this process. */
+  measured?: { usage?: unknown; window?: number }
 }) {
   const request = vi.fn(
     async (method: string, params: Readonly<Record<string, unknown>>) =>
@@ -62,6 +74,13 @@ function harness(overrides?: {
     if (overrides?.scopeFailure) throw overrides.scopeFailure
     return { ...scope, ...overrides?.scope }
   })
+  const mutate = vi.fn(
+    async (
+      _scope: unknown,
+      operation: string,
+      payload: Readonly<Record<string, unknown>>
+    ) => overrides?.mutate?.(operation, payload) ?? { operation }
+  )
   const history = vi.fn(async () => overrides?.history ?? [])
   // The retained Session info the adapter holds, write-through included.
   let retained = overrides?.sessionInfo
@@ -76,6 +95,7 @@ function harness(overrides?: {
   )
   return {
     request,
+    mutate,
     requireSession,
     history,
     recordSessionInfo,
@@ -87,10 +107,12 @@ function harness(overrides?: {
       authority: { requireSession },
       transport: {
         request,
+        mutate,
         ...(overrides?.historyAvailable === false ? {} : { history }),
         ...(overrides?.sessionInfo === undefined
           ? {}
           : { sessionInfo, recordSessionInfo }),
+        ...(overrides?.measured ? { measured: () => overrides.measured! } : {}),
       },
     }),
   }
@@ -164,7 +186,7 @@ describe("Hermes workspace operations", () => {
       "hermes:research:stored-1"
     )
     expect(request).toHaveBeenCalledWith("model.options", {
-      session_id: "live-private-1",
+      session_id: "hermes:research:stored-1",
       profile: "research",
     })
   })
@@ -199,12 +221,9 @@ describe("Hermes workspace operations", () => {
     })
   })
 
-  it("changes a Session's model with Hermes' own Session-scoped config key", async () => {
-    const { operations, request } = harness({
-      request(method) {
-        if (method === "config.set")
-          return { key: "model", scope: "session", value: "large" }
-      },
+  it("changes a Session's model with a model write of the Session", async () => {
+    const { operations, request, mutate } = harness({
+      mutate: (operation, payload) => ({ operation, ...payload }),
       sessionInfo: { provider: "native", model: "small" },
     })
 
@@ -215,25 +234,20 @@ describe("Hermes workspace operations", () => {
     ).resolves.toEqual({ selectedId: '["native","large"]' })
     // The id is the pair this module minted, so the write never pays for the
     // catalog handler only to split it again.
-    expect(request.mock.calls).toEqual([
-      [
-        "config.set",
-        {
-          session_id: "live-private-1",
-          key: "model",
-          value: "large --provider native --session",
-        },
-      ],
+    expect(mutate.mock.calls.map(([, ...write]) => write)).toEqual([
+      ["model", { model: "large", provider: "native" }],
     ])
+    expect(request).not.toHaveBeenCalled()
   })
 
   it("reports the model Hermes resolved a pick to over the requested one", async () => {
     const { operations } = harness({
-      request(method) {
-        // Hermes answers with its own canonical name for the chosen model.
-        if (method === "config.set")
-          return { key: "model", scope: "session", value: "large-2026-09" }
-      },
+      // Hermes answers with its own canonical name for the chosen model.
+      mutate: () => ({
+        operation: "model",
+        model: "large-2026-09",
+        provider: "native",
+      }),
       sessionInfo: { provider: "native", model: "small" },
     })
 
@@ -246,10 +260,7 @@ describe("Hermes workspace operations", () => {
 
   it("reports the applied pick when Hermes retains no Session info", async () => {
     const { operations } = harness({
-      request(method) {
-        if (method === "config.set")
-          return { key: "model", scope: "session", value: "large" }
-      },
+      mutate: (operation, payload) => ({ operation, ...payload }),
     })
 
     await expect(
@@ -284,20 +295,19 @@ describe("Hermes workspace operations", () => {
     }
   )
 
-  it("answers a guarded model pick rather than reporting a failed switch", async () => {
-    const { operations, request } = harness({
-      request(method, params) {
-        if (method !== "config.set") return undefined
-        // Hermes guards some picks and switches nothing until one is answered.
-        if (params.confirm_expensive_model !== true)
-          return {
-            key: "model",
-            value: "large",
-            confirm_required: true,
-            confirm_message: "This model is billed per token. Continue?",
-          }
-        return { key: "model", scope: "session", value: "large" }
-      },
+  it("answers a guarded model pick with its confirmation rather than reporting a failed switch", async () => {
+    const { operations, mutate } = harness({
+      // Hermes guards some picks and switches nothing until the pick is sent
+      // again with its confirmation token.
+      mutate: (operation, payload) =>
+        payload.confirm === "confirm-1"
+          ? { operation, model: payload.model, provider: payload.provider }
+          : {
+              operation,
+              status: "confirmation_required",
+              confirm: "confirm-1",
+              message: "This model is billed per token. Continue?",
+            },
       sessionInfo: { provider: "native", model: "small" },
     })
 
@@ -306,20 +316,15 @@ describe("Hermes workspace operations", () => {
         selectedId: '["native","large"]',
       })
     ).resolves.toEqual({ selectedId: '["native","large"]' })
-    expect(request).toHaveBeenLastCalledWith("config.set", {
-      session_id: "live-private-1",
-      key: "model",
-      value: "large --provider native --session",
-      confirm_expensive_model: true,
-    })
+    expect(mutate.mock.calls.map(([, ...write]) => write)).toEqual([
+      ["model", { model: "large", provider: "native" }],
+      ["model", { model: "large", provider: "native", confirm: "confirm-1" }],
+    ])
   })
 
   it("does not report a switch Hermes withholds after it is confirmed", async () => {
     const { operations } = harness({
-      request(method) {
-        if (method === "config.set")
-          return { key: "model", value: "large", confirm_required: true }
-      },
+      mutate: () => ({ status: "confirmation_required", confirm: "confirm-1" }),
       sessionInfo: { provider: "native", model: "small" },
     })
 
@@ -332,17 +337,13 @@ describe("Hermes workspace operations", () => {
 
   it("accepts a pick Hermes defers to the next turn of a streaming Session", async () => {
     const { operations } = harness({
-      request(method) {
-        // A pick made mid-turn is stashed, and its answer names the model the
-        // Session is on from here.
-        if (method === "config.set")
-          return {
-            key: "model",
-            scope: "session",
-            value: "large",
-            deferred: true,
-          }
-      },
+      // A pick made mid-turn is stashed, and its answer names the model the
+      // Session is on from here.
+      mutate: () => ({
+        operation: "model",
+        status: "deferred",
+        model: "large",
+      }),
       sessionInfo: { provider: "native", model: "small" },
     })
 
@@ -352,6 +353,41 @@ describe("Hermes workspace operations", () => {
       })
     ).resolves.toEqual({ selectedId: '["native","large"]' })
   })
+
+  it.each([
+    [
+      "a pick it cannot take",
+      gatewayRefusal("invalid_params"),
+      HermesModelChoiceRefusedError,
+    ],
+    [
+      "a Session that moved twice over",
+      gatewayRefusal("revision_conflict"),
+      HermesSessionConflictError,
+    ],
+    ["a lost answer", new HermesRpcUncertainError(), HermesRpcUncertainError],
+    [
+      "an outage",
+      new HermesUnavailableError(),
+      HermesWorkspaceUnavailableError,
+    ],
+  ])(
+    "reports a model write Hermes refused for %s as such",
+    async (_case, failure, expected) => {
+      const { operations } = harness({
+        mutate: () => {
+          throw failure
+        },
+        sessionInfo: { provider: "native", model: "small" },
+      })
+
+      await expect(
+        operations.updateModel("research", "hermes:research:stored-1", {
+          selectedId: '["native","large"]',
+        })
+      ).rejects.toBeInstanceOf(expected)
+    }
+  )
 
   it("reports a reasoning ladder only for models Hermes says support reasoning", async () => {
     const { operations } = harness({
@@ -525,10 +561,8 @@ describe("Hermes workspace operations", () => {
   })
 
   it("changes the Session reasoning effort to a level on Hermes' ladder", async () => {
-    const { operations, request } = harness({
-      request(method) {
-        if (method === "config.set") return { key: "reasoning", value: "high" }
-      },
+    const { operations, request, mutate } = harness({
+      mutate: (operation, payload) => ({ operation, ...payload }),
       sessionInfo: { provider: "native", model: "small", reasoning_effort: "" },
     })
 
@@ -537,20 +571,16 @@ describe("Hermes workspace operations", () => {
         effortId: "high",
       })
     ).resolves.toEqual({ selectedId: '["native","small"]', effortId: "high" })
-    expect(request.mock.calls).toEqual([
-      [
-        "config.set",
-        { session_id: "live-private-1", key: "reasoning", value: "high" },
-      ],
+    expect(mutate.mock.calls.map(([, ...write]) => write)).toEqual([
+      ["reasoning", { effort: "high" }],
     ])
+    expect(request).not.toHaveBeenCalled()
   })
 
   it("still names the model after an effort write Hermes accepted", async () => {
     const { operations } = harness({
-      request(method) {
-        if (method === "config.set") return { key: "reasoning", value: "high" }
-        return modelOptions(method)
-      },
+      request: modelOptions,
+      mutate: (operation, payload) => ({ operation, ...payload }),
       // Hermes names no model for this Session, and a write it accepted must
       // not be reported as a failure.
       sessionInfo: { running: false },
@@ -602,11 +632,9 @@ describe("Hermes workspace operations", () => {
     expect(set.request).not.toHaveBeenCalled()
   })
 
-  it("rejects a Hermes reasoning confirmation for a different effort", async () => {
+  it("rejects a Hermes reasoning receipt for a different effort", async () => {
     const { operations } = harness({
-      request(method) {
-        if (method === "config.set") return { key: "reasoning", value: "low" }
-      },
+      mutate: () => ({ operation: "reasoning", effort: "low" }),
       sessionInfo: { provider: "native", model: "small" },
     })
 
@@ -618,13 +646,8 @@ describe("Hermes workspace operations", () => {
   })
 
   it("applies both halves of one model update in the order it received them", async () => {
-    const { operations, request } = harness({
-      request(method, params) {
-        if (method !== "config.set") return undefined
-        return params.key === "model"
-          ? { key: "model", scope: "session", value: "large" }
-          : { key: "reasoning", value: "max" }
-      },
+    const { operations, mutate } = harness({
+      mutate: (operation, payload) => ({ operation, ...payload }),
       sessionInfo: {
         provider: "native",
         model: "small",
@@ -638,19 +661,9 @@ describe("Hermes workspace operations", () => {
         effortId: "max",
       })
     ).resolves.toEqual({ selectedId: '["native","large"]', effortId: "max" })
-    expect(request.mock.calls).toEqual([
-      [
-        "config.set",
-        {
-          session_id: "live-private-1",
-          key: "model",
-          value: "large --provider native --session",
-        },
-      ],
-      [
-        "config.set",
-        { session_id: "live-private-1", key: "reasoning", value: "max" },
-      ],
+    expect(mutate.mock.calls.map(([, ...write]) => write)).toEqual([
+      ["model", { model: "large", provider: "native" }],
+      ["reasoning", { effort: "max" }],
     ])
   })
 
@@ -660,17 +673,16 @@ describe("Hermes workspace operations", () => {
       model: "small",
       reasoning_effort: "low",
     }
-    const { operations, request, setSessionInfo } = harness({
+    const { operations, mutate, setSessionInfo } = harness({
+      request: modelOptions,
       sessionInfo: olderInfo,
     })
-    request.mockImplementation(async (method, params) => {
-      if (method !== "config.set") return modelOptions(method)
-      if (params.key === "model")
-        return { key: "model", scope: "session", value: "large" }
+    mutate.mockImplementation(async (_scope, operation, payload) => {
+      if (operation === "model") return { operation, ...payload }
       // A push for an unrelated event lands between the two writes, still
       // carrying the model the Session is leaving.
       setSessionInfo({ ...olderInfo, running: true })
-      return { key: "reasoning", value: "high" }
+      return { operation, ...payload }
     })
 
     await expect(
@@ -683,12 +695,11 @@ describe("Hermes workspace operations", () => {
 
   it("reports the Session state Hermes settled on after a write", async () => {
     const { operations, recordSessionInfo } = harness({
-      request(method, params) {
-        if (method !== "config.set") return modelOptions(method)
-        return params.key === "model"
-          ? { key: "model", scope: "session", value: "large-2026-09" }
-          : { key: "reasoning", value: "xhigh" }
-      },
+      request: modelOptions,
+      mutate: (operation, payload) =>
+        operation === "model"
+          ? { operation, model: "large-2026-09", provider: "native" }
+          : { operation, ...payload },
       sessionInfo: {
         provider: "native",
         model: "small",
@@ -746,6 +757,82 @@ describe("Hermes workspace operations", () => {
       breakdown: { systemTokens: 1_200, toolTokens: 800, messageTokens: 2_200 },
     })
   })
+
+  // With no agent resident, as after a Hermes restart or an idle release,
+  // Hermes' breakdown keeps its categories and drops the window on purpose.
+  const AGENTLESS = {
+    categories: [
+      { id: "system_prompt", tokens: 1_682 },
+      { id: "tool_definitions", tokens: 6_131 },
+      { id: "conversation", tokens: 9_453 },
+    ],
+    estimated_total: 19_168,
+    context_max: 0,
+    context_used: 0,
+    context_estimated: false,
+    context_source: "provider_usage",
+    model: "",
+  }
+  const CATEGORIES = {
+    systemTokens: 1_682,
+    toolTokens: 6_131,
+    messageTokens: 9_453,
+  }
+  const TURN_USAGE = {
+    model: "contract-model",
+    context_used: 15_506,
+    context_max: 1_000_000,
+    context_source: "provider_usage",
+    context_estimated: false,
+  }
+  it.each([
+    [
+      "the occupancy its last turn measured, with the breakdown's categories",
+      AGENTLESS,
+      { usage: TURN_USAGE, window: 1_000_000 },
+      {
+        usedTokens: 15_506,
+        maxTokens: 1_000_000,
+        source: "provider-usage",
+        breakdown: CATEGORIES,
+      },
+    ],
+    [
+      "the breakdown's estimate against the window measured for its model",
+      AGENTLESS,
+      { window: 1_000_000 },
+      {
+        usedTokens: 19_168,
+        maxTokens: 1_000_000,
+        estimated: true,
+        source: "local-estimate",
+        breakdown: CATEGORIES,
+      },
+    ],
+    ["nothing, with no window known for it", AGENTLESS, {}, undefined],
+    [
+      "nothing, for a Session that never built a prompt",
+      { ...AGENTLESS, categories: [], estimated_total: 0 },
+      { window: 1_000_000 },
+      undefined,
+    ],
+  ])(
+    "reads an agentless Session's context as %s",
+    async (_case, breakdown, measured, expected) => {
+      const { operations } = harness({
+        request: (method) =>
+          method === "session.context_breakdown" ? breakdown : undefined,
+        measured,
+      })
+
+      const read = operations.context("research", "hermes:research:stored-1")
+      if (expected) await expect(read).resolves.toEqual(expected)
+      else
+        await expect(read).rejects.toBeInstanceOf(
+          HermesWorkspaceUnavailableError
+        )
+    }
+  )
 
   it("projects only the latest completed native Todo result and never mutates it", async () => {
     const { operations, history } = harness({

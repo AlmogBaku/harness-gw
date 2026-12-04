@@ -10,11 +10,13 @@
 import {
   ServerTurnConflictError,
   ServerTurnSteerUncertainError,
+  ServerTurnStopNotDispatchedError,
 } from "../../core/runtime"
 import { sessionKey } from "./native"
 import {
   loggedFields,
   loggedNativeMessage,
+  providerUnavailable,
   publicTurnFailure,
   stopUncertain,
   TURN_FAILED_LOG,
@@ -34,6 +36,7 @@ import {
   type SettlingWatcher,
   type TurnOutcome,
 } from "./run-state"
+import type { HermesInterrupt, HermesRedirect } from "./run-native"
 
 /** How long Hermes may keep a Session running after its completion frame. */
 const SETTLING_WINDOW_MS = 5_000
@@ -43,11 +46,18 @@ const QUEUED_START_GRACE_MS = 1_000
 /** How many further bounded reads a turn that has not started may take. */
 const QUEUED_START_REREADS = 4
 
-/** Hermes' native turn status; anything unknown is read as a plain completion. */
-export function turnOutcome(status: unknown): TurnOutcome {
-  return status === "error"
+/**
+ * How a completion says its turn ended: Hermes' `status`, or the `outcome` a
+ * retired admission's completion carries alone (`cancelled`,
+ * `gateway/session_authority.py` `_settle_cancelled`). Anything unknown is
+ * read as a plain completion.
+ */
+export function turnOutcome(payload: Record<string, unknown>): TurnOutcome {
+  return payload.status === "error"
     ? "failed"
-    : status === "interrupted"
+    : payload.status === "interrupted" ||
+        payload.outcome === "cancelled" ||
+        payload.outcome === "interrupted"
       ? "interrupted"
       : "complete"
 }
@@ -89,7 +99,7 @@ function resolvedWithin(done: Promise<unknown>, ms: number) {
 
 /** Hermes' authoritative answer to "is this Session's turn over?". */
 export async function settleStale(host: TurnEngineHost, active: ActiveTurn) {
-  const status = await readStatus(host, active.liveSessionId)
+  const status = await readStatus(host, active.scope)
   if (status === undefined || !settledStatus(status))
     throw new ServerTurnConflictError()
   host.settle(active)
@@ -208,7 +218,7 @@ async function settleIfIdle(
 ) {
   if (active.terminal || active.redirect.pending) return
   // A failed read proves nothing; the re-reads below still bound the wait.
-  const status = await readStatus(host, active.liveSessionId)
+  const status = await readStatus(host, active.scope)
   if (active.terminal) return
   if (status !== undefined && settledStatus(status)) {
     // Hermes has no turn left, so nothing this run waits for can still
@@ -234,7 +244,7 @@ export async function reconcileNativeError(
   failure: NativeFailure
 ) {
   // A failed read cannot prove termination; later frames stay authoritative.
-  const status = await readStatus(host, active.liveSessionId)
+  const status = await readStatus(host, active.scope)
   const verdict =
     status === undefined
       ? "unconfirmed"
@@ -267,9 +277,9 @@ export async function stopTurn(
   if (active.terminal) return "idle"
   if (!active.stopping) {
     active.stopping = true
-    let outcome: "interrupted" | "gone"
+    let outcome: HermesInterrupt
     try {
-      outcome = await host.native.interrupt(active.liveSessionId)
+      outcome = await stopNative(host, active)
     } catch {
       // The gateway cannot say whether Hermes accepted the cancel, so this run stops
       // consuming exactly like every other uncertain outcome: its cursor
@@ -278,16 +288,17 @@ export async function stopTurn(
       host.detach(active, TURN_FAILURES.stopUncertain)
       throw stopUncertain()
     }
-    // Hermes stating it has no live Session left is a confirmed Stop.
+    // Hermes stating it holds no such Session is a confirmed Stop.
     if (outcome === "gone") {
       host.finish(active, { stopped: true }, true)
       return "idle"
     }
+    if (outcome === "stale") return stoppedStale(host, active)
   }
   try {
     // Only idle or absent confirms Stop: a Session still building its Agent
     // has merely latched the cancel request.
-    if (settledStatus(await host.native.status(active.liveSessionId))) {
+    if (settledStatus(await host.native.status(active.scope))) {
       host.finish(active, { stopped: true }, true)
       return "idle"
     }
@@ -298,38 +309,118 @@ export async function stopTurn(
   return "stopping"
 }
 
+/**
+ * A run that knows its admissions stops each by its own id, newest first,
+ * whether it still waits its turn or already runs, so a Stop sent before the
+ * turn's first frame names no older execution. Without one, as for a turn no
+ * admission is known of, it stops the execution its frames ran in.
+ */
+async function stopNative(
+  host: TurnEngineHost,
+  active: ActiveTurn
+): Promise<HermesInterrupt> {
+  if (active.followed.size === 0)
+    return host.native.interrupt(active.scope, active.executionGeneration)
+  const outcomes: HermesInterrupt[] = []
+  for (const admissionId of [...active.followed].reverse())
+    outcomes.push(await host.native.cancel(active.scope, admissionId))
+  return outcomes.includes("interrupted")
+    ? "interrupted"
+    : outcomes.includes("gone")
+      ? "gone"
+      : "stale"
+}
+
+/**
+ * Hermes runs another execution than the one the Stop named, so the Stop
+ * changed nothing, and the turn settles as Hermes' status shows it. A turn
+ * that ended on its own ends as its frames reported, a completed one as
+ * completed; one whose end no frame reported goes unsaid. While Hermes still
+ * runs, nothing was stopped, and Stop may be sent again.
+ */
+async function stoppedStale(
+  host: TurnEngineHost,
+  active: ActiveTurn
+): Promise<"stopping" | "idle"> {
+  active.stopping = false
+  const status = await readStatus(host, active.scope)
+  if (active.terminal) return "idle"
+  if (status !== undefined && settledStatus(status)) {
+    if (active.turn === "open" && !active.awaitingStart && !active.catchUp)
+      host.finish(active, undefined, true)
+    else {
+      const unstarted = active.awaitingStart
+      active.awaitingStart = false
+      settleFrom(host, active, unstarted ? "unstarted" : "status")
+    }
+    // A page read for a hole decides first; the turn ends once it drained.
+    return active.terminal ? "idle" : "stopping"
+  }
+  throw new ServerTurnStopNotDispatchedError(providerUnavailable())
+}
+
 export async function steerTurn(
   host: TurnEngineHost,
   active: ActiveTurn,
   text: string
 ) {
+  // A turn whose completion arrived is over: a correction reaches nothing,
+  // so it is refused here as one for a turn no longer running.
   if (
     active.terminal ||
     active.stopping ||
     active.uncertain ||
-    active.redirect.pending
+    active.redirect.pending ||
+    active.turn !== "open"
   )
     throw new ServerTurnConflictError()
   const generation = active.generation
   const previousChain = active.redirect.chain
   active.redirect.pending = true
+  let redirect: HermesRedirect
   try {
-    const status = await host.native.redirect(active.liveSessionId, text)
-    steerAcknowledged(host, active, generation, status === "queued")
-    return status === "redirected" ? ("steered" as const) : ("queued" as const)
+    redirect = await host.native.redirect(
+      active.scope,
+      text,
+      active.executionGeneration
+    )
   } catch (error) {
-    active.redirect.pending = false
     // Hermes may have applied a correction whose acknowledgement was lost, so
-    // the run keeps following the chain; a rejected correction never landed.
+    // the run keeps following the chain; a refused one never landed.
     if (error instanceof ServerTurnSteerUncertainError)
       steerAcknowledged(host, active, generation, true)
-    else {
-      active.redirect.chain = previousChain
-      if (active.turn !== "open" || active.errorObserved)
-        recheckSettlement(host, active, 0)
-    }
+    else steerRefused(host, active, previousChain)
     throw error
   }
+  if (redirect.status === "redirected" || redirect.status === "queued") {
+    steerAcknowledged(host, active, generation, redirect.status === "queued")
+    return redirect.status === "redirected"
+      ? ("steered" as const)
+      : ("queued" as const)
+  }
+  // Hermes took nothing into the turn, so its reply streams on as it was,
+  // neither sealed nor split. Only a correction no agent saw may be sent as a
+  // prompt of its own: one naming another execution, refused before any agent
+  // is reached, or one no agent was live to take (`delivered: false`,
+  // `gateway/session_busy_controls.py:209`, `:227-229`). A live agent's plain
+  // refusal may follow delivery, so it is never sent again
+  // (`CanonicalCorrectionAck`, `tui_gateway/contracts/canonical_sessions.py:317`).
+  steerRefused(host, active, previousChain)
+  throw redirect.status === "undelivered"
+    ? new ServerTurnConflictError()
+    : new ServerTurnSteerUncertainError()
+}
+
+/** Hermes took no correction: the run goes on as it was before it. */
+function steerRefused(
+  host: TurnEngineHost,
+  active: ActiveTurn,
+  previousChain: boolean
+) {
+  active.redirect.pending = false
+  active.redirect.chain = previousChain
+  if (active.turn !== "open" || active.errorObserved)
+    recheckSettlement(host, active, 0)
 }
 
 /** The correction is Hermes' now: this run follows the turn it lands in. */
@@ -375,7 +466,7 @@ async function awaitSettled(
     .catch(() => undefined)
   await resolvedWithin(retainer, SETTLING_WINDOW_MS)
   while (!watcher.settled && Date.now() < deadline) {
-    const read = host.native.status(active.liveSessionId).catch(() => undefined)
+    const read = host.native.status(active.scope).catch(() => undefined)
     // A slow native read may not hold the next Send past the window either.
     if (!(await resolvedWithin(read, deadline - Date.now()))) break
     const status = await read
@@ -404,7 +495,7 @@ export function observeSettling(
   const watcher = host.settling.get(sessionKey(active.scope))
   if (watcher?.active !== active) return
   const event = nativeEvent(value)
-  if (event?.session_id !== active.liveSessionId) return
+  if (event?.session_id !== active.scope.providerSessionId) return
   if (
     event.type === "message.start" ||
     (event.type === "session.info" && payloadOf(event).running === false)

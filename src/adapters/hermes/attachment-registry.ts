@@ -1,14 +1,14 @@
 /**
- * Hermes keeps a volatile native Session id behind a durable dashboard Session.
- * This registry is deliberately private to the Hermes adapter: callers only use
- * durable Agent/Session identities and never observe transport details.
+ * Which durable Sessions this socket has attached to Hermes' gateway, and what
+ * the gateway numbers each by. This registry is deliberately private to the
+ * Hermes adapter: callers only use durable Agent/Session identities and never
+ * observe transport details.
  *
  * Observation is owned here. The registry subscribes once to the gateway's
  * event and connection hooks and keeps that subscription for its whole life, so
- * a redial never multiplies deliveries. Bindings survive a socket loss because
- * Hermes keeps the live Session for its orphan grace; they are re-resumed on a
- * heal, dropped only when Hermes says the live id is gone, and cleared when
- * Hermes restarts.
+ * a redial never multiplies deliveries. Bindings survive a socket loss, so a
+ * heal re-resumes them; they are dropped only when Hermes says the Session is
+ * gone, and cleared when Hermes restarts.
  */
 import { backoffDelay } from "../../../lifecycle"
 import { withinGrace } from "../../grace"
@@ -19,7 +19,6 @@ import {
   type HermesRpcTransport,
 } from "./gateway"
 import { isRecord, nativeId, publicReason, sessionKey } from "./native"
-import { isTransientRejection } from "./transient-rejections"
 
 export type HermesAttachmentScope = {
   agentId: string
@@ -28,15 +27,46 @@ export type HermesAttachmentScope = {
 }
 
 export type HermesAttachment = HermesAttachmentScope & {
+  /**
+   * The id Hermes answered the Session's resume or create with, which every
+   * call about it names. Hermes' gateway answers with the stored id, so this
+   * is `providerSessionId`; the turn and question modules still thread it
+   * under the name of the separate live id the old dashboard minted.
+   */
   liveSessionId: string
 }
 
 /**
- * What an observer of one durable Session learns. `reattached` means the same
- * live Session answered after a heal, so a run can catch up from its cursor.
- * Every `lost` reason ends the observed frame stream: `rebound` and `restart`
- * mean the live id changed or died, `disconnected` means the socket stayed down
- * past the heal grace window.
+ * What Hermes' gateway numbers an attached Session by, as its resume or create
+ * answered and later events and write receipts moved them: the fence a write
+ * presents (`revision`, `executionGeneration`), the viewer this socket holds
+ * (`subscriptionId`), and the replay cursor (`lastSequence` in `replayEpoch`).
+ * `executionGeneration` is Hermes' `execution_generation`; plain "generation"
+ * already names a socket generation, a registry generation and a turn's
+ * assistant generation in this adapter.
+ */
+export type HermesSessionNumbers = {
+  revision: number
+  executionGeneration: number
+  subscriptionId: string
+  lastSequence: number
+  replayEpoch: string
+}
+
+/** What a resume or a create bound a durable Session to. */
+export type HermesBinding = {
+  liveSessionId: string
+  running?: boolean
+  /** Absent where the answer carried no usable numbers. */
+  numbers?: HermesSessionNumbers
+}
+
+/**
+ * What an observer of one durable Session learns. `reattached` means the
+ * Session answered again after a heal, so a run can catch up from its cursor.
+ * Every `lost` reason ends the observed frame stream: `rebound` means Hermes
+ * holds the Session no more, `restart` that Hermes restarted, `disconnected`
+ * that the socket stayed down past the heal grace window.
  */
 export type AttachmentSignal =
   | { kind: "event"; event: unknown }
@@ -47,10 +77,13 @@ export type AttachmentObserver = (signal: AttachmentSignal) => void
 
 type RegistryNative = {
   /** Rejects with `HermesSessionGoneError` when Hermes has no such Session. */
-  resume(
-    scope: HermesAttachmentScope
-  ): Promise<{ liveSessionId: string; running?: boolean; saved?: boolean }>
-  close(liveSessionId: string): Promise<void>
+  resume(scope: HermesAttachmentScope): Promise<HermesBinding>
+  /**
+   * Releases this socket's viewer of an idle Session (`session.detach`). It
+   * frees nothing: Hermes keeps and lists the Session, and its next turn
+   * reopens it.
+   */
+  detach(scope: HermesAttachmentScope, subscriptionId: string): Promise<void>
   /** The registry dropped this Session's entry; drop what is kept beside it. */
   forget?(scope: HermesAttachmentScope): void
 }
@@ -65,22 +98,15 @@ type RegistryGateway = Required<
 >
 
 type Entry = {
+  /** Its `liveSessionId` is empty while nothing is bound. */
   attachment: HermesAttachment
+  /** The binding's numbers, kept and dropped with it. */
+  numbers?: HermesSessionNumbers
   resuming?: Promise<HermesAttachment>
   retainers: Map<string, number>
   observers: Set<AttachmentObserver>
-  /** Last known native turn state; a running Session is never closed. */
+  /** Last known native turn state; a running Session is never detached. */
   running: boolean
-  /**
-   * Hermes holds a row for this Session. An unsaved draft lives only in the
-   * live Session, so closing it natively deletes the draft: its idle window
-   * here drops it only locally, since the registry cannot tell a draft its
-   * owner abandoned from one it will prompt. The gateway's core decides that
-   * for a draft it created, and frees it through the adapter's
-   * `discardSession`. Hermes commits a turn's history before it sends
-   * `message.complete`, so a completed turn marks the draft saved.
-   */
-  saved: boolean
   /** When Hermes last answered a resume for this entry. */
   resumedAt?: number
   idle?: ReturnType<typeof setTimeout>
@@ -88,7 +114,7 @@ type Entry = {
   graced?: boolean
   /**
    * The socket generation Hermes last answered a resume for this entry in. A
-   * live id from an earlier one is no longer known to be attached to the
+   * binding from an earlier one is no longer known to be attached to the
    * current socket, because a heal skipped this entry or its rebind has not
    * succeeded yet: the next `ensure()` resumes it so the durable Session is
    * rebound before anyone addresses it again.
@@ -101,25 +127,58 @@ type Entry = {
 /** The full-jitter backoff a failed rebind is retried on. */
 export const REBIND_BACKOFF = { baseMs: 1_000, capMs: 30_000 }
 
-/**
- * The codes Hermes rejects a call with when the Session it names is gone. Its
- * -32602 is not one: `_normalize_request` (tui_gateway/server.py) sends it for
- * malformed params, never for a Session it does not hold.
- */
-const SESSION_GONE_CODES = new Set([4001, 4007])
+/** How long a binding nobody uses is kept before it is released (5 min). */
+export const DEFAULT_IDLE_MS = 300_000
 
 /**
- * Hermes rejected a call because the Session it named is gone. On a live id
- * that means the binding must be rebound; only on the durable resume does it
- * mean the Session itself is gone. A transient 4007 says neither, even once
- * its retries are spent.
+ * The code Hermes' gateway refuses every Session call with, whatever the
+ * cause: the cause is the refusal's `data.reason` (`invalid_params`,
+ * `revision_conflict`, `stale_generation`, `session_busy`, `not_found`,
+ * `permission_denied`, `profile_mismatch`, ...).
  */
-export function isSessionGone(error: unknown) {
+const GATEWAY_REFUSAL = 4001
+
+function refusedFor(error: unknown, reason: string) {
   return (
     error instanceof HermesRpcRejectedError &&
-    error.code !== undefined &&
-    SESSION_GONE_CODES.has(error.code) &&
-    !isTransientRejection(error)
+    error.code === GATEWAY_REFUSAL &&
+    error.reason === reason
+  )
+}
+
+/** Hermes holds no record of the Session a call named (`not_found`). */
+export function isSessionGone(error: unknown) {
+  return refusedFor(error, "not_found")
+}
+
+/**
+ * Hermes refused a Session call because this socket holds no viewer of the
+ * Session (`permission_denied`): a caller must resume it on this socket
+ * before it is addressed again. On the durable resume it says nothing about
+ * whether the Session exists.
+ */
+export function isUnattached(error: unknown) {
+  return refusedFor(error, "permission_denied")
+}
+
+/**
+ * A call naming a bound Session was refused before it ran because the
+ * binding no longer holds: resumed again, the Session either answers or is
+ * found gone.
+ */
+export function bindingRefused(error: unknown) {
+  return isSessionGone(error) || isUnattached(error)
+}
+
+/**
+ * Hermes refused a fenced write because the Session moved since the numbers
+ * it presented: its revision (`revision_conflict`) or the execution it ran
+ * (`stale_generation`). The refusal carries the current numbers.
+ */
+export function isFenceRefusal(error: unknown) {
+  return (
+    refusedFor(error, "revision_conflict") ||
+    refusedFor(error, "stale_generation")
   )
 }
 
@@ -134,7 +193,7 @@ export class HermesSessionGoneError extends Error {
   }
 }
 
-/** Hermes live Session ids are bounded native identifiers. */
+/** The ids Hermes binds a Session by are bounded native identifiers. */
 function liveId(value: unknown) {
   return nativeId(value, 256)
 }
@@ -144,9 +203,66 @@ function eventLiveId(event: unknown) {
   return liveId(event.session_id)
 }
 
+function count(value: unknown) {
+  return Number.isSafeInteger(value) && (value as number) >= 0
+    ? (value as number)
+    : undefined
+}
+
+/**
+ * The numbers a `session.resume` or `session.create` answer carries, or none
+ * when any is missing or unusable: a write fenced on a guessed number would be
+ * refused, or worse, land on the wrong revision.
+ */
+export function sessionNumbers(
+  answer: unknown
+): HermesSessionNumbers | undefined {
+  if (!isRecord(answer)) return undefined
+  const numbers = {
+    revision: count(answer.revision),
+    executionGeneration: count(answer.execution_generation),
+    subscriptionId: nativeId(answer.subscription_id, 256),
+    lastSequence: count(answer.last_sequence),
+    replayEpoch: nativeId(answer.replay_epoch, 256),
+  }
+  return Object.values(numbers).every((value) => value !== undefined)
+    ? (numbers as HermesSessionNumbers)
+    : undefined
+}
+
+/**
+ * `current` moved by what Hermes reported since: an event frame (`seq`,
+ * `replay_epoch`, `execution_generation`) or a write receipt (`revision`,
+ * `execution_generation`). A count only moves forward, so a late answer never
+ * undoes a newer one, and a sequence restarts only with a new replay epoch.
+ */
+function movedNumbers(
+  current: HermesSessionNumbers,
+  reported: unknown
+): HermesSessionNumbers {
+  if (!isRecord(reported)) return current
+  const forward = (kept: number, value: unknown) =>
+    Math.max(kept, count(value) ?? kept)
+  const epoch = nativeId(reported.replay_epoch, 256)
+  const sequence = count(reported.seq) ?? count(reported.last_sequence)
+  const restarted = epoch !== undefined && epoch !== current.replayEpoch
+  return {
+    revision: forward(current.revision, reported.revision),
+    executionGeneration: forward(
+      current.executionGeneration,
+      reported.execution_generation
+    ),
+    subscriptionId:
+      nativeId(reported.subscription_id, 256) ?? current.subscriptionId,
+    lastSequence: restarted
+      ? (sequence ?? 0)
+      : forward(current.lastSequence, sequence),
+    replayEpoch: epoch ?? current.replayEpoch,
+  }
+}
+
 export class HermesAttachmentRegistry {
   readonly #entries = new Map<string, Entry>()
-  readonly #byLiveId = new Map<string, Entry>()
   readonly #idleMs: number
   readonly #closeFlushMs: number
   readonly #now: () => number
@@ -161,13 +277,13 @@ export class HermesAttachmentRegistry {
     gateway: RegistryGateway,
     options: {
       idleMs?: number
-      /** How long `close()` waits for its best-effort native closes (1 s). */
+      /** How long `close()` waits for its best-effort native detaches (1 s). */
       closeFlushMs?: number
       now?: () => number
       log?: HermesLog
     } = {}
   ) {
-    this.#idleMs = options.idleMs ?? 300_000
+    this.#idleMs = options.idleMs ?? DEFAULT_IDLE_MS
     this.#closeFlushMs = options.closeFlushMs ?? 1_000
     this.#now = options.now ?? Date.now
     this.#log = options.log
@@ -179,14 +295,22 @@ export class HermesAttachmentRegistry {
     })
   }
 
+  /**
+   * Whether this process holds the Session at all: bound, being resumed, or
+   * kept by a retainer or an observer.
+   */
+  holds(scope: HermesAttachmentScope) {
+    return this.#entries.has(sessionKey(scope))
+  }
+
   /** How many durable Sessions the registry holds an entry for. */
   get size() {
     return this.#entries.size
   }
 
   /**
-   * The live Session behind a durable one, resuming it when the gateway has no usable
-   * binding. `refresh` asks Hermes again even when one exists: a caller that
+   * A durable Session's binding, resuming it when this socket has no usable
+   * one. `refresh` asks Hermes again even when one exists: a caller that
    * needs the authoritative Session state (what is still waiting on it, whether
    * it is running) cannot read it from a cached binding. `freshForMs` bounds
    * that cost for a caller whose refresh only has to be recent, not immediate:
@@ -199,8 +323,8 @@ export class HermesAttachmentRegistry {
   ): Promise<HermesAttachment> {
     const entry = this.#entry(scope)
     this.#cancelIdle(entry)
-    // A heal keeps the old live id until its resume answers. Joining the
-    // in-flight call means no caller leaves with an id this heal replaces.
+    // A heal keeps the old binding until its resume answers. Joining the
+    // in-flight call means no caller leaves with numbers this heal replaces.
     if (entry.resuming) return entry.resuming
     if (
       entry.attachment.liveSessionId &&
@@ -223,17 +347,65 @@ export class HermesAttachmentRegistry {
   }
 
   /**
-   * The live Session bound to a durable one on this socket, or `undefined`,
+   * The id a durable Session is bound by on this socket, or `undefined`,
    * never resuming one: for a caller that must not attach a Session just to
    * ask about it. A binding a resume is replacing is none yet.
    */
   bound(scope: HermesAttachmentScope): string | undefined {
+    const entry = this.#current(scope)
+    return entry?.attachment.liveSessionId
+  }
+
+  /**
+   * Binds a Session Hermes attached to this socket outside a resume: the
+   * answer of the `session.create` that made it.
+   */
+  attached(
+    scope: HermesAttachmentScope,
+    binding: HermesBinding
+  ): HermesAttachment {
+    const entry = this.#entry(scope)
+    try {
+      return this.#bind(entry, binding)
+    } finally {
+      this.#forget(entry)
+    }
+  }
+
+  /** The numbers of a durable Session's binding on this socket, if bound. */
+  numbers(
+    scope: HermesAttachmentScope
+  ): Readonly<HermesSessionNumbers> | undefined {
+    return this.#current(scope)?.numbers
+  }
+
+  /**
+   * Moves a bound Session's numbers by what Hermes reported about it since its
+   * resume: an event frame of it, or the receipt of a write to it.
+   */
+  updateNumbers(scope: HermesAttachmentScope, reported: unknown) {
+    const entry = this.#current(scope)
+    if (entry?.numbers) entry.numbers = movedNumbers(entry.numbers, reported)
+  }
+
+  /** The entry bound on this socket, none while a resume replaces it. */
+  #current(scope: HermesAttachmentScope) {
     const entry = this.#entries.get(sessionKey(scope))
     return entry?.attachment.liveSessionId &&
       !entry.resuming &&
       !this.#stale(entry.generation)
-      ? entry.attachment.liveSessionId
+      ? entry
       : undefined
+  }
+
+  /**
+   * The entry bound by `liveSessionId`. Hermes' gateway addresses a Session by
+   * that id alone, profile or not, so at most one entry holds it.
+   */
+  #boundBy(liveSessionId: string) {
+    for (const entry of this.#entries.values())
+      if (entry.attachment.liveSessionId === liveSessionId) return entry
+    return undefined
   }
 
   async retain(scope: HermesAttachmentScope, reason: string) {
@@ -266,44 +438,40 @@ export class HermesAttachmentRegistry {
   }
 
   async subscribeLive(liveSessionId: string, observer: AttachmentObserver) {
-    const entry = this.#byLiveId.get(liveSessionId)
+    const entry = this.#boundBy(liveSessionId)
     if (!entry) throw new Error("Hermes Session is not attached")
     return this.subscribe(entry.attachment, observer)
   }
 
   /**
-   * The durable Session a live Hermes Session id is bound to, if the gateway bound it.
-   * A native frame or server request addresses the volatile id, so this is how
-   * a Session-scoped concern routes one without keeping its own binding map.
+   * The durable Session bound by an id, if this registry bound it. A native
+   * frame or server request names only that id, so this is how a
+   * Session-scoped concern routes one without keeping its own binding map.
    */
   scopeFor(liveSessionId: string): HermesAttachmentScope | undefined {
-    const entry = this.#byLiveId.get(liveSessionId)
+    const entry = this.#boundBy(liveSessionId)
     if (!entry) return undefined
     const { agentId, providerSessionId, sessionId } = entry.attachment
     return { agentId, providerSessionId, sessionId }
   }
 
   /**
-   * Hermes answered a session-scoped call with "that live Session is gone".
-   * Drop the binding so the next `ensure()` resumes the durable Session again.
+   * Hermes answered a session-scoped call with "that Session is not attached
+   * here", or the caller ended it. Drop the binding, here alone, so the next
+   * `ensure()` resumes the durable Session again.
    */
   invalidate(liveSessionId: string) {
-    const entry = this.#byLiveId.get(liveSessionId)
-    if (!entry) return
-    this.#byLiveId.delete(liveSessionId)
-    if (entry.attachment.liveSessionId !== liveSessionId) return
-    this.#cancelIdle(entry)
-    entry.attachment = { ...entry.attachment, liveSessionId: "" }
-    entry.running = false
-    this.#forget(entry)
+    const entry = this.#boundBy(liveSessionId)
+    if (entry) this.#unbind(entry)
   }
 
   /**
    * The socket is open again, a new generation. Re-resume every bound Session
    * someone still cares about before the gateway releases callers waiting on
-   * the connection, so no later call targets a live id this heal replaced.
-   * Every other binding is stale from here: it is not worth a resume now, and
-   * whoever addresses it next resumes it onto the current socket first.
+   * the connection, so no later call names a Session this socket has not
+   * attached. Every other binding is stale from here: it is not worth a
+   * resume now, and whoever addresses it next resumes it onto the current
+   * socket first.
    */
   async rebindAll(): Promise<void> {
     const generation = ++this.#generation
@@ -317,42 +485,49 @@ export class HermesAttachmentRegistry {
   async close() {
     this.#stopEvents()
     this.#stopConnection()
-    // A rebind still in flight must not schedule a retry past close.
-    this.#generation += 1
-    const closing: Array<Promise<void>> = []
+    const detaching: Array<Promise<void>> = []
     for (const entry of this.#entries.values()) {
       this.#cancelIdle(entry)
       clearTimeout(entry.rebindRetry)
       // Shutdown detaches work. A retained or running Session can still be
       // working, stopping, waiting for input, or reconciling; never issue
-      // native Stop or close it as a side effect of the gateway going away.
-      if (
-        entry.retainers.size === 0 &&
-        !entry.running &&
-        entry.saved &&
-        entry.attachment.liveSessionId
-      )
-        closing.push(
-          this.native
-            .close(entry.attachment.liveSessionId)
-            .catch(() => undefined)
-        )
+      // native Stop or release it as a side effect of the gateway going away.
+      const detach = this.#detachable(entry)
+      if (entry.retainers.size === 0 && !entry.running && detach)
+        detaching.push(detach().catch(() => undefined))
     }
+    // A rebind still in flight must not schedule a retry past close.
+    this.#generation += 1
     this.#entries.clear()
-    this.#byLiveId.clear()
-    await this.#flushCloses(closing)
+    await this.#flushDetaches(detaching)
   }
 
   /**
-   * The courtesy close of every idle live Session, together and bounded. A
+   * The courtesy detach of every idle Session, together and bounded. A
    * shutdown has already stopped observing Hermes, so a native call no socket
-   * will answer must never hold the process open; Hermes reaps the orphan.
+   * will answer must never hold the process open; the socket's close releases
+   * its viewers anyway.
    */
-  async #flushCloses(closing: ReadonlyArray<Promise<void>>) {
-    if (closing.length === 0) return
+  async #flushDetaches(detaching: ReadonlyArray<Promise<void>>) {
+    if (detaching.length === 0) return
     // Already in flight, so the bound covers them together rather than one
     // per-call timeout after another.
-    await withinGrace(() => Promise.allSettled(closing), this.#closeFlushMs)
+    await withinGrace(() => Promise.allSettled(detaching), this.#closeFlushMs)
+  }
+
+  /**
+   * The release of the viewer this socket holds of an entry's Session, or
+   * none: a binding from an earlier socket died with it, and one whose answer
+   * named no subscription has nothing to name.
+   */
+  #detachable(entry: Entry) {
+    const { agentId, providerSessionId, sessionId, liveSessionId } =
+      entry.attachment
+    const subscriptionId = entry.numbers?.subscriptionId
+    if (!liveSessionId || !subscriptionId || this.#stale(entry.generation))
+      return undefined
+    const scope = { agentId, providerSessionId, sessionId }
+    return () => this.native.detach(scope, subscriptionId)
   }
 
   #entry(scope: HermesAttachmentScope) {
@@ -364,7 +539,6 @@ export class HermesAttachmentRegistry {
         retainers: new Map(),
         observers: new Set(),
         running: false,
-        saved: true,
         generation: this.#generation,
       }
       this.#entries.set(id, entry)
@@ -386,7 +560,7 @@ export class HermesAttachmentRegistry {
   }
 
   /**
-   * Drop an entry nobody holds once it has no live Session. A resume reads
+   * Drop an entry nobody holds once nothing is bound. A resume reads
    * everything it kept again, so keeping it would only grow with every Session
    * the process ever touched.
    */
@@ -402,24 +576,29 @@ export class HermesAttachmentRegistry {
   }
 
   async #resume(entry: Entry) {
-    const previous = entry.attachment.liveSessionId
-    const resumed = await this.native.resume(entry.attachment)
-    const liveSessionId = liveId(resumed.liveSessionId)
+    return this.#bind(entry, await this.native.resume(entry.attachment))
+  }
+
+  #bind(entry: Entry, binding: HermesBinding) {
+    const liveSessionId = liveId(binding.liveSessionId)
     if (!liveSessionId) throw new Error("Hermes returned an invalid Session")
-    if (previous) this.#byLiveId.delete(previous)
     entry.attachment = { ...entry.attachment, liveSessionId }
+    entry.numbers = binding.numbers
     // A reply only arrives on the socket that is open now.
     entry.generation = this.#generation
     entry.resumedAt = this.#now()
-    if (typeof resumed.running === "boolean") entry.running = resumed.running
-    entry.saved = resumed.saved !== false
-    this.#byLiveId.set(liveSessionId, entry)
+    if (typeof binding.running === "boolean") entry.running = binding.running
     this.#scheduleIdle(entry)
-    // Hermes replaced the live Session, so every observed frame stream ends
-    // here whether the resume came from a heal or from the next caller.
-    if (previous && previous !== liveSessionId)
-      this.#signal(entry, { kind: "lost", reason: "rebound" })
     return entry.attachment
+  }
+
+  /** Drops an entry's binding here alone, telling Hermes nothing. */
+  #unbind(entry: Entry) {
+    this.#cancelIdle(entry)
+    entry.attachment = { ...entry.attachment, liveSessionId: "" }
+    entry.numbers = undefined
+    entry.running = false
+    this.#forget(entry)
   }
 
   /** True for a binding or a rebind from an earlier socket generation. */
@@ -433,25 +612,22 @@ export class HermesAttachmentRegistry {
   }
 
   async #rebind(entry: Entry, generation: number, attempt = 0) {
-    const previous = entry.attachment.liveSessionId
     try {
-      // A live id that changed is announced by #resume, which owns the remap.
-      const attachment = await this.#resumeOnce(entry)
-      if (!this.#stale(generation) && attachment.liveSessionId === previous)
-        this.#signal(entry, { kind: "reattached" })
+      await this.#resumeOnce(entry)
+      if (!this.#stale(generation)) this.#signal(entry, { kind: "reattached" })
     } catch (error) {
       // A later heal, restart or close owns this entry now.
       if (this.#stale(generation)) return
       // Nothing is left to rebind: whoever addresses the Session next learns
       // it is gone from its own resume.
       if (error instanceof HermesSessionGoneError) {
-        this.invalidate(previous)
+        this.#unbind(entry)
         this.#signal(entry, { kind: "lost", reason: "rebound" })
         return
       }
-      // The binding stays addressable for a caller that already holds the
-      // live id, but it stays stale until a retry or the next ensure()
-      // resumes it. A refused token waits for the heal a new token brings.
+      // The binding stays addressable for a caller that already holds its
+      // id, but it stays stale until a retry or the next ensure() resumes it.
+      // A refused token waits for the heal a new token brings.
       this.#log?.warn(
         { reason: publicReason(error), attempt },
         "hermes.attachment.rebind_failed"
@@ -488,7 +664,7 @@ export class HermesAttachmentRegistry {
       },
       backoffDelay(attempt, REBIND_BACKOFF)
     )
-    // Like the idle close, a retry never keeps the process alive.
+    // Like the idle release, a retry never keeps the process alive.
     if (typeof retry !== "number") retry.unref()
     entry.rebindRetry = retry
   }
@@ -498,22 +674,16 @@ export class HermesAttachmentRegistry {
       this.#signal(entry, { kind: "lost", reason })
   }
 
-  /** Hermes restarted: every live id it minted before is dead. */
+  /** Hermes restarted: every binding and number it answered before is dead. */
   #restart() {
     this.#generation += 1
-    this.#byLiveId.clear()
-    for (const entry of [...this.#entries.values()]) {
-      this.#cancelIdle(entry)
-      entry.attachment = { ...entry.attachment, liveSessionId: "" }
-      entry.running = false
-      this.#forget(entry)
-    }
+    for (const entry of [...this.#entries.values()]) this.#unbind(entry)
     this.#reportLoss("restart")
   }
 
   #route(event: unknown) {
     const id = eventLiveId(event)
-    const entry = id ? this.#byLiveId.get(id) : undefined
+    const entry = id ? this.#boundBy(id) : undefined
     if (!entry) return
     this.#observeTurnState(entry, event)
     this.#cancelIdle(entry)
@@ -522,17 +692,15 @@ export class HermesAttachmentRegistry {
   }
 
   /**
-   * Track whether Hermes is running a turn on this live Session. The gateway only holds
-   * a retainer while it observes a run; a turn started elsewhere (or queued
-   * after a steer) must still survive the idle close.
+   * Track whether Hermes is running a turn on this Session. The gateway only
+   * holds a retainer while it observes a run; a turn started elsewhere (or
+   * queued after a steer) must still survive the idle release.
    */
   #observeTurnState(entry: Entry, event: unknown) {
     if (!isRecord(event)) return
     if (event.type === "message.start") entry.running = true
-    else if (event.type === "message.complete") {
-      entry.running = false
-      entry.saved = true
-    } else if (event.type === "session.info") {
+    else if (event.type === "message.complete") entry.running = false
+    else if (event.type === "session.info") {
       const running = isRecord(event.payload)
         ? event.payload.running
         : undefined
@@ -568,33 +736,23 @@ export class HermesAttachmentRegistry {
     const idle = setTimeout(() => {
       entry.idle = undefined
       if (entry.retainers.size > 0 || !entry.attachment.liveSessionId) return
-      // Closing a running Session tears its turn down after a short native
-      // join; grant one more idle window for the turn to report an edge.
+      // A running turn may still report an edge; grant it one more window.
       if (entry.running && !entry.graced) {
         entry.graced = true
         this.#scheduleIdle(entry, true)
         return
       }
-      const liveSessionId = entry.attachment.liveSessionId
-      if (entry.running || !entry.saved) {
-        // Drop only the local binding; the next ensure() resumes the Session.
-        // A turn silent for a whole grace window is one the gateway cannot see any more
-        // (typically a socket that never healed): Hermes reaps that orphan, so
-        // The gateway neither re-arms forever nor closes it. An unsaved draft exists
-        // only in its live Session, which Hermes keeps while the socket lives;
-        // closing it natively would delete the draft, which only the core's
-        // discard of a draft nobody prompted does.
-        this.invalidate(liveSessionId)
-        return
-      }
-      this.#byLiveId.delete(liveSessionId)
-      entry.attachment = { ...entry.attachment, liveSessionId: "" }
-      this.native
-        .close(liveSessionId)
-        .catch((err: unknown) =>
-          this.#log?.warn({ err }, "hermes.attachment.close_failed")
+      // A turn silent for a whole grace window is one this socket cannot see
+      // any more (typically a socket that never healed): only the local
+      // binding goes, and the next ensure() resumes the Session.
+      const detach = entry.running ? undefined : this.#detachable(entry)
+      this.#unbind(entry)
+      detach?.().catch((error: unknown) =>
+        this.#log?.warn(
+          { reason: publicReason(error) },
+          "hermes.attachment.detach_failed"
         )
-      this.#forget(entry)
+      )
     }, this.#idleMs)
     // Idle retention is housekeeping: it must never be the reason the process
     // stays alive after everything else has been closed.

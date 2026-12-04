@@ -12,9 +12,14 @@ import {
   PROJECT_FOLDER,
 } from "./test-utils/fake-hermes"
 
-function hermesRuntime(): WireRuntime {
+/**
+ * Hermes over its fake, its Sessions of `profile`: the socket's launch profile
+ * by default, or another one, which its gateway reaches only by a call naming
+ * it.
+ */
+function hermesRuntime(profile?: string): WireRuntime {
   // Every wire row creates its Session, so Hermes starts with none stored.
-  const hermes = fakeHermes({ stored: false })
+  const hermes = fakeHermes({ stored: false, ...(profile ? { profile } : {}) })
   return {
     config: {
       id: "hermes-contract",
@@ -46,20 +51,27 @@ function hermesRuntime(): WireRuntime {
       hermes.storeSession(inviteSessionKey(ref), said)
       return hermes.scope.sessionId
     },
-    rewinds: () => hermes.truncations().length,
+    rewinds: () => hermes.rewinds().length,
+    // A child's transcript is read through its parent while it works, and
+    // from its own stored rows on a reload.
     childReads: (childId) =>
+      hermes.transcriptReads(childId).length +
       hermes.httpRequests(`/api/sessions/${childId}/messages`).length,
-    // Hermes frees a draft by closing its live Session.
-    discards: () => hermes.closedSessions().length,
+    // Hermes' gateway frees an unused Session with the dashboard's delete.
+    discards: () => hermes.deletedSessions().length,
   }
 }
 
-runWireContract("Hermes", hermesRuntime, {
-  gaps: {
-    // Every clarify question takes a typed answer beside its choices
-    // (`tools/clarify_tool.py:9`), so none takes its choices alone.
-    choiceOnlyQuestion:
-      "Hermes always offers a typed answer beside the choices",
-  },
-})
-runWireListenerContract("Hermes", hermesRuntime)
+const gaps = {
+  // Every clarify question takes a typed answer beside its choices
+  // (`tools/clarify_tool.py:9`), so none takes its choices alone.
+  choiceOnlyQuestion: "Hermes always offers a typed answer beside the choices",
+}
+
+runWireContract("Hermes", () => hermesRuntime(), { gaps })
+runWireContract(
+  "Hermes, Sessions of a second profile",
+  () => hermesRuntime("analyst"),
+  { gaps }
+)
+runWireListenerContract("Hermes", () => hermesRuntime())

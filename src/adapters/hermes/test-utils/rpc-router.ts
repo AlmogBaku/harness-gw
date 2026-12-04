@@ -7,24 +7,25 @@
  * Usage:
  *
  *   const router = rpcRouter({
- *     "session.resume": async () => ({ session_id: "live-secret", running: false }),
+ *     "session.resume": async () => gatewaySession("stored", { running: true }),
  *     "commands.catalog": async () => ({ pairs: [] }),
  *   })
  *   const adapter = new HermesServerAdapter(router)
  *
  *   // Later: drive native events into every onEvent subscriber
- *   router.publish({ type: "session.info", session_id: "live-secret",
+ *   router.publish({ type: "session.info", session_id: "stored",
  *                    seq: 1, payload: { running: false } })
  *
  *   // Assert: which methods were called and with what params?
  *   expect(router.calls("session.resume")).toHaveLength(1)
  */
 
-import type {
-  HermesConnectionHandler,
-  HermesRpcOptions,
-  HermesRpcTransport,
-  ServerRequestHandler,
+import {
+  HermesRpcRejectedError,
+  type HermesConnectionHandler,
+  type HermesRpcOptions,
+  type HermesRpcTransport,
+  type ServerRequestHandler,
 } from "../gateway"
 import { serverRequests, type ServerRequestsHarness } from "./server-requests"
 
@@ -55,10 +56,53 @@ export type RpcRouter = HermesRpcTransport & {
 }
 
 /**
+ * Hermes' gateway answer to `session.create` or `session.resume` of
+ * `storedId`, as it answers an idle Session no message reached: the stored id
+ * as the one it is addressed by, and the numbers it is fenced and replayed by.
+ */
+export function gatewaySession(
+  storedId: string,
+  fields: Readonly<Record<string, unknown>> = {}
+) {
+  return {
+    session_id: storedId,
+    stored_session_id: storedId,
+    messages: [],
+    message_count: 0,
+    running: false,
+    revision: 0,
+    execution_generation: 0,
+    subscription_id: `sub-${storedId}`,
+    last_sequence: 0,
+    replay_epoch: "e1",
+    pending: [],
+    prompts: [],
+    open_requests: [],
+    info: { source: "acp", edit_approval_policy: "ask" },
+    ...fields,
+  }
+}
+
+/**
+ * The gateway's refusal of a call for `reason` (`not_found`,
+ * `permission_denied`, `revision_conflict`, ...), with the rest of its
+ * `error.data`: the numbers a fence refusal carries, say.
+ */
+export function gatewayRefusal(
+  reason: string,
+  data: Readonly<Record<string, unknown>> = {}
+) {
+  return new HermesRpcRejectedError(4001, reason, reason, { reason, ...data })
+}
+
+/**
  * Build a fake `HermesRpcTransport` from a map of method handlers.
  *
  * Defaults:
- *  - `session.resume` → `{ session_id: "live-secret", running: false }`
+ *  - `session.resume` → `gatewaySession` of the Session it names.
+ *  - `session.detach` → the gateway's `{ detached: true }` receipt.
+ *  - `session.mutate` → the gateway's receipt, its fence one ahead of the
+ *    one presented, with what each operation's receipt names beside it.
  *  - Any method without a handler throws `Error("unexpected RPC: <method>")`.
  *
  * The returned object records every `request()` call for later assertion.
@@ -70,10 +114,33 @@ export function rpcRouter(
   handlers: Partial<Record<string, RpcHandler>> = {}
 ): RpcRouter {
   const effectiveHandlers: Record<string, RpcHandler> = {
-    "session.resume": async () => ({
-      session_id: "live-secret",
-      running: false,
+    "session.resume": async (params) =>
+      gatewaySession(String(params.session_id)),
+    "session.detach": async (params) => ({
+      session_id: params.session_id,
+      subscription_id: params.subscription_id,
+      detached: true,
     }),
+    "session.mutate": async (params) => {
+      const payload = (params.payload ?? {}) as Record<string, unknown>
+      const projection: Record<string, Record<string, unknown>> = {
+        edit_policy: { edit_approval_policy: payload.policy },
+        rewind: { rewound_count: 1 },
+        branch: { branched_session_id: `${String(params.session_id)}-fork` },
+        model: { model: payload.model, provider: payload.provider },
+        reasoning: { effort: payload.effort },
+      }
+      const operation = String(params.operation)
+      if (!(operation in projection))
+        throw new Error(`unexpected session.mutate: ${operation}`)
+      return {
+        session_id: params.session_id,
+        revision: Number(params.expected_revision) + 1,
+        execution_generation: Number(params.expected_generation) + 1,
+        operation,
+        ...projection[operation],
+      }
+    },
     ...handlers,
   }
 

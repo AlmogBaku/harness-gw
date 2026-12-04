@@ -66,6 +66,14 @@ function extensionOf(filename: string) {
   return filename.match(/\.([A-Za-z0-9]+)$/u)?.[1]?.toLowerCase()
 }
 
+/** The media type a file's extension names, of the types the adapter knows. */
+export function extensionMediaType(filename: string) {
+  const extension = extensionOf(filename)
+  return extension && Object.hasOwn(MEDIA_LINE_MIME_BY_EXTENSION, extension)
+    ? MEDIA_LINE_MIME_BY_EXTENSION[extension]
+    : undefined
+}
+
 /**
  * The public filename and media type of a native reference, or `undefined` when
  * the reference is unusable or names a type the given map does not cover. One
@@ -139,13 +147,50 @@ const IMAGE_DIRECTIVE_LINE =
   /^\s*@image:(?:`([^`\r\n]+)`|"([^"\r\n]+)"|'([^'\r\n]+)'|(\S+))\s*$/u
 
 /**
- * The model-only form of the same attachment, `_build_image_ref_message` in
- * `tui_gateway/session_history.py`. Hermes never persists it on purpose, but
- * a compaction during the turn rewrites the row from its model payload, so
- * the directive is lost and this pair of lines stands in its place.
+ * The notes a surface writes ahead of the typed text for a model that reads an
+ * image as text, one per image and a blank line apart: the gateway's vision
+ * description (`gateway/run_inbound.py` `_enrich_message_with_vision`), which
+ * the gateway stores as the row, and the TUI's reference
+ * (`tui_gateway/session_history.py` `_build_image_ref_message`), which a
+ * compaction during the turn stores in place of the directive. Each opens
+ * `[The user sent|attached an image` and names its image last, as
+ * `image_url: <path>]`. With `NATIVE_IMAGE_HINTS` below, a port of Hermes'
+ * own reader of a stored prompt, `split_image_notes` in
+ * `agent/image_routing.py`.
  */
-const IMAGE_REF_BLOCK =
-  /^\[The user attached an image: [^\r\n]*\]\r?\n\[Examine it with the vision_analyze tool using image_url: ([^\r\n]+)\]$/gmu
+const IMAGE_NOTE =
+  /^\[The user (?:sent|attached) an image[\s\S]*?image_url: ([^\n]+?)(?: ~)?\](?:\n\n|\n?$)/u
+
+/**
+ * The hints `build_native_content_parts` (`agent/image_routing.py`) appends
+ * after the caption for a model that reads the pixels, one line per image, and
+ * the caption it writes when the operator typed none.
+ */
+const NATIVE_IMAGE_HINTS = /\n\n((?:\[Image attached(?: at)?: [^\n]+\]\n?)+)$/u
+const NATIVE_IMAGE_HINT = /\[Image attached(?: at)?: ([^\n]+)\]/gu
+const DEFAULT_IMAGE_CAPTION = "What do you see in this image?"
+
+/**
+ * `text` without the image notes Hermes wrote for the model, and the paths they
+ * name, as `split_image_notes` reads them: the leading notes, or else the
+ * trailing native hints. Text with neither comes back whole.
+ */
+function splitHermesImageNotes(text: string) {
+  const paths: string[] = []
+  let rest = text
+  for (let note = IMAGE_NOTE.exec(rest); note; note = IMAGE_NOTE.exec(rest)) {
+    paths.push(note[1]!.trim())
+    rest = rest.slice(note[0].length)
+  }
+  const hints = paths.length === 0 ? NATIVE_IMAGE_HINTS.exec(rest) : null
+  if (hints) {
+    for (const hint of hints[1]!.matchAll(NATIVE_IMAGE_HINT))
+      paths.push(hint[1]!.trim())
+    rest = rest.slice(0, hints.index)
+    if (rest.trim() === DEFAULT_IMAGE_CAPTION) rest = ""
+  }
+  return { text: rest, paths }
+}
 
 /** The scope every attached-image id is derived under; no tool call owns one. */
 const ATTACHED_IMAGE_SCOPE = "hermes:attached-image"
@@ -162,8 +207,9 @@ export function hermesAttachedImageArtifact(reference: string) {
 
 /**
  * Split a durable user row's text into the prose the operator wrote and the
- * images it attached. Every directive line leaves the text whether or not its
- * reference is usable, so a marker never reaches the browser as prose.
+ * images it attached. Every directive line and image note leaves the text
+ * whether or not its reference is usable, so a marker never reaches the
+ * browser as prose.
  */
 export function projectHermesAttachedImages(text: string) {
   const prose: string[] = []
@@ -175,11 +221,9 @@ export function projectHermesAttachedImages(text: string) {
     seen.add(reference)
     artifacts.push(artifact)
   }
-  const rest = text.replace(IMAGE_REF_BLOCK, (_, reference: string) => {
-    attach(reference)
-    return ""
-  })
-  for (const line of rest.split(/\r?\n/u)) {
+  const notes = splitHermesImageNotes(text)
+  notes.paths.forEach(attach)
+  for (const line of notes.text.split(/\r?\n/u)) {
     const reference = IMAGE_DIRECTIVE_LINE.exec(line)?.slice(1).find(Boolean)
     if (reference === undefined) prose.push(line)
     else attach(reference)

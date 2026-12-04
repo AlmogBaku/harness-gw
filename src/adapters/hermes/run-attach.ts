@@ -10,6 +10,7 @@
 import type { PendingRequest } from "../../core/events"
 
 import { HermesSessionGoneError } from "./attachment-registry"
+import { hermesAdmissionMessageId } from "./history"
 import { boundedNativeBytes, sessionKey } from "./native"
 import { providerUnavailable, TURN_FAILURES } from "./run-failures"
 import {
@@ -32,6 +33,7 @@ import {
   safelyUnsubscribe,
   settledStatus,
   type ActiveTurn,
+  type HermesTurnScope,
   type TurnEngineHost,
 } from "./run-state"
 
@@ -71,7 +73,7 @@ type AttachCursor = {
 type LostReason = "disconnected" | "rebound" | "restart"
 
 /**
- * The one path that binds a run to a live Hermes Session: a new turn, a
+ * The one path that binds a run to its Hermes Session: a new turn, a
  * reconnect, discovery and an in-place reattach differ only in `mode`. Resolves
  * whether the run's frames begin at the native turn's first frame, which only a
  * discovery that found Hermes' open turn in its ring can say, or `undefined`
@@ -89,12 +91,13 @@ export async function attachTurn(
   let asked: PendingRequest | undefined
   let held = false
   let unsubscribe: (() => void) | undefined
-  let liveSessionId: string
   let cursor: AttachCursor
+  const sessionId = active.scope.providerSessionId
   safelyUnsubscribe(active.unsubscribe)
-  // Hermes asks the user through server→client requests, not through the
-  // event stream: a request pauses this turn wherever it landed. A prompt the gateway
-  // holds unrendered pauses it too, and only Stop ends that wait.
+  // The interactions raise each prompt Hermes asks the user, from the
+  // Session's stream or a resume's listing: a prompt pauses this turn wherever
+  // it landed. A prompt the gateway holds unrendered pauses it too, and only
+  // Stop or its end ends that wait.
   const stopRequests = host.native.subscribePendingRequests(
     active.scope,
     (request) => {
@@ -108,19 +111,18 @@ export async function attachTurn(
   )
   try {
     const resumed = await host.native.resume(active.scope)
-    liveSessionId = resumed.liveSessionId
     // The model the turn starts on; a change the run observes is reported.
     active.model ??= sessionModelChoice(resumed.info)
-    unsubscribe = await host.native.subscribeLive(liveSessionId, (signal) => {
+    unsubscribe = await host.native.subscribe(active.scope, (signal) => {
       if (signal.kind === "event") {
-        if (nativeEventSessionId(signal.event) !== liveSessionId) return
+        if (nativeEventSessionId(signal.event) !== sessionId) return
         if (!accepting) bufferNativeEvent(buffered, signal.event)
         else host.accept(active, signal.event)
         return
       }
       if (signal.kind === "reattached") {
-        // Hermes kept this live Session across the heal; its ring holds
-        // whatever the socket missed.
+        // Hermes kept this Session's ring across the heal; it holds whatever
+        // the socket missed.
         if (accepting) scheduleCatchUp(host, active)
         else reattached = true
         return
@@ -129,7 +131,18 @@ export async function attachTurn(
       lost = signal.reason
       if (accepting) lostTurn(host, active, signal.reason)
     })
-    cursor = await attachCursor(host, liveSessionId, mode)
+    cursor = await attachCursor(host, active.scope, mode)
+    // A turn this engine did not send is the admission Hermes lists as
+    // running. Joined from its first frame, it numbers its responses from
+    // there; joined midway, from the ones history already holds of it.
+    if (active.adoptsAdmission && resumed.admission !== undefined) {
+      adoptAdmission(active, resumed.admission, resumed.identity)
+      if (cursor.fromStart !== true)
+        active.responses = await host.native.storedResponses(
+          active.scope,
+          resumed.identity ?? resumed.admission
+        )
+    }
   } catch (error) {
     safelyUnsubscribe(unsubscribe)
     stopRequests()
@@ -141,7 +154,6 @@ export async function attachTurn(
       ? error
       : providerUnavailable(error)
   }
-  active.liveSessionId = liveSessionId
   active.unsubscribe = () => {
     stopRequests()
     unsubscribe?.()
@@ -188,21 +200,41 @@ export async function attachTurn(
   return cursor.fromStart === true
 }
 
+/**
+ * The run follows `admissionId`, the turn Hermes runs for it, and its messages
+ * take the ids history gives them: named after the identity the turn's prompt
+ * row carries, the admission's own unless Hermes started the turn itself.
+ */
+export function adoptAdmission(
+  active: ActiveTurn,
+  admissionId: string,
+  identity = admissionId
+) {
+  active.adoptsAdmission = false
+  active.admissionId = admissionId
+  active.followed.add(admissionId)
+  if (active.responses === 0)
+    active.messageBase = hermesAdmissionMessageId(identity)
+}
+
 /** The cursor each attach mode derives from Hermes' own ring. */
 async function attachCursor(
   host: TurnEngineHost,
-  liveSessionId: string,
+  scope: HermesTurnScope,
   mode: AttachMode
 ): Promise<AttachCursor> {
+  const sessionId = scope.providerSessionId
   // A new turn needs only Hermes' current epoch and watermark: retained
   // frames belong to earlier turns and to authoritative history.
   if (mode.kind === "barrier") {
-    const cursor = await host.native.cursor(liveSessionId)
+    const cursor = await host.native.cursor(scope)
     return { epoch: cursor.epoch, barrier: cursor.latestSeq }
   }
+  // A reconnect continues in the epoch the browser's cursor names: Hermes
+  // answers another one, or a cursor its ring no longer reaches, truncated.
   if (mode.kind === "position") {
-    const recovery = await host.native.replay(liveSessionId, mode.after)
-    const events = validatedReplay(recovery, liveSessionId, mode.after)
+    const recovery = await host.native.replay(scope, mode.after, mode.epoch)
+    const events = validatedReplay(recovery, sessionId, mode.after)
     const position = {
       epoch: recovery.epoch,
       barrier: mode.after,
@@ -214,8 +246,8 @@ async function attachCursor(
       ? { ...position, reconcile: true }
       : { ...position, replayed: events }
   }
-  const recovery = await host.native.replay(liveSessionId, 0)
-  const events = validatedReplay(recovery, liveSessionId, 0)
+  const recovery = await host.native.replay(scope, 0)
+  const events = validatedReplay(recovery, sessionId, 0)
   const open = events && openTurnFrames(events)
   if (open)
     return {
@@ -225,7 +257,7 @@ async function attachCursor(
       replayed: open,
       fromStart: true,
     }
-  if (!events || settledStatus(await host.native.status(liveSessionId)))
+  if (!events || settledStatus(await host.native.status(scope)))
     return {
       epoch: recovery.epoch,
       barrier: recovery.lastSeen,
@@ -235,18 +267,18 @@ async function attachCursor(
     }
   // Hermes is working but its ring no longer holds this turn's start;
   // authoritative history restores the earlier frames.
-  const cursor = await host.native.cursor(liveSessionId)
+  const cursor = await host.native.cursor(scope)
   return { epoch: cursor.epoch, barrier: cursor.latestSeq }
 }
 
 /**
- * Every replayed frame must belong to this live Session, carry a sequence and
+ * Every replayed frame must belong to this Session, carry a sequence and
  * increase within the page Hermes reported. An unusable page is never partially
  * accepted: the caller reconciles instead.
  */
 function validatedReplay(
   recovery: HermesRecovery,
-  liveSessionId: string,
+  sessionId: string,
   after?: number
 ) {
   if (
@@ -266,7 +298,7 @@ function validatedReplay(
     if (
       bytes === undefined ||
       !event ||
-      event.session_id !== liveSessionId ||
+      event.session_id !== sessionId ||
       event.seq === undefined ||
       (previous !== undefined && event.seq <= previous) ||
       event.seq > recovery.lastSeen
@@ -353,7 +385,11 @@ async function catchUp(host: TurnEngineHost, active: ActiveTurn) {
   if (!buffer || active.terminal) return
   let recovery: HermesRecovery
   try {
-    recovery = await host.native.replay(active.liveSessionId, active.lastSeen)
+    recovery = await host.native.replay(
+      active.scope,
+      active.lastSeen,
+      active.epoch
+    )
   } catch {
     if (!ownsCatchUp(active, buffer)) return
     active.catchUp = undefined
@@ -365,7 +401,7 @@ async function catchUp(host: TurnEngineHost, active: ActiveTurn) {
   if (!ownsCatchUp(active, buffer)) return
   const events = validatedReplay(
     recovery,
-    active.liveSessionId,
+    active.scope.providerSessionId,
     active.lastSeen
   )
   active.catchUp = undefined
@@ -397,6 +433,6 @@ function lostTurn(
 ) {
   if (reason === "disconnected")
     host.detach(active, TURN_FAILURES.connectionInterrupted)
-  // A rebound or restarted live Session cannot answer for this run's cursor.
+  // A rebound Session or a restarted Hermes cannot answer for this run's cursor.
   else failReset(host, active, `live-session-${reason}`)
 }

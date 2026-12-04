@@ -2,9 +2,9 @@ import { describe, expect, it, vi } from "vitest"
 
 import { artifactFileId } from "../../../protocol/node"
 import {
-  HermesContentCleanupRequiredError,
   HermesContentScopeError,
   HermesContentUnavailableError,
+  HermesStagedImages,
   createHermesContentOperations,
 } from "./content"
 import { projectHermesAttachedImages } from "./media-artifacts"
@@ -12,7 +12,6 @@ import { projectHermesAttachedImages } from "./media-artifacts"
 const scope = {
   agentId: "research",
   providerSessionId: "session-public-1",
-  liveSessionId: "live-private-1",
   resumed: true,
 }
 
@@ -83,6 +82,7 @@ function harness(overrides?: {
         provider: "private",
       }
   )
+  const images = new HermesStagedImages()
   return {
     requireSession,
     requireArtifact,
@@ -91,7 +91,9 @@ function harness(overrides?: {
     audioConfig,
     transcribe,
     speak,
+    images,
     operations: createHermesContentOperations({
+      images,
       authority: { requireSession, requireArtifact } as never,
       transport: {
         request,
@@ -105,6 +107,69 @@ function harness(overrides?: {
 }
 
 describe("Hermes content operations", () => {
+  it("stages a sent image again from the copy its row names, under the path Hermes stages it at now", async () => {
+    const h = harness({
+      artifactReaderResult: {
+        bytes: Uint8Array.of(1, 2, 3),
+        mimeType: "image/png",
+      },
+      request(method) {
+        if (method === "image.attach_bytes")
+          return {
+            attached: true,
+            path: "/srv/private/cache/images/upload_2.png",
+            mime: "image/png",
+          }
+      },
+    })
+    // Hermes names the copy it commits by the digest of its bytes.
+    const folder =
+      "/srv/private/cache/documents/native-inputs/039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81"
+    const committed = { path: `${folder}/upload_1.png`, mime: "image/png" }
+    const elsewhere = {
+      path: `/srv/private/cache/documents/native-inputs/${"0".repeat(64)}/upload_1.png`,
+      mime: "image/png",
+    }
+
+    await expect(
+      h.operations.restage(
+        { agentId: "research", providerSessionId: "session-public-1" },
+        [committed, elsewhere]
+      )
+    ).resolves.toEqual([
+      {
+        image: {
+          path: "/srv/private/cache/images/upload_2.png",
+          mime: "image/png",
+        },
+        // The same bytes admitted again land in the same digest's folder.
+        committed: `${folder}/upload_2.png`,
+      },
+      {
+        image: {
+          path: "/srv/private/cache/images/upload_2.png",
+          mime: "image/png",
+        },
+      },
+    ])
+    expect(h.readArtifact).toHaveBeenCalledWith(
+      expect.objectContaining({ providerSessionId: "session-public-1" }),
+      committed.path,
+      expect.any(Number),
+      expect.any(Number)
+    )
+    expect(h.request).toHaveBeenCalledWith(
+      "image.attach_bytes",
+      {
+        session_id: "session-public-1",
+        profile: "research",
+        content_base64: "data:image/png;base64,AQID",
+        filename: "upload_1.png",
+      },
+      65_536
+    )
+  })
+
   it("stages validated image and file content for the owned attached Session without returning native references", async () => {
     const h = harness({
       request(method) {
@@ -145,7 +210,8 @@ describe("Hermes content operations", () => {
       1,
       "image.attach_bytes",
       {
-        session_id: "live-private-1",
+        session_id: "session-public-1",
+        profile: "research",
         content_base64: png,
         filename: "image.png",
       },
@@ -155,7 +221,8 @@ describe("Hermes content operations", () => {
       2,
       "file.attach",
       {
-        session_id: "live-private-1",
+        session_id: "session-public-1",
+        profile: "research",
         data_url: text,
         name: "notes.txt",
       },
@@ -163,13 +230,49 @@ describe("Hermes content operations", () => {
     )
   })
 
-  it("detaches already-staged native images when a later attachment is rejected", async () => {
+  // Hermes' gateway attaches no image to a Session by itself: a stage leaves
+  // its images for the Session's next send, which carries them by path.
+  it("leaves a whole stage's images for the Session's next send, and takes them back once cleaned up unsent", async () => {
     const h = harness({
       request(method) {
         if (method === "image.attach_bytes")
-          return { attached: true, path: "/private/a.png" }
+          return { attached: true, path: "/private/a.png", mime: "image/png" }
+        if (method === "file.attach")
+          return { attached: true, ref_text: "@file:notes.txt" }
+      },
+    })
+    const session = {
+      agentId: "research",
+      providerSessionId: "session-public-1",
+    }
+
+    const sent = await h.operations.stage("research", "session-public-1", [
+      { type: "image", dataUrl: png },
+    ])
+    expect(h.images.take(session)).toEqual([
+      { path: "/private/a.png", mime: "image/png" },
+    ])
+    expect(h.images.take(session)).toEqual([])
+    await sent.cleanup()
+
+    const unsent = await h.operations.stage("research", "session-public-1", [
+      { type: "image", dataUrl: png },
+    ])
+    await unsent.cleanup()
+    expect(h.images.take(session)).toEqual([])
+    expect(h.request).not.toHaveBeenCalledWith(
+      "image.detach",
+      expect.anything(),
+      expect.anything()
+    )
+  })
+
+  it("leaves no image for the Session's next send when a later attachment is rejected", async () => {
+    const h = harness({
+      request(method) {
+        if (method === "image.attach_bytes")
+          return { attached: true, path: "/private/a.png", mime: "image/png" }
         if (method === "file.attach") return { attached: false }
-        if (method === "image.detach") return { detached: true }
       },
     })
 
@@ -179,99 +282,12 @@ describe("Hermes content operations", () => {
         { type: "file", dataUrl: text, mimeType: "text/plain" },
       ])
     ).rejects.toBeInstanceOf(HermesContentUnavailableError)
-    expect(h.request).toHaveBeenLastCalledWith(
-      "image.detach",
-      {
-        session_id: "live-private-1",
-        path: "/private/a.png",
-      },
-      65_536
-    )
-  })
-
-  it("retains only a retryable cleanup handle when image rollback fails", async () => {
-    let detachFails = true
-    const h = harness({
-      request(method) {
-        if (method === "image.attach_bytes")
-          return { attached: true, path: "/private/a.png" }
-        if (method === "file.attach") return { attached: false }
-        if (method === "image.detach") {
-          if (detachFails) throw new Error("native /private/a.png failure body")
-          return { detached: true }
-        }
-      },
-    })
-    let failure: unknown
-    try {
-      await h.operations.stage("research", "session-public-1", [
-        { type: "image", dataUrl: png },
-        { type: "file", dataUrl: text, mimeType: "text/plain" },
-      ])
-    } catch (error) {
-      failure = error
-    }
-    expect(failure).toBeInstanceOf(HermesContentCleanupRequiredError)
-    expect(JSON.stringify(failure)).not.toContain("/private")
-    await expect(
-      h.operations.stage("research", "session-public-1", [])
-    ).rejects.toBeInstanceOf(HermesContentCleanupRequiredError)
-    detachFails = false
-    await (failure as HermesContentCleanupRequiredError).retry()
-    await expect(
-      h.operations.stage("research", "session-public-1", [])
-    ).resolves.toMatchObject({ public: [] })
-  })
-
-  it("requires an exact native detach acknowledgement before releasing cleanup fencing", async () => {
-    for (const detachResult of [
-      undefined,
-      {},
-      { detached: false },
-      { detached: true, path: "/private/a.png" },
-    ]) {
-      const h = harness({
-        request(method) {
-          if (method === "image.attach_bytes")
-            return { attached: true, path: "/private/a.png" }
-          if (method === "file.attach") return { attached: false }
-          if (method === "image.detach") return detachResult
-        },
+    expect(
+      h.images.take({
+        agentId: "research",
+        providerSessionId: "session-public-1",
       })
-      await expect(
-        h.operations.stage("research", "session-public-1", [
-          { type: "image", dataUrl: png },
-          { type: "file", dataUrl: text, mimeType: "text/plain" },
-        ])
-      ).rejects.toBeInstanceOf(HermesContentCleanupRequiredError)
-      await expect(
-        h.operations.stage("research", "session-public-1", [])
-      ).rejects.toBeInstanceOf(HermesContentCleanupRequiredError)
-    }
-
-    let detached = false
-    const h = harness({
-      request(method) {
-        if (method === "image.attach_bytes")
-          return { attached: true, path: "/private/a.png" }
-        if (method === "file.attach") return { attached: false }
-        if (method === "image.detach") return { detached }
-      },
-    })
-    let failure: unknown
-    try {
-      await h.operations.stage("research", "session-public-1", [
-        { type: "image", dataUrl: png },
-        { type: "file", dataUrl: text, mimeType: "text/plain" },
-      ])
-    } catch (error) {
-      failure = error
-    }
-    detached = true
-    await (failure as HermesContentCleanupRequiredError).retry()
-    await expect(
-      h.operations.stage("research", "session-public-1", [])
-    ).resolves.toMatchObject({ public: [] })
+    ).toEqual([])
   })
 
   it("reports each operation's availability and unavailable transport reasons", async () => {
@@ -382,7 +398,7 @@ describe("Hermes content operations", () => {
       null,
       "private session",
       { ...scope, resumed: "true" },
-      { ...scope, liveSessionId: "x".repeat(4_097) },
+      { ...scope, providerSessionId: "another-session" },
     ]) {
       const h = harness({ authoritySession })
       await expect(

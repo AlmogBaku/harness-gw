@@ -1,11 +1,16 @@
-# Hermes dashboard API references
+# Hermes API references
 
-The server-side `HermesDashboardClient` follows the Hermes dashboard HTTP
-contract audited at NousResearch/hermes-agent commit
+The adapter follows the Hermes gateway's session wire (`hermes gateway run`
+with its Webapp listener, the `gateway.ready` frame's `session_authority`)
+for Sessions, turns, questions and helpers, and the Hermes HTTP routes for
+lists, history, rename, archive, delete, files and audio. It was written
+against Hermes v0.23.6, whose gateway its test fake copies. The references
+below are the audited contract the vendored client and the HTTP client were
+taken from, at NousResearch/hermes-agent commit
 [`47685348eaca9d673719003b9e03a71becfa6423`](https://github.com/NousResearch/hermes-agent/tree/47685348eaca9d673719003b9e03a71becfa6423).
 AOS's separately tested compatibility revision remains
 [`b29b352c9eeec261fc17b09bd5402b5a8a0c4a8b`](https://github.com/NousResearch/hermes-agent/tree/b29b352c9eeec261fc17b09bd5402b5a8a0c4a8b)
-(`v2026.9.7`).
+(`v2026.9.7`). These pins have not been re-audited for the gateway wire.
 
 Contract references:
 
@@ -27,5 +32,7 @@ package at the pinned commit; see
 per-file hashes and the sync recipe. Runtime validation, provider-to-AOS
 projection, bounded decoding, redaction, uncertain-send handling, and
 authoritative reconciliation remain in the adapter and content modules. AOS
-authenticates the socket with a `?token=` query parameter on the dial and uses no
+dials `/api/ws` with the token as a `?token=` query parameter, which the
+gateway accepts only when its sign-in gate is on (see
+[`docs/runtimes/hermes.md`](../../../docs/runtimes/hermes.md)), and uses no
 WebSocket ticket subprotocol.

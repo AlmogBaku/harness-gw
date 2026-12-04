@@ -25,6 +25,10 @@ export type HermesNativeEvent = {
   session_id: string
   seq?: number
   payload?: unknown
+  /** The admission (one sent prompt) whose execution the frame belongs to. */
+  admission_id?: string
+  /** The execution Hermes ran the frame in, which Stop and steer present. */
+  execution_generation?: number
 }
 
 /** One page of the frames Hermes' own ring still retains. */
@@ -54,11 +58,17 @@ export function nativeEvent(value: unknown): HermesNativeEvent | undefined {
       event.seq < 0)
   )
     return undefined
+  const admission = stableNativeId(event.admission_id)
+  const generation = event.execution_generation
   return {
     type: event.type,
     session_id: event.session_id,
     ...(typeof event.seq === "number" ? { seq: event.seq } : {}),
     ...(event.payload !== undefined ? { payload: event.payload } : {}),
+    ...(admission ? { admission_id: admission } : {}),
+    ...(Number.isSafeInteger(generation) && (generation as number) >= 0
+      ? { execution_generation: generation as number }
+      : {}),
   }
 }
 
@@ -152,33 +162,6 @@ export function usageCost(value: unknown): Cost | undefined {
   return typeof amount === "number" && Number.isFinite(amount) && amount >= 0
     ? { amount, currency: "USD" }
     : undefined
-}
-
-/**
- * The row a turn's user message was committed under, from the
- * `persisted_turn` receipt on `message.complete`. Hermes marks a receipt
- * `complete` only when every row the turn appended was committed, in order,
- * with one user row opening them and the final assistant row closing them, and
- * with no compaction or redirect in between. Any other receipt proves nothing.
- */
-export function persistedTurnRows(value: unknown): number | undefined {
-  if (!isRecord(value) || value.complete !== true) return undefined
-  const rows = value.row_ids
-  if (
-    !Array.isArray(rows) ||
-    rows.length < 2 ||
-    !rows.every(
-      (row, index): row is number =>
-        typeof row === "number" &&
-        Number.isSafeInteger(row) &&
-        row > 0 &&
-        (index === 0 || row > (rows[index - 1] as number))
-    ) ||
-    value.user_row_id !== rows[0] ||
-    value.final_assistant_row_id !== rows.at(-1)
-  )
-    return undefined
-  return rows[0]!
 }
 
 /** Hermes reports a span in seconds; AOS carries whole milliseconds. */

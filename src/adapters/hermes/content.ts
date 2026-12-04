@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto"
+
 import {
   MAX_RECORDING_BYTES,
   MAX_SPEECH_BYTES,
@@ -11,7 +13,7 @@ import {
 import { artifactFileId } from "../../../protocol/node"
 import { MAX_ARTIFACT_BYTES } from "../../core/artifact-path"
 
-import { isRecord, utf8BytesWithin } from "./native"
+import { isRecord, sessionKey, sessionParams, utf8BytesWithin } from "./native"
 import {
   hermesAttachedImageArtifact,
   type HermesMediaArtifact,
@@ -43,10 +45,82 @@ const FILE_REFERENCE = /^@file:(?:`[^`\r\n]+`|"[^"\r\n]+"|'[^'\r\n]+'|[^\s]+)$/u
 
 export type HermesContentSession = {
   agentId: string
+  /** The stored id Hermes' gateway addresses the Session by. */
   providerSessionId: string
-  /** Server-only identifier for a currently resumed native Session. */
-  liveSessionId: string
   resumed: boolean
+}
+
+/** An image Hermes stored for a Session, which a send carries as it names it. */
+export type HermesImageAttachment = { path: string; mime: string }
+
+/**
+ * An image staged again for a resend, and the copy Hermes will commit it as
+ * at admission, which the resent row will name, where that can be known.
+ */
+export type HermesRestagedImage = {
+  image: HermesImageAttachment
+  committed?: string
+}
+
+/** A SHA-256 digest as Hermes names a committed copy's folder by it. */
+const SHA256_FOLDER = /^[0-9a-f]{64}$/u
+
+/**
+ * Where Hermes will commit `bytes`, staged at `staged`, as it admits them:
+ * `<native-inputs>/<sha256>/<staged name>` (`gateway/session_ingress_media.py`
+ * `_capture_file`). The native-inputs folder is the one the row the bytes were
+ * read from names, and only a row naming such a copy of these very bytes says
+ * where it is; otherwise nothing is known.
+ */
+function committedCopy(stored: string, bytes: Uint8Array, staged: string) {
+  const folder = stored.slice(0, stored.lastIndexOf("/"))
+  const digest = folder.slice(folder.lastIndexOf("/") + 1)
+  const name = staged.slice(staged.lastIndexOf("/") + 1)
+  if (!SHA256_FOLDER.test(digest) || !name) return undefined
+  const actual = createHash("sha256").update(bytes).digest("hex")
+  return actual === digest ? `${folder}/${name}` : undefined
+}
+
+/**
+ * The images staged for each Session and not sent yet. Hermes' gateway
+ * attaches nothing to a Session implicitly: `image.attach_bytes` only stores
+ * an image, and a `prompt.submit` carries it in its `attachments`. The
+ * Session's next send that carries a stage takes them all; a stage cleaned up
+ * unsent takes back its own, so they never ride along with a later prompt.
+ */
+export class HermesStagedImages {
+  readonly #sessions = new Map<string, HermesImageAttachment[]>()
+
+  add(
+    scope: { agentId: string; providerSessionId: string },
+    images: readonly HermesImageAttachment[]
+  ) {
+    if (images.length === 0) return
+    const key = sessionKey(scope)
+    this.#sessions.set(key, [...(this.#sessions.get(key) ?? []), ...images])
+  }
+
+  take(scope: {
+    agentId: string
+    providerSessionId: string
+  }): readonly HermesImageAttachment[] {
+    const key = sessionKey(scope)
+    const images = this.#sessions.get(key) ?? []
+    this.#sessions.delete(key)
+    return images
+  }
+
+  drop(
+    scope: { agentId: string; providerSessionId: string },
+    images: readonly HermesImageAttachment[]
+  ) {
+    const key = sessionKey(scope)
+    const kept = (this.#sessions.get(key) ?? []).filter(
+      (image) => !images.includes(image)
+    )
+    if (kept.length > 0) this.#sessions.set(key, kept)
+    else this.#sessions.delete(key)
+  }
 }
 
 export type HermesAudioScope = { agentId: string }
@@ -148,14 +222,6 @@ export class HermesContentUnreadableError extends Error {
   }
 }
 
-/** Server-only retry handle; it intentionally exposes no native identifiers. */
-export class HermesContentCleanupRequiredError extends HermesContentUnavailableError {
-  constructor(readonly retry: () => Promise<void>) {
-    super()
-    this.name = "HermesContentCleanupRequiredError"
-  }
-}
-
 function hasOnlyKeys(value: NativeRecord, allowed: readonly string[]) {
   return Object.keys(value).every((key) => allowed.includes(key))
 }
@@ -221,14 +287,6 @@ function safeRecordingMime(value: unknown) {
   const parsed = parseRecordingMime(value)
   if (!parsed) return undefined
   return parsed.codec ? `${parsed.type};codecs=${parsed.codec}` : parsed.type
-}
-
-function exactDetachResult(value: unknown) {
-  return (
-    isRecord(value) &&
-    Object.keys(value).length === 1 &&
-    value.detached === true
-  )
 }
 
 function parseDataUrl(value: unknown, maxBytes: number) {
@@ -372,7 +430,10 @@ function audioReadiness(value: unknown, kind: "stt" | "tts"): AudioReadiness {
 export function createHermesContentOperations(input: {
   authority: HermesContentAuthority
   transport: HermesContentTransport
+  /** Where a stage leaves its images for the Session's next send. */
+  images?: HermesStagedImages
 }) {
+  const stagedImages = input.images ?? new HermesStagedImages()
   const requireScope = async (agentId: string, providerSessionId: string) => {
     let scope: unknown
     try {
@@ -380,26 +441,17 @@ export function createHermesContentOperations(input: {
     } catch {
       throw new HermesContentScopeError()
     }
-    const liveSessionId = isRecord(scope)
-      ? boundedText(scope.liveSessionId, 4_096)
-      : undefined
     if (
       !isRecord(scope) ||
       scope.agentId !== agentId ||
       scope.providerSessionId !== providerSessionId ||
-      !liveSessionId ||
       typeof scope.resumed !== "boolean"
     )
       throw new HermesContentScopeError()
     if (!scope.resumed) throw new HermesContentUnavailableError()
-    return {
-      agentId,
-      providerSessionId,
-      liveSessionId,
-      resumed: scope.resumed,
-    }
+    return { agentId, providerSessionId, resumed: scope.resumed }
   }
-  // A lost answer is unavailable, the attach writes' too: what they queue
+  // A lost answer is unavailable, the attach writes' too: what they store
   // waits for a prompt not yet sent, so no turn started.
   const nativeRequest = async (
     method: string,
@@ -411,24 +463,6 @@ export function createHermesContentOperations(input: {
     } catch {
       throw new HermesContentUnavailableError()
     }
-  }
-  const pendingCleanups = new Map<string, Map<string, () => Promise<void>>>()
-  const pendingCleanup = (agentId: string, sessionId: string) =>
-    pendingCleanups.get(agentId)?.get(sessionId)
-  const rememberCleanup = (
-    agentId: string,
-    sessionId: string,
-    cleanup: () => Promise<void>
-  ) => {
-    const sessions = pendingCleanups.get(agentId) ?? new Map()
-    sessions.set(sessionId, cleanup)
-    pendingCleanups.set(agentId, sessions)
-  }
-  const clearCleanup = (agentId: string, sessionId: string) => {
-    const sessions = pendingCleanups.get(agentId)
-    if (!sessions) return
-    sessions.delete(sessionId)
-    if (sessions.size === 0) pendingCleanups.delete(agentId)
   }
   const prepareAttachments = (attachments: unknown): PreparedAttachment[] => {
     if (!Array.isArray(attachments) || attachments.length > MAX_ATTACHMENTS)
@@ -545,95 +579,127 @@ export function createHermesContentOperations(input: {
     ) {
       const prepared = prepareAttachments(attachments)
       const scope = await requireScope(agentId, sessionId)
-      const queuedCleanup = pendingCleanup(agentId, sessionId)
-      if (queuedCleanup)
-        throw new HermesContentCleanupRequiredError(queuedCleanup)
-      const images: string[] = []
+      const images: HermesImageAttachment[] = []
       const artifactIds: (string | undefined)[] = []
       const references: string[] = []
       const publicAttachments: HermesPublicAttachment[] = []
-      const cleanup = async () => {
-        const results = await Promise.allSettled(
-          images.map((path) =>
-            nativeRequest("image.detach", {
-              session_id: scope.liveSessionId,
-              path,
-            }).then((result) => {
-              if (!exactDetachResult(result))
-                throw new HermesContentUnavailableError()
-            })
-          )
-        )
-        if (results.some((result) => result.status === "rejected")) {
-          rememberCleanup(agentId, sessionId, cleanup)
-          throw new HermesContentUnavailableError()
-        }
-        clearCleanup(agentId, sessionId)
-      }
-      try {
-        for (const attachment of prepared) {
-          if (attachment.type === "image") {
-            const result = await nativeRequest("image.attach_bytes", {
-              session_id: scope.liveSessionId,
-              content_base64: attachment.dataUrl,
-              filename: attachment.filename ?? "image.png",
-            })
-            if (
-              !isRecord(result) ||
-              result.attached !== true ||
-              !privateNativePath(result.path)
-            )
-              throw new HermesContentUnavailableError()
-            images.push(String(result.path))
-            const artifact = hermesAttachedImageArtifact(String(result.path))
-            if (artifact) input.authority.publishArtifact?.(scope, artifact)
-            artifactIds.push(artifact?.descriptor.id)
-            publicAttachments.push({
-              type: "image",
-              dataUrl: attachment.dataUrl,
-              ...(attachment.filename ? { filename: attachment.filename } : {}),
-            })
-            continue
-          }
-          const result = await nativeRequest("file.attach", {
-            session_id: scope.liveSessionId,
-            data_url: attachment.dataUrl,
-            name: attachment.filename ?? "attachment",
+      // What Hermes stored stays stored and is carried by no send: only a
+      // whole stage leaves its images for the Session's next one.
+      for (const attachment of prepared) {
+        if (attachment.type === "image") {
+          const result = await nativeRequest("image.attach_bytes", {
+            content_base64: attachment.dataUrl,
+            filename: attachment.filename ?? "image.png",
+            ...sessionParams(scope),
           })
-          if (
-            !isRecord(result) ||
-            result.attached !== true ||
-            typeof result.ref_text !== "string" ||
-            !FILE_REFERENCE.test(result.ref_text)
-          )
+          const path = isRecord(result)
+            ? privateNativePath(result.path)
+            : undefined
+          if (!isRecord(result) || result.attached !== true || !path)
             throw new HermesContentUnavailableError()
-          references.push(result.ref_text)
-          artifactIds.push(undefined)
+          const mime = safeMimeType(result.mime)
+          images.push({
+            path,
+            mime: mime && IMAGE_MIME.has(mime) ? mime : attachment.mimeType,
+          })
+          const artifact = hermesAttachedImageArtifact(path)
+          if (artifact) input.authority.publishArtifact?.(scope, artifact)
+          artifactIds.push(artifact?.descriptor.id)
           publicAttachments.push({
-            type: "file",
-            mimeType: attachment.mimeType,
+            type: "image",
+            dataUrl: attachment.dataUrl,
             ...(attachment.filename ? { filename: attachment.filename } : {}),
           })
+          continue
         }
-      } catch (error) {
-        if (images.length)
-          try {
-            await cleanup()
-          } catch {
-            throw new HermesContentCleanupRequiredError(cleanup)
-          }
-        throw error instanceof HermesContentCleanupRequiredError
-          ? error
-          : new HermesContentUnavailableError()
+        const result = await nativeRequest("file.attach", {
+          data_url: attachment.dataUrl,
+          name: attachment.filename ?? "attachment",
+          ...sessionParams(scope),
+        })
+        if (
+          !isRecord(result) ||
+          result.attached !== true ||
+          typeof result.ref_text !== "string" ||
+          !FILE_REFERENCE.test(result.ref_text)
+        )
+          throw new HermesContentUnavailableError()
+        references.push(result.ref_text)
+        artifactIds.push(undefined)
+        publicAttachments.push({
+          type: "file",
+          mimeType: attachment.mimeType,
+          ...(attachment.filename ? { filename: attachment.filename } : {}),
+        })
       }
+      stagedImages.add(scope, images)
       return {
         public: publicAttachments,
         appendTo(text: string) {
           return [text.trim(), ...references].filter(Boolean).join("\n")
         },
         artifactIds: () => artifactIds,
-        cleanup,
+        async cleanup() {
+          stagedImages.drop(scope, images)
+        },
       }
+    },
+    /**
+     * Stages again, as a send stages them, the images a sent row names, for a
+     * resend: each is read from the file the row names and attached afresh,
+     * since Hermes takes a prompt's images only from its image cache
+     * (`gateway/session_ingress_media.py` `admit_attachments`). One that
+     * cannot be read or attached fails the whole resend before it is written.
+     */
+    async restage(
+      scope: { agentId: string; providerSessionId: string },
+      images: readonly HermesImageAttachment[]
+    ): Promise<HermesRestagedImage[]> {
+      const { readArtifact } = input.transport
+      if (!readArtifact) throw new HermesContentUnavailableError()
+      const session = { ...scope, resumed: true }
+      const staged: HermesRestagedImage[] = []
+      for (const image of images) {
+        let read: unknown
+        try {
+          read = await readArtifact(
+            session,
+            image.path,
+            MAX_IMAGE_BYTES,
+            MAX_ARTIFACT_BYTES
+          )
+        } catch {
+          throw new HermesContentUnavailableError()
+        }
+        const mime = isRecord(read) ? safeMimeType(read.mimeType) : undefined
+        if (
+          !isRecord(read) ||
+          !(read.bytes instanceof Uint8Array) ||
+          read.bytes.length === 0 ||
+          read.bytes.length > MAX_IMAGE_BYTES
+        )
+          throw new HermesContentUnavailableError()
+        const type = mime && IMAGE_MIME.has(mime) ? mime : image.mime
+        const result = await nativeRequest("image.attach_bytes", {
+          content_base64: `data:${type};base64,${Buffer.from(read.bytes).toString("base64")}`,
+          filename: image.path.split("/").at(-1) || "image.png",
+          ...sessionParams(scope),
+        })
+        const path = isRecord(result)
+          ? privateNativePath(result.path)
+          : undefined
+        if (!isRecord(result) || result.attached !== true || !path)
+          throw new HermesContentUnavailableError()
+        const attached = safeMimeType(result.mime)
+        staged.push({
+          image: {
+            path,
+            mime: attached && IMAGE_MIME.has(attached) ? attached : type,
+          },
+          committed: committedCopy(image.path, read.bytes, path),
+        })
+      }
+      return staged
     },
     async artifact(agentId: string, sessionId: string, artifactId: string) {
       const scope = await requireScope(agentId, sessionId)
