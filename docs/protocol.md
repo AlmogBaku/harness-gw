@@ -185,7 +185,7 @@ The `initialize` response's `_meta.hgw` (`HgwInitializeMetaSchema`):
 
 ```json
 {
-  "version": 3,
+  "version": "1.0.0",
   "role": "operator | guest",
   "extensions": {
     "steer": true,
