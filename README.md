@@ -64,7 +64,7 @@ You need a running harness. Hermes is the primary one; see
    docker run --rm \
      -v "$PWD/config.yaml:/run/harness-gw/config.yaml:ro" \
      -v "$PWD/hermes-token:/run/secrets/hermes-token:ro" \
-     ghcr.io/almogbaku/harness-gw:0.20.0 \
+     ghcr.io/almogbaku/harness-gw:1 \
      config check --config /run/harness-gw/config.yaml
    ```
 
@@ -74,7 +74,7 @@ You need a running harness. Hermes is the primary one; see
    docker run --rm -p 127.0.0.1:4100:4100 \
      -v "$PWD/config.yaml:/run/harness-gw/config.yaml:ro" \
      -v "$PWD/hermes-token:/run/secrets/hermes-token:ro" \
-     ghcr.io/almogbaku/harness-gw:0.20.0 \
+     ghcr.io/almogbaku/harness-gw:1 \
      serve --config /run/harness-gw/config.yaml
    ```
 
@@ -122,12 +122,13 @@ The package has three entry points:
 | Import                     | What it holds                                                                                                                                                                                                                            |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@harness-gw/sdk`          | The ACP connection with reconnect and backoff, the workspace client (Agents, Sessions, read state, activity), approvals, questions, and `HgwRemoteClient` for the HTTP routes                                                            |
-| `@harness-gw/sdk/protocol` | The wire alone: `_hgw/*` method names, the `_meta.hgw` zod schemas and their types, route paths and `HGW_EXTENSION_VERSION`. It loads without the client                                                                                 |
+| `@harness-gw/sdk/protocol` | The wire alone: `_hgw/*` method names, the `_meta.hgw` zod schemas and their types, route paths and `HGW_VERSION`. It loads without the client                                                                                           |
 | `@harness-gw/sdk/node`     | Server-only: `mcpAppStableOriginKey` and `artifactFileId`, the ids an MCP server derives as the gateway does, and `canonicalUrl`, a URL's WHATWG serialization with no trailing slash, the form the key hashes. It needs Node's `crypto` |
 
-The client checks the gateway's extension version during `initialize`. On a
-mismatch it fails `initialized` with both versions named and stops instead of
-reconnecting.
+The client checks the gateway's version during `initialize`. It connects when
+the major matches its own, whatever the minor and patch. On another major it
+fails `initialized` with both versions named and stops instead of
+reconnecting. A breaking wire change raises the major, an addition the minor.
 
 ## CLI
 
@@ -174,7 +175,22 @@ bun run build       # the SDK's dist/
 | `lifecycle/` | Clock, deadline, retry and logging primitives the gateway and the SDK share                                                |
 | `examples/`  | A configuration per harness                                                                                                |
 
-A `v*` tag matching `package.json`'s version runs `release.yml`. After the
-protected `release` environment is approved, it publishes `@harness-gw/sdk` to
-npm with provenance and pushes a multi-arch image to GHCR with a build
-attestation.
+Releases are cut by release-please (`release-please.yml`). It keeps a release
+pull request open that raises `package.json`'s version and `CHANGELOG.md` from
+the Conventional Commits merged since the last release (it starts once `v1.0.0`,
+the first release, is tagged by hand). Merging it tags
+`v<version>` and starts `release.yml` on that tag. After the protected
+`release` environment is approved, `release.yml` publishes `@harness-gw/sdk` to
+npm with provenance and pushes a multi-arch image to GHCR, tagged with the
+version and its major, with a build attestation. Commit messages are therefore
+checked: `bun install` turns on a `commit-msg` hook, and CI checks every commit
+a pull request adds (`AGENTS.md`, Commits and releases).
+
+The version's major is a promise about the wire (`docs/protocol.md`, Version).
+A client connects only to a gateway of its own major, so a release that a
+client built on the previous release cannot use raises the major: a changed
+or removed method, field or event, and any breaking change to `@harness-gw/sdk`.
+A release that only adds something a client may ignore raises the minor, and
+one that changes nothing on the wire raises the patch. Deploy a new major
+together with clients built on it: the gateway refuses every client of
+another major.

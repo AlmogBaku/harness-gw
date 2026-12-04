@@ -1,6 +1,6 @@
 {
   "name": "@harness-gw/sdk",
-  "version": "0.20.0",
+  "version": "1.0.0",
   "description": "A gateway that puts Hermes, OpenClaw, and OpenCode behind one ACP WebSocket, and the browser client and protocol SDK for it.",
   "license": "Apache-2.0",
   "type": "module",
@@ -39,7 +39,9 @@
     "test:gate": "vitest run --project gate",
     "test:bun": "bun test ./src/cli.bun-spec.ts ./src/server.bun-spec.ts ./src/shutdown.bun-spec.ts",
     "test:watch": "vitest --project !gate",
-    "build": "rm -rf dist && bun build client/index.ts protocol/sdk.ts --root . --outdir dist --splitting --format esm --target browser --packages external --chunk-naming 'chunks/[name].[ext]' && bun build protocol/node.ts --root . --outdir dist --format esm --target node --packages external && tsc -p tsconfig.build.json && bun scripts/declaration-extensions.mjs dist"
+    "build": "rm -rf dist && bun build client/index.ts protocol/sdk.ts --root . --outdir dist --splitting --format esm --target browser --packages external --chunk-naming 'chunks/[name].[ext]' && bun build protocol/node.ts --root . --outdir dist --format esm --target node --packages external && tsc -p tsconfig.build.json && bun scripts/declaration-extensions.mjs dist",
+    "prepare": "git config core.hooksPath .githooks || true",
+    "commitlint": "commitlint"
   },
   "dependencies": {
     "cockatiel": "4.0.0",
@@ -54,6 +56,8 @@
   "devDependencies": {
     "@agentclientprotocol/sdk": "2.7.0",
     "@block65/webcrypto-web-push": "^2.0.0",
+    "@commitlint/cli": "21.2.4",
+    "@commitlint/config-conventional": "21.2.4",
     "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/core": "2.4.0",
     "@modelcontextprotocol/server": "2.4.0",

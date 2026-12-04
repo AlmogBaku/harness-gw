@@ -68,7 +68,7 @@ const pushText = (max: number) => z.string().min(1).max(max)
 
 /**
  * The encrypted payload a device receives. `v` versions it on its own, apart
- * from the ACP extension version; `requestMore` counts the questions asked
+ * from the ACP wire version; `requestMore` counts the questions asked
  * after the one `requestText` previews.
  */
 export const PushMessageSchema = z.strictObject({

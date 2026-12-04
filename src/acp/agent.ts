@@ -21,7 +21,7 @@ import { SessionCreateResponseSchema } from "../../protocol"
 import {
   ACP_PROTOCOL_VERSION,
   HGW_ACP_AGENTS_PATH,
-  HGW_EXTENSION_VERSION,
+  HGW_VERSION,
   HGW_METHODS,
   HGW_META_KEY,
   HgwFocusRequestSchema,
@@ -614,7 +614,7 @@ export const createHgwAcpAgent = ((context: AcpConnectionContext): AgentApp => {
       authMethods: authentication ? [...authentication.authMethods] : [],
       _meta: {
         [HGW_META_KEY]: {
-          version: HGW_EXTENSION_VERSION,
+          version: HGW_VERSION,
           role,
           extensions,
         },

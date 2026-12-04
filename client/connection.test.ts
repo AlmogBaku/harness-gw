@@ -11,7 +11,8 @@ import { z } from "zod"
 
 import {
   HGW_AUTH_METHOD_INVITE,
-  HGW_EXTENSION_VERSION,
+  HGW_VERSION,
+  hgwMajor,
   HGW_JSONRPC_ERRORS,
   HGW_METHODS,
   HGW_META_KEY,
@@ -49,6 +50,14 @@ const FORKED_ID = "session-forked"
 const CHILD_ID = "child-1"
 const AGENT_ID = "agent-1"
 const UPDATED_AT = "2026-09-19T10:00:00.000Z"
+/** This client's own major version. */
+function clientMajor(): number {
+  const major = hgwMajor(HGW_VERSION)
+  if (major === undefined)
+    throw new Error(`HGW_VERSION ${HGW_VERSION} is not a version`)
+  return major
+}
+
 const CLIENT_INFO = { name: "aos-ui", version: "1.2.3" }
 
 function sessionInfoMeta() {
@@ -135,8 +144,8 @@ function createGatewayAgent(
     slowResume?: boolean
     /** The JSON-RPC code an Agent update is refused with. */
     refuseAgentUpdate?: number
-    /** The hgw extension version `initialize` announces. */
-    version?: number
+    /** What `initialize` announces as `_meta.hgw.version`. */
+    version?: unknown
     /** Never answers `_hgw/session/focus`, as a reply held behind a replay. */
     holdFocus?: boolean
     /** The entries `_hgw/agents/list` answers with. */
@@ -195,7 +204,7 @@ function createGatewayAgent(
         },
         _meta: {
           [HGW_META_KEY]: {
-            version: options.version ?? HGW_EXTENSION_VERSION,
+            version: "version" in options ? options.version : HGW_VERSION,
             role: "operator",
             extensions: {
               steer: true,
@@ -711,7 +720,7 @@ describe("ACP connection", () => {
     const connection = connectInProcess(gateway)
 
     await expect(connection.initialized).resolves.toEqual({
-      version: 4,
+      version: HGW_VERSION,
       role: "operator",
       extensions: expect.objectContaining({ readState: true, focus: true }),
     })
@@ -728,9 +737,55 @@ describe("ACP connection", () => {
     expect(connection.versionMismatch).toBeUndefined()
   })
 
-  it("ends without reconnecting when the gateway speaks another version, and says which", async () => {
-    // A gateway from before the release this client speaks.
-    const gateway = createGatewayAgent({ version: 1 })
+  it("connects to a gateway of the same major whatever its minor and patch", async () => {
+    const gateway = createGatewayAgent({
+      version: `${clientMajor()}.${Number(HGW_VERSION.split(".")[1]) + 1}.7`,
+    })
+    const connection = createAcpConnection({
+      clientInfo: CLIENT_INFO,
+      url: "ws://gateway.test/api/v1/acp",
+      socketConstructor: pipedSockets(() => gateway.app).WebSocket,
+    })
+    connection.start()
+
+    await connection.initialized
+    await vi.waitFor(() => expect(connection.status).toBe("ready"))
+    expect(connection.versionMismatch).toBeUndefined()
+    connection.close()
+  })
+
+  it.each([
+    ["an integer, as gateways before 1.0.0 sent", 4],
+    ["a pre-release", `${clientMajor()}.0.0-rc.1`],
+    ["two parts", `${clientMajor()}.0`],
+    ["nothing", undefined],
+  ])(
+    "refuses a gateway announcing %s, naming no gateway version",
+    async (_, version) => {
+      const gateway = createGatewayAgent({ version })
+      const connection = createAcpConnection({
+        clientInfo: CLIENT_INFO,
+        url: "ws://gateway.test/api/v1/acp",
+        socketConstructor: pipedSockets(() => gateway.app).WebSocket,
+      })
+      connection.start()
+
+      const refusal = await connection.initialized.catch(
+        (error: Error) => error
+      )
+      expect(refusal).toBeInstanceOf(HgwVersionMismatchError)
+      expect(refusal).toMatchObject({
+        gatewayVersion: undefined,
+        clientVersion: HGW_VERSION,
+      })
+      await vi.waitFor(() => expect(connection.status).toBe("closed"))
+    }
+  )
+
+  it("ends without reconnecting when the gateway speaks another major, and says which", async () => {
+    // A gateway a major after the release this client speaks.
+    const newer = `${clientMajor() + 1}.0.3`
+    const gateway = createGatewayAgent({ version: newer })
     const statuses: string[] = []
     const connection = createAcpConnection({
       clientInfo: CLIENT_INFO,
@@ -743,8 +798,8 @@ describe("ACP connection", () => {
     const refusal = await connection.initialized.catch((error: Error) => error)
     expect(refusal).toBeInstanceOf(HgwVersionMismatchError)
     expect(refusal).toMatchObject({
-      gatewayVersion: 1,
-      clientVersion: HGW_EXTENSION_VERSION,
+      gatewayVersion: newer,
+      clientVersion: HGW_VERSION,
     })
     await vi.waitFor(() => expect(connection.status).toBe("closed"))
     expect(connection.versionMismatch).toBe(refusal)
@@ -771,7 +826,8 @@ describe("ACP connection", () => {
     await connection.initialized
 
     // The gateway is upgraded while the transport is down.
-    gateway = createGatewayAgent({ version: HGW_EXTENSION_VERSION + 1 })
+    const newer = `${clientMajor() + 2}.0.0`
+    gateway = createGatewayAgent({ version: newer })
     pipe.sockets[0]?.drop()
     await clock.advance(250)
     await clock.advance(60_000)
@@ -779,8 +835,8 @@ describe("ACP connection", () => {
     expect(connection.status).toBe("closed")
     expect(mismatchWhenClosed).toEqual([
       expect.objectContaining({
-        gatewayVersion: HGW_EXTENSION_VERSION + 1,
-        clientVersion: HGW_EXTENSION_VERSION,
+        gatewayVersion: newer,
+        clientVersion: HGW_VERSION,
       }),
     ])
     expect(connection.versionMismatch).toBeInstanceOf(HgwVersionMismatchError)

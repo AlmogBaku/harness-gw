@@ -19,10 +19,14 @@ Native runtimes keep their own transports behind the gateway (`src/adapters/`);
 ## Version
 
 `initialize` answers ACP's `protocolVersion: 2` and, in its top-level
-`_meta.hgw.version`, the version of this extension (`HGW_EXTENSION_VERSION`,
-now `4`). A breaking change to anything in this document raises it; an
-addition (a new method, notification, field or extension flag a client may
-ignore) does not.
+`_meta.hgw.version`, the harness-gw release (`HGW_VERSION`), a
+`major.minor.patch` string with no pre-release part. `info.version` carries
+the same string. Only the major decides whether a client and a gateway can talk:
+
+- A breaking change to anything in this document raises the major.
+- An addition raises the minor: a new method, notification, field or
+  extension flag that a client may ignore.
+- The patch is a release that changes nothing here, and never matters.
 
 The SDK client honours that. It reads what the gateway sends it, REST answers
 and `_meta.hgw` alike, dropping any key it does not know wherever it sits and
@@ -31,14 +35,18 @@ later gateway adds a field. An addition is a new optional key and
 nothing else: a value an enum or a literal does not name, or a union variant
 the client does not know, still fails to parse, as a known key of the wrong
 type does. What a client sends is the other way round: the gateway refuses a
-request carrying a key it does not know.
+request carrying a key it does not know. So a client may be newer than the
+gateway it talks to, on the same major: it sends a request field or calls a
+method from a later minor only when the gateway lists that feature in
+`_meta.hgw.extensions`.
 
-A client that speaks another version must refuse the connection rather than
-guess: the SDK client closes without reconnecting, since a retry cannot change
-the gateway's version, and says why with an
-`HgwVersionMismatchError` holding both versions, `gatewayVersion` (undefined
-when the gateway announced no number) and `clientVersion`. A UI compares them to
-tell which side to update:
+A client of another major must refuse the connection rather than guess, as
+must one that finds no `major.minor.patch` version there (a gateway before
+1.0.0 announced an integer). The SDK client closes without reconnecting, since
+a retry cannot change the gateway's version. It says why with an
+`HgwVersionMismatchError` holding both versions: `gatewayVersion` (undefined
+when the gateway announced no `major.minor.patch` version) and
+`clientVersion`. A UI compares their majors to tell which side to update:
 
 - At the first handshake, `initialized` fails with it.
 - At any handshake, a reconnect's too, after `initialized` has resolved, the
@@ -46,7 +54,7 @@ tell which side to update:
 
 No other close sets `versionMismatch`.
 
-The extension version covers the ACP wire only. A Web Push message carries
+The version covers the ACP wire only. A Web Push message carries
 its own `v` (see [Web Push payload](#web-push-payload)), because a service
 worker reads it long after any connection has closed.
 
@@ -177,7 +185,7 @@ The `initialize` response's `_meta.hgw` (`HgwInitializeMetaSchema`):
 
 ```json
 {
-  "version": 3,
+  "version": "1.0.0",
   "role": "operator | guest",
   "extensions": {
     "steer": true,
@@ -1692,7 +1700,7 @@ is JSON matching `PushMessageSchema` (`protocol/push.ts`):
 | `requestText`  | string, 1–200 UTF-16 units             | fresh device, input only      |
 | `requestMore`  | integer ≥ 1                            | with `requestText`, when more |
 
-`v` versions the payload on its own, apart from `HGW_EXTENSION_VERSION`.
+`v` versions the payload on its own, apart from `HGW_VERSION`.
 Version 2 replaced, without compatibility, version 1's one counted message per
 category, which named no Session when it counted several.
 

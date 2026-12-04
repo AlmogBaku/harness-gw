@@ -1,0 +1,55 @@
+name: Release Please
+
+# Keeps a release pull request open that raises package.json's version and
+# CHANGELOG.md from the Conventional Commits merged since the last release
+# (AGENTS.md, "Commits and releases"). Merging it tags v<version>. A tag
+# pushed with this workflow's token starts no other workflow, so this job
+# starts release.yml on the new tag itself; release.yml still waits for the
+# release environment's approval before it publishes.
+# It starts only once v1.0.0, the first release, is tagged (by hand, once):
+# without it release-please finds no earlier release and counts every older
+# commit. Later releases are tagged by release-please itself.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - name: Wait for the first release's tag
+        id: last
+        env:
+          GH_TOKEN: ${{ github.token }}
+          tag: v1.0.0
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$tag is not tagged yet; release-please waits for it."
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        id: release
+        if: steps.last.outputs.tagged == 'true'
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      - name: Start the release on the new tag
+        if: steps.release.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"

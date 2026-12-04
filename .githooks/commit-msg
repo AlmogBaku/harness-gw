@@ -1,0 +1,4 @@
+#!/bin/sh
+# Refuses a commit message release-please cannot read (AGENTS.md).
+# `bun install` points git here (package.json `prepare`).
+exec bunx --no-install commitlint --edit "$1"
