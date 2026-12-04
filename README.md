@@ -64,7 +64,7 @@ You need a running harness. Hermes is the primary one; see
    docker run --rm \
      -v "$PWD/config.yaml:/run/harness-gw/config.yaml:ro" \
      -v "$PWD/hermes-token:/run/secrets/hermes-token:ro" \
-     ghcr.io/almogbaku/harness-gw:1.0.0 \
+     ghcr.io/almogbaku/harness-gw:1 \
      config check --config /run/harness-gw/config.yaml
    ```
 
@@ -74,7 +74,7 @@ You need a running harness. Hermes is the primary one; see
    docker run --rm -p 127.0.0.1:4100:4100 \
      -v "$PWD/config.yaml:/run/harness-gw/config.yaml:ro" \
      -v "$PWD/hermes-token:/run/secrets/hermes-token:ro" \
-     ghcr.io/almogbaku/harness-gw:1.0.0 \
+     ghcr.io/almogbaku/harness-gw:1 \
      serve --config /run/harness-gw/config.yaml
    ```
 
@@ -175,10 +175,15 @@ bun run build       # the SDK's dist/
 | `lifecycle/` | Clock, deadline, retry and logging primitives the gateway and the SDK share                                                |
 | `examples/`  | A configuration per harness                                                                                                |
 
-A `v*` tag matching `package.json`'s version runs `release.yml`. After the
-protected `release` environment is approved, it publishes `@harness-gw/sdk` to
-npm with provenance and pushes a multi-arch image to GHCR with a build
-attestation.
+Releases are cut by release-please (`release-please.yml`). It keeps a release
+pull request open that raises `package.json`'s version and `CHANGELOG.md` from
+the Conventional Commits merged since the last release. Merging it tags
+`v<version>` and starts `release.yml` on that tag. After the protected
+`release` environment is approved, `release.yml` publishes `@harness-gw/sdk` to
+npm with provenance and pushes a multi-arch image to GHCR, tagged with the
+version and its major, with a build attestation. Commit messages are therefore
+checked: `bun install` turns on a `commit-msg` hook, and CI checks every commit
+a pull request adds (`AGENTS.md`, Commits and releases).
 
 The version's major is a promise about the wire (`docs/protocol.md`, Version).
 A client connects only to a gateway of its own major, so a release that a

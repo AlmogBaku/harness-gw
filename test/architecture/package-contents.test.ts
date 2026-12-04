@@ -187,12 +187,14 @@ describe("@harness-gw/sdk package", () => {
     const tsc = spawnSync(
       join(root, "node_modules/.bin/tsc"),
       ["-p", consumer, "--traceResolution"],
-      { encoding: "utf8" }
+      // The resolution trace outgrows spawnSync's 1 MiB default.
+      { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }
     )
     expect(
       tsc.stdout.split("\n").filter((line) => /error TS/u.test(line))
     ).toEqual([])
     expect(unresolvedImports(tsc.stdout, manifest.name)).toEqual([])
+    expect(tsc.error).toBeUndefined()
     expect(tsc.status).toBe(0)
   })
 })
