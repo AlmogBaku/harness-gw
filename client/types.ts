@@ -177,7 +177,11 @@ export interface AcpConnection {
    * nothing: reconnection belongs to the connection alone.
    */
   start(): void
-  /** Resolves with `InitializeResponse._meta.hgw` once the handshake settles. */
+  /**
+   * Resolves with `InitializeResponse._meta.hgw` once the handshake settles.
+   * Rejects if the connection ends first: with `versionMismatch`'s error,
+   * or once it is closed.
+   */
   readonly initialized: Promise<z.infer<typeof HgwInitializeMetaSchema>>
   /**
    * ACP's `InitializeResponse.capabilities` from the latest handshake:

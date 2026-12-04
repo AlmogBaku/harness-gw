@@ -1,20 +1,21 @@
 /**
- * Hermes asks the user through server→client JSON-RPC requests: the backend
- * writes one `clarify` / `approval` frame and parks the agent until the
- * renderer answers that very frame (`tui_gateway/server_requests.py`). The gateway is
- * that renderer, so this module owns exactly one `subscribeRequests` handler and one
- * `request.cancel` subscription, projects a recognized request into the pending
- * request the browser already renders, and answers through the request handle
- * the vendored channel hands it.
+ * Hermes' gateway asks the user on the Session's own stream: a
+ * `clarify.request` or `approval.request` event opens a prompt, every
+ * `session.resume` answer lists the prompts still open in `prompts`, and a
+ * `clarify.settled` or `approval.settled` event ends one, whoever answered it
+ * (`gateway/session_pending_controls.py`). This module owns those events and
+ * listings for every Session the registry binds, projects a prompt into the
+ * pending request the browser already renders, keyed by its Session and its
+ * `prompt_id`, and answers it with `clarify.respond` or `approval.respond` on
+ * the prompt's own execution generation.
  *
- * A request whose method the gateway cannot render is claimed and never answered: the
+ * The prompts Hermes still sends as server→client requests (`sudo`, `secret`,
+ * `vault.*`) are claimed and never answered, as is every other request: the
  * prompt belongs to whichever Hermes renderer raised it, and `-32601` would
- * cancel it — on every reconnect, because `open_requests` are re-delivered. Only
- * a request the gateway can render but cannot use (no bound Session, an unusable
- * payload) is declined, which Hermes treats as "skipped" for a clarify and as
- * "unanswered" for a queue backed approval, so the agent proceeds instead of
- * waiting out its 300 s deadline. Native ids never reach public output; a
- * request reaches the one asked in the words Hermes wrote.
+ * cancel it, on every reconnect, because `open_requests` re-deliver it. A
+ * prompt AOS cannot show is not answered either: the turn is told it waits on
+ * it, as on a held request, until Hermes ends it. A prompt reaches the one
+ * asked in the words Hermes wrote.
  */
 import { createHash } from "node:crypto"
 
@@ -31,8 +32,13 @@ import {
 } from "../../core/events"
 
 import {
+  isFenceRefusal,
+  isSessionGone,
+  isUnattached,
+} from "./attachment-registry"
+import {
   HermesRpcRejectedError,
-  JSON_RPC_METHOD_NOT_FOUND,
+  HermesUnavailableError,
   type HermesLog,
   type ServerRequest,
 } from "./gateway"
@@ -40,9 +46,9 @@ import {
   boundedJsonShape,
   isRecord,
   nativeId,
-  parseJson,
   publicReason,
   sessionKey,
+  sessionParams,
   utf8BytesWithin,
 } from "./native"
 
@@ -58,8 +64,8 @@ export type HermesInteractionScope = {
 }
 
 /**
- * The gateway surface interactions own. Answering is synchronous on the socket
- * that carried the request, so liveness is part of the contract: a write onto a
+ * The gateway surface interactions own. Answering is a call on the socket the
+ * Session is attached to, so liveness is part of the contract: a write onto a
  * dead socket is swallowed and would report an answer Hermes never received.
  */
 export type HermesInteractionTransport = {
@@ -68,12 +74,6 @@ export type HermesInteractionTransport = {
   ): () => void
   subscribeEvents(listener: (event: unknown) => void): () => void
   connected(): boolean
-  /**
-   * Dispatch one ordinary client→server RPC. Answering through `request.answer`
-   * instead of the response frame buys the only acknowledgement Hermes offers:
-   * the frame is fire-and-forget, so an answer another attached client already
-   * settled is dropped without a trace.
-   */
   request(
     method: string,
     params: Readonly<Record<string, unknown>>
@@ -81,17 +81,22 @@ export type HermesInteractionTransport = {
 }
 
 /**
- * The durable-to-live binding surface. `session_id` on a server request is a
- * volatile live Hermes Session id, so only the registry can say which durable
- * Session (and therefore which user) it belongs to.
+ * The binding surface. A frame names its Session by Hermes' id alone, so only
+ * the registry can say which durable Session (and therefore which user) it
+ * belongs to. Every resume answer of a bound Session reaches `reconcile`
+ * before `ensure` resolves.
  */
 export type HermesInteractionAttachments = {
   ensure(
     scope: HermesInteractionScope,
     options?: { refresh?: boolean }
-  ): Promise<{ liveSessionId: string; running: boolean }>
+  ): Promise<{ running: boolean }>
   retain(scope: HermesInteractionScope, reason: string): Promise<() => void>
-  scopeFor(liveSessionId: string): HermesInteractionScope | undefined
+  scopeFor(sessionId: string): HermesInteractionScope | undefined
+  /** Moves the Session's numbers by a respond's receipt or refusal. */
+  updateNumbers(scope: HermesInteractionScope, reported: unknown): void
+  /** Hermes refused the binding: the next `ensure` resumes the Session. */
+  invalidate(scope: HermesInteractionScope): void
 }
 
 // ---------------------------------------------------------------------------
@@ -99,55 +104,40 @@ export type HermesInteractionAttachments = {
 // ---------------------------------------------------------------------------
 
 /*
- * The six shapes the gateway answers, copied from `apps/shared/src/
- * gateway-contract.generated.ts` at pin
- * NousResearch/hermes-agent@47685348eaca9d673719003b9e03a71becfa6423. The
- * generated contract is 176 KB of unrelated methods and is deliberately not
- * vendored. Hermes owns the wire, so every field is validated before use; the
- * declarations only name the upstream field set.
+ * The shapes the gateway lists and takes, copied from
+ * `tui_gateway/contracts/canonical_sessions.py` (`CanonicalPendingPrompt`,
+ * `CanonicalApprovalParams`) and `gateway/session_controls.py` (`respond`,
+ * `respond_clarify`) of Hermes v0.23.6. Hermes owns the wire, so every field
+ * is validated before use; the declarations only name the upstream field set.
  *
  * Copyright (c) 2025 Nous Research, MIT License; see
  * `vendor/hermes-shared/LICENSE`.
  */
 
-type ClarifyQuestion = {
-  qid: string
-  question: string
-  choices?: string[] | null
-  multi_select?: boolean
-}
-
-/** Single question: `question`/`choices`; batch: `questions`. `answers` rides only on a reconnect replay. */
-type ClarifyRequestParams = {
-  session_id: string
+/** One open prompt, as an event carries it and `prompts` lists it. */
+type GatewayPrompt = {
+  kind: "approval" | "clarify"
+  prompt_id: string
+  execution_generation: number
+  choices: string[]
+  command?: string | null
+  description?: string | null
+  /** A file-edit approval's proposal: `{tool_name, path, old_text, new_text, arguments, paths}`. */
+  edit?: Record<string, unknown> | null
   question?: string | null
-  choices?: string[] | null
   multi_select?: boolean | null
-  questions?: ClarifyQuestion[] | null
-  answers?: Record<string, string> | null
+  timeout_s?: number | null
 }
 
-/** Single: `{answer}` ('' = skip). Batch: `{answers}`; neither member = cancel-all. */
-type ClarifyResult = {
-  answer?: string
-  answers?: Record<string, string>
-}
+/** A prompt as received: its upstream fields, none of them validated yet. */
+type NativePrompt = { [Field in keyof GatewayPrompt]?: unknown }
 
-type ApprovalRequestParams = {
-  session_id: string
-  request_id: string
-  command?: string
-  description?: string
-  choices?: ApprovalChoice[]
-  allow_permanent?: boolean | null
-  allow_session?: boolean | null
-  smart_denied?: boolean | null
-  tool_name?: string | null
-}
-
-type ApprovalResult = { choice: ApprovalChoice; all?: boolean }
-
-type RequestCancelPayload = { id: string; method: string; reason: string }
+/**
+ * What a respond carries beside `session_id`, `execution_generation` and
+ * `prompt_id`; Hermes refuses any other key. An empty answer skips the
+ * question.
+ */
+type RespondAnswer = { answer: string } | { choice: ApprovalChoice }
 
 // ---------------------------------------------------------------------------
 // Public surface
@@ -156,16 +146,18 @@ type RequestCancelPayload = { id: string; method: string; reason: string }
 const APPROVAL_CHOICES = ["once", "session", "always", "deny"] as const
 type ApprovalChoice = (typeof APPROVAL_CHOICES)[number]
 
-/** Choices whose answer applies past this one request (`ApprovalResult.all`). */
-const BROAD_APPROVAL_CHOICES = new Set<ApprovalChoice>(["session", "always"])
-
-/** The server→client requests AOS renders; everything else is held unanswered. */
-const ANSWERED_METHODS = ["clarify", "approval"] as const
-type AnsweredMethod = (typeof ANSWERED_METHODS)[number]
+/** The events that open and end a prompt. */
+const PROMPT_EVENTS = new Set([
+  "clarify.request",
+  "approval.request",
+  "clarify.settled",
+  "approval.settled",
+])
 
 /**
- * The prompts Hermes' turn blocks on (`agent_callbacks.py` `_ask`) that the gateway
- * holds unrendered: the turn waits on them all the same.
+ * The prompts Hermes still sends as server→client requests and blocks its
+ * turn on, which the gateway holds unrendered: the turn waits on them all the
+ * same.
  */
 const HELD_METHODS = new Set([
   "sudo",
@@ -176,11 +168,11 @@ const HELD_METHODS = new Set([
 ])
 
 /**
- * A question is never cut shorter than its words. One request is bounded at
- * 512 KiB, which holds a batch at Hermes' own limits (`tools/clarify_tool.py`:
- * five questions of four 8,000-character choices); a larger one is declined.
- * The form bounds no answer, so only the ACP frame that carries one bounds it,
- * and `maxStringBytes` names the protocol's largest value.
+ * A question is never cut shorter than its words: one prompt is bounded at
+ * 512 KiB, and a larger one is held back. The form bounds no answer, so only
+ * the ACP frame that carries one bounds it, and `maxStringBytes` names the
+ * protocol's largest value. A file-edit approval shows the start of the text
+ * it proposes, up to `maxEditPreviewChars`.
  */
 export const HERMES_INTERACTION_LIMITS = Object.freeze({
   maxNativePayloadBytes: MAX_QUESTION_TEXT_BYTES,
@@ -189,6 +181,7 @@ export const HERMES_INTERACTION_LIMITS = Object.freeze({
   maxChoicesPerQuestion: 64,
   maxStringBytes: MAX_ANSWER_STRING_BYTES,
   maxPending: 64,
+  maxEditPreviewChars: 2_000,
 })
 
 /**
@@ -227,64 +220,71 @@ export class HermesInteractionPublicError extends Error {
 }
 
 type Question = {
-  id?: string
   question: string
   choices: string[] | null
   multiple: boolean
 }
 
+/**
+ * Where on its Session's stream Hermes last listed a prompt: the event that
+ * raised it, or the snapshot a resume answered with.
+ */
+type Listing = { epoch?: string; seq?: number }
+
 type PendingInteraction = {
   scope: HermesInteractionScope
-  liveSessionId: string
+  /** Hermes' `prompt_id`, which is also the public request id. */
   id: string
   sequence: number
+  /** The execution the prompt was raised in, which its respond names. */
+  executionGeneration: number
   pendingRequest: PendingRequest
-  /** The live handle Hermes waits on; a re-delivery replaces it. */
-  request: ServerRequest
-  /** The reconciliation Hermes last confirmed this request was open in. */
-  confirmed: number
+  listed: Listing
   delivery?: Delivery
 } & (
   | { kind: "approval"; choices: ApprovalChoice[] }
-  | { kind: "questions"; questions: Question[] }
+  | { kind: "clarify"; question: Question }
 )
 
 /**
- * An answer given and not yet taken by Hermes. From then on its request is
+ * An answer given and not yet taken by Hermes. From then on its prompt is
  * answered for every reader, so nothing asks it again.
  */
 type Delivery = {
-  result: ClarifyResult | ApprovalResult
+  answer: RespondAnswer
   /** A digest of the reply, telling a repeat from a changed answer. */
   fingerprint: string
-  /** A send is in flight. */
+  /** A send is in progress, its binding check included. */
   sending: boolean
+  /** The respond call is out: Hermes may be taking the answer now. */
+  dispatched: boolean
   /** Hermes could not take it once, so its outcome is worth a log line. */
   waited: boolean
   /** The next send of an answer Hermes could not take. */
   retry?: ReturnType<typeof setTimeout>
 }
 
-/** A projected request, before it is bound to a live Session and remembered. */
-type ProjectedInteraction =
-  | {
-      kind: "approval"
-      choices: ApprovalChoice[]
-      pendingRequest: PendingRequest
-    }
-  | {
-      kind: "questions"
-      questions: Question[]
-      pendingRequest: PendingRequest
-    }
+/** A projected prompt, before it is remembered. */
+type ProjectedInteraction = {
+  executionGeneration: number
+  pendingRequest: PendingRequest
+} & (
+  | { kind: "approval"; choices: ApprovalChoice[] }
+  | { kind: "clarify"; question: Question }
+)
+
+/**
+ * What one send learnt: Hermes took the answer, no longer holds the prompt,
+ * may have taken it, or was never reached.
+ */
+type Settlement = "ok" | "expired" | "uncertain" | "unsent"
 
 export type HermesInteractionResult = {
   /**
-   * `expired`: Hermes no longer holds this request open. It timed out, was
-   * cancelled, answered elsewhere, or belongs to another process; Hermes does
-   * not say which, so neither does the gateway. `held`: Hermes could not take
-   * the answer yet; it is sent again until Hermes takes it or stops holding
-   * the request.
+   * `expired`: Hermes no longer holds this prompt open. It timed out, ended
+   * with its execution, or was answered elsewhere; Hermes does not say which,
+   * so neither does the gateway. `held`: Hermes could not take the answer yet;
+   * it is sent again until Hermes takes it or stops holding the prompt.
    */
   status: "resolved" | "expired" | "already-resolved" | "held"
 }
@@ -376,7 +376,7 @@ export function interactionReason(error: unknown) {
 
 /**
  * Approval words the operator reads whole, or none: words that cannot be shown
- * decline the request rather than ask approval for what goes unseen.
+ * hold the prompt back rather than ask approval for what goes unseen.
  */
 function approvalText(value: unknown) {
   if (value === undefined || value === null) return undefined
@@ -384,7 +384,7 @@ function approvalText(value: unknown) {
   return validString(value) ?? invalidNative()
 }
 
-/** A request field AOS cannot use: the caller declines the whole request. */
+/** A prompt field AOS cannot use: the whole prompt is held back. */
 function invalidNative(): never {
   throw new HermesInteractionPublicError("HGW_PROVIDER_INVALID_RESPONSE")
 }
@@ -404,79 +404,6 @@ function parseChoices(value: unknown): string[] | null | undefined {
   return new Set(normalized).size === normalized.length ? normalized : undefined
 }
 
-/** Validate `ClarifyRequestParams` into the ordered questions AOS renders. */
-function parseQuestions(params: ClarifyRequestParams) {
-  let questions: Question[]
-  if (Array.isArray(params.questions)) {
-    if (
-      params.questions.length === 0 ||
-      params.questions.length > HERMES_INTERACTION_LIMITS.maxQuestions
-    )
-      invalidNative()
-    questions = params.questions.map((candidate) => {
-      if (!isRecord(candidate)) invalidNative()
-      const id = validString(candidate.qid, 256)
-      const question = nativeText(candidate.question)
-      const choices = parseChoices(candidate.choices)
-      if (
-        !id ||
-        !question ||
-        choices === undefined ||
-        (candidate.multi_select !== undefined &&
-          typeof candidate.multi_select !== "boolean")
-      )
-        invalidNative()
-      return {
-        id,
-        question,
-        choices,
-        multiple: candidate.multi_select === true,
-      }
-    })
-    if (new Set(questions.map(({ id }) => id)).size !== questions.length)
-      invalidNative()
-  } else {
-    const question = nativeText(params.question)
-    const choices = parseChoices(params.choices)
-    if (!question || choices === undefined) invalidNative()
-    questions = [{ question, choices, multiple: params.multi_select === true }]
-  }
-  if (params.answers !== undefined && params.answers !== null)
-    validateLockedAnswers(params.answers, questions)
-  return questions
-}
-
-/**
- * `answers` carries the batch answers Hermes locked before this delivery (only
- * a reconnect replay has them); a request whose locked answers do not fit its
- * questions is invalid. A locked answer is free text whenever the user typed
- * one, so it need not be one of the choices.
- */
-function validateLockedAnswers(answers: unknown, questions: Question[]) {
-  if (!isRecord(answers) || !questions.every(({ id }) => id)) invalidNative()
-  for (const [questionId, encoded] of Object.entries(answers)) {
-    const question = questions.find(({ id }) => id === questionId)
-    if (
-      !question ||
-      typeof encoded !== "string" ||
-      utf8BytesWithin(
-        encoded,
-        HERMES_INTERACTION_LIMITS.maxNativePayloadBytes
-      ) === undefined
-    )
-      invalidNative()
-    if (!question.multiple) continue
-    // A native answer list that is not JSON parses to `undefined`, which the
-    // array check rejects like any other invalid shape.
-    const parsed = parseJson(encoded)
-    if (
-      !Array.isArray(parsed) ||
-      parsed.some((answer) => typeof answer !== "string")
-    )
-      invalidNative()
-  }
-}
-
 /**
  * `clarify` carries only the question's words, never a short label: naming the
  * whole question as a label is what put a paragraph in a tab. Every question
@@ -493,78 +420,145 @@ function pendingQuestion(question: Question): PendingQuestion {
   }
 }
 
-/** Project a validated `clarify` request as the existing question request. */
-function clarifyInteraction(
+/**
+ * Project a validated prompt as the existing question or permission request.
+ * A clarify call of several questions arrives as one prompt per question.
+ */
+function promptInteraction(
   id: string,
-  params: ClarifyRequestParams
+  prompt: NativePrompt
 ): ProjectedInteraction {
-  const questions = parseQuestions(params)
+  const generation = prompt.execution_generation
+  if (
+    !Number.isSafeInteger(generation) ||
+    (generation as number) < 0 ||
+    !boundedJson(prompt)
+  )
+    invalidNative()
+  const executionGeneration = generation as number
+  if (prompt.kind === "clarify")
+    return { executionGeneration, ...questionInteraction(id, prompt) }
+  if (prompt.kind === "approval")
+    return { executionGeneration, ...approvalInteraction(id, prompt) }
+  return invalidNative()
+}
+
+type Projection<Kind extends PendingInteraction["kind"]> = Omit<
+  Extract<ProjectedInteraction, { kind: Kind }>,
+  "executionGeneration"
+>
+
+function questionInteraction(
+  id: string,
+  prompt: NativePrompt
+): Projection<"clarify"> {
+  const question = nativeText(prompt.question)
+  const choices = parseChoices(prompt.choices)
+  if (
+    !question ||
+    choices === undefined ||
+    (prompt.multi_select !== undefined &&
+      prompt.multi_select !== null &&
+      typeof prompt.multi_select !== "boolean")
+  )
+    invalidNative()
+  const parsed = { question, choices, multiple: prompt.multi_select === true }
   return {
-    kind: "questions",
-    questions,
+    kind: "clarify",
+    question: parsed,
     pendingRequest: {
       requestId: id,
       kind: PendingRequestKind.Elicitation,
-      message:
-        questions.length === 1
-          ? questions[0]!.question
-          : `${questions.length} questions require answers`,
-      questions: questions.map(pendingQuestion),
+      message: question,
+      questions: [pendingQuestion(parsed)],
     },
   }
 }
 
-function approvalChoices(params: ApprovalRequestParams): ApprovalChoice[] {
-  const native: ApprovalChoice[] = Array.isArray(params.choices)
-    ? params.choices.filter((choice): choice is ApprovalChoice =>
-        APPROVAL_CHOICES.includes(choice as ApprovalChoice)
-      )
-    : params.smart_denied === true
-      ? (["once", "deny"] as ApprovalChoice[])
-      : [...APPROVAL_CHOICES]
-  return native.filter(
-    (choice, index) =>
-      (choice !== "always" || params.allow_permanent !== false) &&
-      native.indexOf(choice) === index
+/** The choices Hermes offers that AOS knows, once each. */
+function approvalChoices(value: unknown): ApprovalChoice[] {
+  if (!Array.isArray(value)) invalidNative()
+  return value.filter(
+    (choice, index): choice is ApprovalChoice =>
+      APPROVAL_CHOICES.includes(choice as ApprovalChoice) &&
+      value.indexOf(choice) === index
   )
 }
 
-/** Project a validated `approval` request as the existing permission request. */
+/**
+ * The file-edit proposal an approval carries: the path it writes and the start
+ * of the text it proposes, which the approval shows beside its words, so a
+ * write is not approved unseen.
+ */
+function editProposal(value: unknown) {
+  if (value === undefined || value === null) return undefined
+  if (!isRecord(value)) invalidNative()
+  const path =
+    value.path === undefined || value.path === null
+      ? undefined
+      : (validString(value.path) ?? invalidNative())
+  const text = value.new_text
+  if (text !== undefined && text !== null && typeof text !== "string")
+    invalidNative()
+  const characters = text ? Array.from(text) : []
+  const preview =
+    characters.length > HERMES_INTERACTION_LIMITS.maxEditPreviewChars
+      ? `${characters.slice(0, HERMES_INTERACTION_LIMITS.maxEditPreviewChars).join("")}…`
+      : text || undefined
+  return { path, preview }
+}
+
 function approvalInteraction(
   id: string,
-  params: ApprovalRequestParams
-): ProjectedInteraction {
+  prompt: NativePrompt
+): Projection<"approval"> {
   // As with `clarify`, `title` is the label and the message the words: Hermes
   // names the operation in `command` and explains it in `description`.
-  const command = approvalText(params.command)
-  const description = approvalText(params.description)
-  const message =
-    description ?? command ?? "Hermes is requesting permission to continue."
-  const choices = approvalChoices(params)
+  const command = approvalText(prompt.command)
+  const description = approvalText(prompt.description)
+  const edit = editProposal(prompt.edit)
+  const choices = approvalChoices(prompt.choices)
   if (choices.length === 0) invalidNative()
+  const title = command ?? edit?.path
+  const words =
+    description ?? title ?? "Hermes is requesting permission to continue."
   return {
     kind: "approval",
     choices,
     pendingRequest: {
       requestId: id,
       kind: PendingRequestKind.Permission,
-      message,
+      message: edit?.preview ? `${words}\n\n${edit.preview}` : words,
       responseSchema: {
         type: "string",
         enum: choices,
-        ...(command && description ? { title: command } : {}),
+        ...(title !== undefined && title !== words ? { title } : {}),
       },
     },
   }
 }
 
-function cancellation(event: Record<string, unknown>) {
-  const payload = event.payload
-  if (!isRecord(payload)) return undefined
-  const id = nativeId(payload.id, 256)
-  const method = validString(payload.method, 64)
-  if (!id || !method) return undefined
-  return { id, method, reason: validString(payload.reason, 256) ?? "" }
+function count(value: unknown) {
+  return Number.isSafeInteger(value) && (value as number) >= 0
+    ? (value as number)
+    : undefined
+}
+
+function listing(epoch: unknown, seq: unknown): Listing {
+  return { epoch: nativeId(epoch, 256), seq: count(seq) }
+}
+
+/**
+ * The prompt was raised on the stream after the snapshot a resume answered
+ * with, so that snapshot could not have listed it.
+ */
+function raisedSince(listed: Listing, snapshot: Listing) {
+  return (
+    listed.seq !== undefined &&
+    snapshot.seq !== undefined &&
+    listed.epoch === snapshot.epoch &&
+    listed.seq > snapshot.seq
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -620,85 +614,60 @@ function replyFingerprint(reply: ValidReply) {
     .digest("hex")
 }
 
-/** The native values one ordered public answer set stands for. */
-function answerSets(value: unknown, questions: Question[]) {
+/** The native values the one public answer of a question stands for. */
+function answerValues(value: unknown, question: Question) {
   if (!isRecord(value) || Object.keys(value).some((key) => key !== "answers"))
     throw new HermesInteractionPublicError("HGW_INVALID_INTERACTION")
+  const [candidate, ...rest] = Array.isArray(value.answers) ? value.answers : []
   if (
-    !Array.isArray(value.answers) ||
-    value.answers.length !== questions.length
+    rest.length > 0 ||
+    !Array.isArray(candidate) ||
+    candidate.some((answer) => typeof answer !== "string")
   )
     throw new HermesInteractionPublicError("HGW_INVALID_INTERACTION")
-  return value.answers.map((candidate, index) => {
-    const question = questions[index]!
-    if (
-      !Array.isArray(candidate) ||
-      candidate.some((answer) => typeof answer !== "string")
-    )
-      throw new HermesInteractionPublicError("HGW_INVALID_INTERACTION")
-    // The form takes any text, and a multi-select any of its choices beside
-    // typed text; a value given twice is one answer.
-    const answers = [...new Set(candidate as string[])]
-    if (!question.multiple && answers.length > 1)
-      throw new HermesInteractionPublicError("HGW_INVALID_INTERACTION")
-    // A choice reaches the browser as Hermes wrote it, so every answer is
-    // already its native value; one that is none of the choices is the user's
-    // own text, which Hermes always offers beside them (`MAX_CHOICES` in
-    // `tools/clarify_tool.py`: "the UI always appends an Other row").
-    return answers
-  })
+  // The form takes any text, and a multi-select any of its choices beside
+  // typed text; a value given twice is one answer.
+  const answers = [...new Set(candidate as string[])]
+  if (!question.multiple && answers.length > 1)
+    throw new HermesInteractionPublicError("HGW_INVALID_INTERACTION")
+  // A choice reaches the browser as Hermes wrote it, so every answer is
+  // already its native value; one that is none of the choices is the user's
+  // own text, which Hermes always offers beside them (`MAX_CHOICES` in
+  // `tools/clarify_tool.py`: "the UI always appends an Other row").
+  return answers
 }
 
 /**
- * One question's answer in wire form. A multi-select answer is a JSON array
- * wherever it rides: Hermes parses the single and the batch answer through the
- * same `_parse_multi_select_response` (`tools/clarify_tool.py`), so dropping
- * the encoding on one path would answer with a single value and discard the
- * rest of the selection.
+ * The `clarify.respond` answer for one validated public answer. A multi-select
+ * answer is a JSON array: Hermes reads it back through `_clean_answer`
+ * (`tools/clarify_tool.py`), so dropping the encoding would answer with a
+ * single value and discard the rest of the selection. Hermes' own
+ * cancellation is an empty answer, which skips the question.
  */
-function encodedAnswer(question: Question, values: string[] | undefined) {
-  return question.multiple ? JSON.stringify(values ?? []) : (values?.[0] ?? "")
-}
-
-/** The `clarify` response for one validated public answer, in wire form. */
-function clarifyResult(
-  interaction: Extract<PendingInteraction, { kind: "questions" }>,
+function questionAnswer(
+  interaction: Extract<PendingInteraction, { kind: "clarify" }>,
   reply: ValidReply
-): ClarifyResult {
-  const batch = interaction.questions.every(({ id }) => id !== undefined)
-  // Hermes' own cancellation: an empty answer skips a single question, and a
-  // batch response without `answers` cancels every question in it.
-  if (reply.status === ReplyStatus.Cancelled) return batch ? {} : { answer: "" }
-  const answers = answerSets(reply.payload, interaction.questions)
-  if (!batch)
-    return { answer: encodedAnswer(interaction.questions[0]!, answers[0]) }
+): RespondAnswer {
+  if (reply.status === ReplyStatus.Cancelled) return { answer: "" }
+  const { question } = interaction
+  const values = answerValues(reply.payload, question)
   return {
-    answers: Object.fromEntries(
-      interaction.questions.map((question, index) => [
-        question.id!,
-        encodedAnswer(question, answers[index]),
-      ])
-    ),
+    answer: question.multiple ? JSON.stringify(values) : (values[0] ?? ""),
   }
 }
 
-/** The `approval` response for one validated public choice, in wire form. */
-function approvalResult(
+/** The `approval.respond` choice for one validated public choice. */
+function approvalAnswer(
   interaction: Extract<PendingInteraction, { kind: "approval" }>,
   reply: ValidReply
-): ApprovalResult {
+): RespondAnswer {
   const choice = reply.status === ReplyStatus.Cancelled ? "deny" : reply.payload
   if (
     typeof choice !== "string" ||
     !interaction.choices.includes(choice as ApprovalChoice)
   )
     throw new HermesInteractionPublicError("HGW_INVALID_INTERACTION")
-  const selected = choice as ApprovalChoice
-  return {
-    choice: selected,
-    // `session` and `always` are answers about more than this one request.
-    ...(BROAD_APPROVAL_CHOICES.has(selected) ? { all: true } : {}),
-  }
+  return { choice: choice as ApprovalChoice }
 }
 
 // ---------------------------------------------------------------------------
@@ -707,47 +676,31 @@ function approvalResult(
 
 export class HermesInteractions {
   readonly #pending = new Map<string, PendingInteraction>()
+  /** Prompts that ended here, which Hermes never opens again. */
   readonly #completed = new Map<
     string,
-    {
-      fingerprint?: string
-      result: HermesInteractionResult
-      /** Hermes acknowledged this gateway's own answer. */
-      acknowledged?: boolean
-    }
+    { fingerprint?: string; result: HermesInteractionResult }
   >()
   readonly #listeners = new Map<string, Set<PendingRequestSubscriber>>()
   /**
-   * Requests whose live Session id was not bound yet. `open_requests` are
-   * re-delivered before the `session.resume` that carried them resolves, so the
-   * registry has not learned the id at delivery time; each is settled as soon
-   * as it can be, and refused if it never can.
-   */
-  readonly #deferred = new Map<
-    string,
-    { request: ServerRequest; timer: ReturnType<typeof setTimeout> }
-  >()
-  /**
    * One attachment retainer per Session with something pending: Hermes may not
-   * have the live Session closed under a request that is still waiting.
+   * have the Session released under a prompt that is still waiting.
    */
   readonly #retainers = new Map<string, Promise<() => void>>()
   /**
-   * Sessions with a `resume()` in flight, by depth. Its own re-deliveries ride
-   * the snapshot it returns to the caller, so they notify no listener; every
-   * other re-delivery (a heal, a catch-up) is the first the turn hears of that
-   * request and must be notified.
+   * Sessions with a `resume()` in flight, by depth. What its own resume lists
+   * rides the snapshot it returns to the caller, so it notifies no listener;
+   * every other prompt (an event, a heal's listing) is the first the turn
+   * hears of it and must be notified.
    */
   readonly #resuming = new Map<string, number>()
   readonly #loggedMethods = new Set<string>()
   /**
-   * Native ids of answers dispatched without an acknowledgement. Hermes may have
-   * applied one, so a request that later stops being listed was settled by this
-   * answer rather than by another user's.
+   * Prompts answered without an acknowledgement. Hermes may have taken one, so
+   * a prompt that later ends was ended by that answer rather than by another
+   * user's.
    */
   readonly #unacknowledged = new Set<string>()
-  /** Reconciliation counter: what a pending request's `confirmed` is stamped with. */
-  #reconciliation = 0
   readonly #stopRequests: () => void
   readonly #stopEvents: () => void
   readonly #log: HermesLog | undefined
@@ -770,15 +723,13 @@ export class HermesInteractions {
     )
   }
 
-  /** Release both gateway subscriptions, every parked request and retainer. */
+  /** Release both gateway subscriptions, every held answer and retainer. */
   close() {
     this.#closed = true
     for (const { delivery } of this.#pending.values())
       clearTimeout(delivery?.retry)
     this.#stopRequests()
     this.#stopEvents()
-    for (const { timer } of this.#deferred.values()) clearTimeout(timer)
-    this.#deferred.clear()
     this.#listeners.clear()
     for (const held of [...this.#retainers.values()])
       held
@@ -789,7 +740,7 @@ export class HermesInteractions {
     this.#retainers.clear()
   }
 
-  /** An answer to one of this Session's requests is still on its way to Hermes. */
+  /** An answer to one of this Session's prompts is still on its way to Hermes. */
   answering(scope: HermesInteractionScope) {
     return [...this.#pending.values()].some(
       (interaction) =>
@@ -797,7 +748,7 @@ export class HermesInteractions {
     )
   }
 
-  /** Every request still waiting for this Session's answer, oldest first. */
+  /** Every prompt still waiting for this Session's answer, oldest first. */
   pending(scope: HermesInteractionScope) {
     return [...this.#pending.values()]
       .filter(
@@ -809,7 +760,7 @@ export class HermesInteractions {
   }
 
   /**
-   * Notify the turn observing this Session of every live request, and through
+   * Notify the turn observing this Session of every prompt raised, and through
    * `held` of each prompt it waits on that the gateway holds unrendered.
    */
   subscribePendingRequests(
@@ -853,21 +804,22 @@ export class HermesInteractions {
     )
       throw new HermesInteractionPublicError("HGW_INVALID_INTERACTION")
     interaction.delivery ??= {
-      result:
+      answer:
         interaction.kind === "approval"
-          ? approvalResult(interaction, reply)
-          : clarifyResult(interaction, reply),
+          ? approvalAnswer(interaction, reply)
+          : questionAnswer(interaction, reply),
       fingerprint,
       sending: false,
+      dispatched: false,
       waited: false,
     }
     return this.#send(key, interaction, interaction.delivery)
   }
 
   /**
-   * Answer every request one turn waits on. Reconciling first teaches a gateway
-   * that restarted the requests Hermes still holds; when Hermes cannot be
-   * reached for that, a request known here is answered all the same, and held
+   * Answer every prompt one turn waits on. Reconciling first teaches a gateway
+   * that restarted the prompts Hermes still holds; when Hermes cannot be
+   * reached for that, a prompt known here is answered all the same, and held
    * until Hermes can take it.
    */
   async answer(scope: HermesInteractionScope, replies: readonly unknown[]) {
@@ -883,9 +835,36 @@ export class HermesInteractions {
   }
 
   /**
+   * Bring this Session's prompts to what one resume (or create) answer of it
+   * lists in `prompts`: a prompt listed and not known here is raised, a known
+   * one stays as it is, and one no longer listed has ended, unless it was
+   * raised after the snapshot the answer was written from. An answer that
+   * lists nothing at all says nothing.
+   */
+  reconcile(scope: HermesInteractionScope, answer: unknown) {
+    if (this.#closed || !isRecord(answer) || !Array.isArray(answer.prompts))
+      return
+    const snapshot = listing(answer.replay_epoch, answer.last_sequence)
+    const listed = new Set<string>()
+    for (const prompt of answer.prompts) {
+      const id = isRecord(prompt) ? nativeId(prompt.prompt_id, 256) : undefined
+      if (id) listed.add(id)
+      this.#present(scope, prompt, snapshot)
+    }
+    for (const [key, interaction] of [...this.#pending])
+      if (
+        sameSession(interaction.scope, scope) &&
+        !listed.has(interaction.id) &&
+        !raisedSince(interaction.listed, snapshot)
+      )
+        this.#end(key, interaction)
+    this.#release(scope)
+  }
+
+  /**
    * Give Hermes the answer. One it cannot take now is kept and goes again when
-   * Hermes re-lists its request or after `answerRetryMs`, until Hermes takes it
-   * or stops holding the request.
+   * Hermes lists its prompt again or after `answerRetryMs`, until Hermes takes
+   * it or stops holding the prompt.
    */
   async #send(
     key: string,
@@ -897,33 +876,32 @@ export class HermesInteractions {
     if (delivery.sending || !this.transport.connected())
       return this.#keep(key, interaction, delivery)
     delivery.sending = true
-    let settlement: "ok" | "expired" | "uncertain"
+    let settlement: Settlement
     try {
-      settlement = await this.#answer(interaction, delivery.result)
+      settlement = await this.#answer(key, interaction, delivery)
     } catch (error) {
-      // Hermes takes no answer at all, so the request is open to answer again.
+      // Hermes takes no answer at all, so the prompt is open to answer again.
       this.#undeliver(interaction)
       throw error
     } finally {
       delivery.sending = false
     }
-    // A cancel or a reconciliation settled the request meanwhile; what Hermes
-    // said of this answer is the exact outcome when it said anything.
+    // A settle or a resume ended the prompt meanwhile; what Hermes said of
+    // this answer is the exact outcome when it said anything.
     if (this.#pending.get(key) !== interaction) {
-      if (settlement !== "uncertain")
+      if (settlement === "ok" || settlement === "expired")
         this.#complete(
           key,
           { status: settlement === "ok" ? "resolved" : "expired" },
-          delivery.fingerprint,
-          settlement === "ok"
+          delivery.fingerprint
         )
       return this.#completed.get(key)?.result ?? { status: "expired" }
     }
-    if (settlement === "uncertain")
+    if (settlement === "uncertain" || settlement === "unsent")
       return this.#keep(key, interaction, delivery)
     // An answer of this gateway's own that lost its acknowledgement is what
-    // settled a request Hermes now calls expired.
-    const answered = this.#unacknowledged.delete(interaction.request.id)
+    // settled a prompt Hermes now calls settled.
+    const answered = this.#unacknowledged.delete(key)
     const status =
       settlement === "ok"
         ? "resolved"
@@ -932,7 +910,7 @@ export class HermesInteractions {
           : "expired"
     if (status === "expired") this.#lose(interaction)
     this.#drop(key)
-    this.#complete(key, { status }, delivery.fingerprint, settlement === "ok")
+    this.#complete(key, { status }, delivery.fingerprint)
     this.#release(interaction.scope)
     return { status }
   }
@@ -946,7 +924,7 @@ export class HermesInteractions {
     if (!delivery.waited) {
       delivery.waited = true
       this.#log?.warn(
-        { method: interaction.request.method },
+        { kind: interaction.kind },
         "hermes.interactions.answer_held"
       )
     }
@@ -979,18 +957,18 @@ export class HermesInteractions {
   #lose(interaction: PendingInteraction) {
     if (interaction.delivery?.waited)
       this.#log?.warn(
-        { method: interaction.request.method },
+        { kind: interaction.kind },
         "hermes.interactions.held_answer_expired"
       )
   }
 
-  /** Stop delivering a request's answer, with any send still scheduled. */
+  /** Stop delivering a prompt's answer, with any send still scheduled. */
   #undeliver(interaction: PendingInteraction) {
     clearTimeout(interaction.delivery?.retry)
     interaction.delivery = undefined
   }
 
-  /** Forget a request nothing answers any more. */
+  /** Forget a prompt nothing answers any more. */
   #drop(key: string) {
     const interaction = this.#pending.get(key)
     if (interaction) this.#undeliver(interaction)
@@ -998,45 +976,85 @@ export class HermesInteractions {
   }
 
   /**
-   * Answer one open request and report what Hermes did with it. `request.answer`
-   * carries the same frame `resolve_response` routes, and is the only path that
-   * says whether the request was still open: `expired` means Hermes no longer
-   * holds it open (`server_requests.py`), for a reason it does not report.
-   * A Hermes without the method cannot answer at all, so it is unavailable.
+   * Answer one open prompt and report what Hermes did with it. Hermes takes an
+   * answer only from a viewer of the Session, so the binding is checked first;
+   * `{status: "already_resolved"}` means Hermes no longer holds the prompt, for
+   * a reason it does not report.
    */
   async #answer(
+    key: string,
     interaction: PendingInteraction,
-    result: ClarifyResult | ApprovalResult
-  ): Promise<"ok" | "expired" | "uncertain"> {
-    let response: unknown
+    delivery: Delivery
+  ): Promise<Settlement> {
+    const { scope } = interaction
     try {
-      response = await this.transport.request("request.answer", {
-        id: interaction.request.id,
-        result,
-      })
-    } catch (error) {
-      if (
-        error instanceof HermesRpcRejectedError &&
-        error.code === JSON_RPC_METHOD_NOT_FOUND
-      ) {
-        this.#logMethod(
-          "hermes.interactions.answer_unsupported",
-          "request.answer"
-        )
-        throw new HermesInteractionPublicError("HGW_PROVIDER_UNAVAILABLE")
-      }
-      return this.#unacknowledge(interaction)
+      await this.attachments.ensure(scope)
+    } catch {
+      return "unsent"
     }
-    const status = isRecord(response) ? response.status : undefined
-    if (status === "ok") return "ok"
-    if (status === "expired") return "expired"
+    let receipt: unknown
+    delivery.dispatched = true
+    try {
+      receipt = await this.transport.request(
+        interaction.kind === "approval"
+          ? "approval.respond"
+          : "clarify.respond",
+        {
+          execution_generation: interaction.executionGeneration,
+          prompt_id: interaction.id,
+          ...delivery.answer,
+          ...sessionParams(scope),
+        }
+      )
+    } catch (error) {
+      return this.#refused(key, interaction, error)
+    } finally {
+      delivery.dispatched = false
+    }
+    this.attachments.updateNumbers(scope, receipt)
+    const status = isRecord(receipt) ? receipt.status : undefined
+    if (status === "resolved") return "ok"
+    if (status === "already_resolved") return "expired"
     // A result the contract does not describe says nothing about the answer.
-    return this.#unacknowledge(interaction)
+    return this.#unacknowledge(key)
+  }
+
+  /**
+   * What a failed respond says of its answer. A refusal is Hermes' word that
+   * it took nothing: the prompt ended with its execution (`stale_generation`)
+   * or its Session, or this socket holds no viewer of the Session, which the
+   * next send resumes first. Any other refusal leaves the prompt open to
+   * answer again. A lost acknowledgement may have been taken.
+   */
+  #refused(
+    key: string,
+    interaction: PendingInteraction,
+    error: unknown
+  ): Settlement {
+    const { scope } = interaction
+    if (!(error instanceof HermesRpcRejectedError))
+      return error instanceof HermesUnavailableError
+        ? "unsent"
+        : this.#unacknowledge(key)
+    if (isFenceRefusal(error)) {
+      this.attachments.updateNumbers(scope, error.data)
+      return "expired"
+    }
+    if (isSessionGone(error) || isUnattached(error)) {
+      this.attachments.invalidate(scope)
+      return isUnattached(error) ? "unsent" : "expired"
+    }
+    this.#logMethod(
+      "hermes.interactions.answer_refused",
+      error.reason ?? "unknown",
+      "reason"
+    )
+    throw new HermesInteractionPublicError("HGW_PROVIDER_UNAVAILABLE")
   }
 
   /** Remember an answer whose fate is unknown, and report it as such. */
-  #unacknowledge(interaction: PendingInteraction) {
-    this.#unacknowledged.add(interaction.request.id)
+  #unacknowledge(key: string) {
+    this.#unacknowledged.add(key)
     while (this.#unacknowledged.size > HERMES_INTERACTION_LIMITS.maxPending) {
       const oldest = this.#unacknowledged.keys().next().value
       if (oldest === undefined) break
@@ -1048,25 +1066,21 @@ export class HermesInteractions {
   /**
    * Reconcile this Session against Hermes and report what is waiting on it. The
    * refreshed binding is the registry's single-flight `session.resume`, whose
-   * `open_requests` are re-delivered to the request handler before it resolves:
-   * Hermes lists exactly what is still open, so a request it no longer lists is
-   * expired here.
+   * answer reaches `reconcile` before it resolves: Hermes lists exactly what is
+   * still open, so a prompt it no longer lists is expired here.
    */
   async resume(
     scope: HermesInteractionScope
   ): Promise<HermesInteractionResumeSnapshot> {
-    const reconciliation = ++this.#reconciliation
     const key = sessionKey(scope)
     this.#resuming.set(key, (this.#resuming.get(key) ?? 0) + 1)
     try {
-      let attachment: { liveSessionId: string; running: boolean }
+      let attachment: { running: boolean }
       try {
         attachment = await this.attachments.ensure(scope, { refresh: true })
       } catch {
         throw new HermesInteractionPublicError("HGW_PROVIDER_UNAVAILABLE")
       }
-      this.#settleDeferred()
-      this.#expireUnconfirmed(scope, reconciliation)
       const requests = this.pending(scope)
       return {
         running: attachment.running,
@@ -1117,192 +1131,106 @@ export class HermesInteractions {
   }
 
   // -------------------------------------------------------------------------
-  // Server requests
+  // Prompts
   // -------------------------------------------------------------------------
 
-  /**
-   * The one `subscribeRequests` handler. Returning `false` declines: the vendored
-   * channel answers `-32601`, which Hermes reads as a skipped question rather
-   * than a client that will answer later. A method the gateway cannot render is
-   * therefore claimed instead: whichever renderer raised that prompt is still
-   * waiting on it, and the gateway may not cancel it on that user's behalf.
-   */
-  #deliver(request: ServerRequest): boolean {
-    const method = ANSWERED_METHODS.find(
-      (candidate) => candidate === request.method
+  /** One prompt event of a Session the registry binds. */
+  #observe(event: unknown) {
+    if (
+      !isRecord(event) ||
+      typeof event.type !== "string" ||
+      !PROMPT_EVENTS.has(event.type) ||
+      !isRecord(event.payload)
     )
-    if (!method) {
-      if (HELD_METHODS.has(request.method)) this.#notifyHeld(request)
-      return this.#hold(request.method)
-    }
-    const liveSessionId = nativeId(request.params.session_id, 256)
-    if (!liveSessionId) return this.#decline(request.method)
-    const scope = this.attachments.scopeFor(liveSessionId)
-    if (!scope)
-      return request.replayed
-        ? this.#defer(request)
-        : this.#decline(request.method)
-    return this.#present(scope, liveSessionId, method, request)
+      return
+    const sessionId = nativeId(event.session_id, 256)
+    const scope = sessionId ? this.attachments.scopeFor(sessionId) : undefined
+    if (!scope) return
+    if (event.type.endsWith(".settled"))
+      return this.#settled(scope, event.payload)
+    this.#present(scope, event.payload, listing(event.replay_epoch, event.seq))
   }
 
-  /** Remember one recognized request and raise it exactly once. */
-  #present(
-    scope: HermesInteractionScope,
-    liveSessionId: string,
-    method: AnsweredMethod,
-    request: ServerRequest
-  ): boolean {
-    const key = interactionKey(scope, request.id)
+  /** Remember one prompt Hermes lists and raise it exactly once. */
+  #present(scope: HermesInteractionScope, prompt: unknown, listed: Listing) {
+    const kind =
+      isRecord(prompt) &&
+      (prompt.kind === "clarify" || prompt.kind === "approval")
+        ? prompt.kind
+        : "prompt"
+    const id = isRecord(prompt) ? nativeId(prompt.prompt_id, 256) : undefined
+    if (!isRecord(prompt) || !id) return this.#unusable(scope, kind)
+    const key = interactionKey(scope, id)
     const existing = this.#pending.get(key)
     if (existing) {
-      // A re-delivery after a heal answers on the current socket; the card is
-      // already up, so the turn is not notified again.
-      existing.request = request
-      existing.liveSessionId = liveSessionId
-      existing.confirmed = this.#reconciliation
-      // Hermes still waits on it, so an answer it could not take goes now.
+      // Listed again: the card is already up, so the turn is not notified,
+      // and Hermes still waits on it, so an answer it could not take goes now.
+      existing.listed = listed
       if (existing.delivery) this.#resend(key, existing, existing.delivery)
-      return true
+      return
     }
-    // An answered request is never re-opened by a duplicate live frame, nor
-    // by a resume snapshot Hermes wrote before it acknowledged the answer; any
-    // other reconnect that still lists it means the answer never reached Hermes.
-    const completed = this.#completed.get(key)
-    if (completed) {
-      if (!request.replayed || completed.acknowledged) return true
-      this.#completed.delete(key)
+    // Hermes never opens a prompt again: one listed after it ended here was
+    // listed from a snapshot older than its end.
+    if (this.#completed.has(key)) return
+    // The gateway being full is its own limit, never a reason to answer a
+    // prompt a shared Session's other renderer may still answer; the next
+    // resume lists what is still open.
+    if (this.#pending.size >= HERMES_INTERACTION_LIMITS.maxPending) {
+      this.#logMethod("hermes.interactions.prompt_unanswered", kind, "kind")
+      return
     }
-    // The gateway being full is its own limit, never a reason to cancel a prompt a
-    // shared Session's other renderer may still answer; the next resume
-    // re-delivers what is still open, so a claimed request can be presented
-    // once this Session has room again.
-    if (this.#pending.size >= HERMES_INTERACTION_LIMITS.maxPending)
-      return this.#hold(method)
-    if (!boundedJson(request.params)) return this.#decline(method)
     let projected: ProjectedInteraction
     try {
-      projected =
-        method === "clarify"
-          ? clarifyInteraction(
-              request.id,
-              request.params as ClarifyRequestParams
-            )
-          : approvalInteraction(
-              request.id,
-              request.params as unknown as ApprovalRequestParams
-            )
+      projected = promptInteraction(id, prompt)
     } catch {
-      return this.#decline(method)
+      // Ended here at once, so a later listing does not hold the turn twice.
+      this.#complete(key, { status: "expired" })
+      return this.#unusable(scope, kind)
     }
     this.#pending.set(key, {
       ...projected,
       scope,
-      liveSessionId,
-      id: request.id,
+      id,
       sequence: ++this.#sequence,
-      request,
-      confirmed: this.#reconciliation,
+      listed,
     })
     this.#retain(scope)
-    // A request written while the socket was down reaches the gateway only as a
-    // re-delivery, so a first delivery raises the request however it arrived.
-    // Only this Session's own `resume()` stays quiet: it hands the same
-    // request straight back to its caller.
     if (!this.#resuming.has(sessionKey(scope)))
       this.#notify(scope, projected.pendingRequest)
-    return true
   }
 
-  /** Park a re-delivered request until the registry has bound its live id. */
-  #defer(request: ServerRequest): boolean {
-    if (this.#deferred.size >= HERMES_INTERACTION_LIMITS.maxPending)
-      return this.#decline(request.method)
-    // A macrotask lands after the resume promise chain that carried this
-    // request; `resume()` settles it earlier when it is the caller.
-    const timer = setTimeout(() => this.#settleDeferred(request.id), 0)
-    this.#deferred.set(request.id, { request, timer })
-    return true
-  }
-
-  #settleDeferred(id?: string) {
-    for (const key of id === undefined ? [...this.#deferred.keys()] : [id]) {
-      const parked = this.#deferred.get(key)
-      if (!parked) continue
-      clearTimeout(parked.timer)
-      this.#deferred.delete(key)
-      const { request } = parked
-      const method = ANSWERED_METHODS.find(
-        (candidate) => candidate === request.method
-      )
-      const liveSessionId = nativeId(request.params.session_id, 256)
-      const scope = liveSessionId
-        ? this.attachments.scopeFor(liveSessionId)
-        : undefined
-      if (
-        method &&
-        liveSessionId &&
-        scope &&
-        this.#present(scope, liveSessionId, method, request)
-      )
-        continue
-      this.#decline(request.method)
-      request.fail(
-        JSON_RPC_METHOD_NOT_FOUND,
-        "AOS has no Session bound to this Hermes request"
-      )
-    }
-  }
-
-  /** One `request.cancel` withdraws the request Hermes stopped waiting on. */
-  #observe(event: unknown) {
-    if (!isRecord(event) || event.type !== "request.cancel") return
-    const liveSessionId = nativeId(event.session_id, 256)
-    const cancelled: RequestCancelPayload | undefined = cancellation(event)
-    if (!liveSessionId || !cancelled) return
-    const parked = this.#deferred.get(cancelled.id)
-    if (parked) {
-      clearTimeout(parked.timer)
-      this.#deferred.delete(cancelled.id)
-      return
-    }
-    const scope = this.attachments.scopeFor(liveSessionId)
-    if (!scope) return
-    const key = interactionKey(scope, cancelled.id)
-    const interaction = this.#pending.get(key)
-    if (!interaction || interaction.liveSessionId !== liveSessionId) return
-    this.#lose(interaction)
-    this.#drop(key)
-    this.#complete(key, { status: "expired" })
+  /** Hermes ended a prompt, whoever answered it. */
+  #settled(scope: HermesInteractionScope, payload: Record<string, unknown>) {
+    const id = nativeId(payload.prompt_id, 256)
+    const key = id && interactionKey(scope, id)
+    const interaction = key ? this.#pending.get(key) : undefined
+    // An answer of this gateway's own in flight learns its own outcome.
+    if (!key || !interaction || interaction.delivery?.dispatched) return
+    this.#end(key, interaction)
     this.#release(scope)
   }
 
   /**
-   * Whatever this reconciliation did not re-deliver is no longer open: Hermes
-   * answered it elsewhere, cancelled it, or minted a new live Session for which
-   * it never existed. Hermes does not say which, so each is simply expired.
+   * Hermes no longer holds the prompt open: it timed out, ended with its
+   * execution, or was answered, by another viewer or by an answer of this
+   * gateway's own that may have been taken.
    */
-  #expireUnconfirmed(scope: HermesInteractionScope, reconciliation: number) {
-    for (const [key, interaction] of [...this.#pending])
-      if (
-        sameSession(interaction.scope, scope) &&
-        interaction.confirmed < reconciliation
-      ) {
-        // An answer of this Session's own, dispatched without an
-        // acknowledgement or still in flight, is what settled a request
-        // Hermes stopped listing.
-        const answered =
-          this.#unacknowledged.delete(interaction.request.id) ||
-          interaction.delivery?.sending === true
-        if (!answered) this.#lose(interaction)
-        this.#drop(key)
-        this.#complete(key, {
-          status: answered ? "already-resolved" : "expired",
-        })
-      }
-    this.#release(scope)
+  #end(key: string, interaction: PendingInteraction) {
+    const answered =
+      this.#unacknowledged.delete(key) ||
+      interaction.delivery?.dispatched === true
+    if (!answered) this.#lose(interaction)
+    this.#drop(key)
+    this.#complete(key, { status: answered ? "already-resolved" : "expired" })
   }
 
-  /** Hold the binding of a Session with a pending request open. */
+  /** A prompt AOS cannot show: the turn waits on it unanswered. */
+  #unusable(scope: HermesInteractionScope, kind: string) {
+    this.#logMethod("hermes.interactions.prompt_unusable", kind, "kind")
+    this.#each(scope, ({ held }) => held?.())
+  }
+
+  /** Hold the binding of a Session with a pending prompt open. */
   #retain(scope: HermesInteractionScope) {
     const key = sessionKey(scope)
     if (this.#retainers.has(key)) return
@@ -1335,13 +1263,6 @@ export class HermesInteractions {
     this.#each(scope, ({ requested }) => requested(request))
   }
 
-  /** Tells the Session's turn it waits on a prompt; none of its fields go. */
-  #notifyHeld(request: ServerRequest) {
-    const liveSessionId = nativeId(request.params.session_id, 256)
-    const scope = liveSessionId && this.attachments.scopeFor(liveSessionId)
-    if (scope) this.#each(scope, ({ held }) => held?.())
-  }
-
   #each(
     scope: HermesInteractionScope,
     notify: (subscriber: PendingRequestSubscriber) => void
@@ -1361,28 +1282,36 @@ export class HermesInteractions {
       }
   }
 
-  /** Decline: the vendored channel answers `-32601` on AOS' behalf. */
-  #decline(method: string): false {
-    this.#logMethod("hermes.interactions.request_declined", method)
-    return false
-  }
+  // -------------------------------------------------------------------------
+  // Server requests
+  // -------------------------------------------------------------------------
 
   /**
-   * Claim a request the gateway cannot render and never answer it. The Session may be
-   * shared with Hermes' own renderer, which is still waiting on that prompt.
+   * The one `subscribeRequests` handler. Every request is claimed and none is
+   * answered: returning `false` would have the vendored channel answer
+   * `-32601`, which cancels the prompt, and whichever renderer raised it may
+   * still answer it. A held prompt tells the Session's turn it waits.
    */
-  #hold(method: string): true {
-    this.#logMethod("hermes.interactions.request_unanswered", method)
+  #deliver(request: ServerRequest): true {
+    if (HELD_METHODS.has(request.method)) {
+      const sessionId = nativeId(request.params.session_id, 256)
+      const scope = sessionId && this.attachments.scopeFor(sessionId)
+      if (scope) this.#each(scope, ({ held }) => held?.())
+    }
+    this.#logMethod("hermes.interactions.request_unanswered", request.method)
     return true
   }
 
   /**
-   * Log one line per distinct method and outcome, truncated and bounded: the
-   * same method can be declined for one Session and claimed for another, and
-   * one line must not hide the other.
+   * Log one line per distinct event and value, truncated and bounded: Hermes
+   * chooses the values and their volume, and one line must not hide another.
    */
-  #logMethod(event: string, method: string) {
-    const name = method.slice(0, MAX_LOGGED_METHOD_CHARS)
+  #logMethod(
+    event: string,
+    value: string,
+    field: "method" | "kind" | "reason" = "method"
+  ) {
+    const name = value.slice(0, MAX_LOGGED_METHOD_CHARS)
     const key = `${event}\u0000${name}`
     if (
       this.#loggedMethods.has(key) ||
@@ -1390,18 +1319,16 @@ export class HermesInteractions {
     )
       return
     this.#loggedMethods.add(key)
-    this.#log?.warn({ method: name }, event)
+    this.#log?.warn({ [field]: name }, event)
   }
 
   #complete(
     key: string,
     result: HermesInteractionResult,
-    fingerprint?: string,
-    acknowledged = false
+    fingerprint?: string
   ) {
     this.#completed.set(key, {
       ...(fingerprint === undefined ? {} : { fingerprint }),
-      ...(acknowledged ? { acknowledged } : {}),
       result:
         result.status === "resolved" ? { status: "already-resolved" } : result,
     })

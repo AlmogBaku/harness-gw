@@ -8,6 +8,14 @@ export function inviteSessionKey(ref: string) {
   return `aos-invite:${ref}`
 }
 
+/**
+ * Whether a native title is an invited Session's key, the numbered title a
+ * compaction continues one under included.
+ */
+export function isInviteSessionKey(title: unknown) {
+  return typeof title === "string" && title.startsWith(inviteSessionKey(""))
+}
+
 /** OpenClaw's Session key for an invited conversation with `agentId`. */
 export function openClawInviteSessionKey(agentId: string, ref: string) {
   return `agent:${agentId}:${inviteSessionKey(ref)}`

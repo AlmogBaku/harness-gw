@@ -141,6 +141,17 @@ describe("Hermes attached image directives", () => {
     expect(projected.artifacts).toHaveLength(2)
   })
 
+  it("shows no text for an image sent without any, not the caption Hermes wrote for it", () => {
+    const projected = projectHermesAttachedImages(
+      `What do you see in this image?\n\n[Image attached at: ${imagePath}]`
+    )
+
+    expect(projected.text).toBe("")
+    expect(projected.artifacts.map(({ reference }) => reference)).toEqual([
+      imagePath,
+    ])
+  })
+
   it("keeps a directive out of the prose even when it grants no artifact", () => {
     const projected = projectHermesAttachedImages(
       "check this\n@image:/home/alice/.hermes/images/notes.txt"

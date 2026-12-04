@@ -19,18 +19,28 @@ import {
 import { createHermesHttp } from "./http"
 import { asFetch, type FetchInput } from "./test-utils/fetcher"
 import { jsonObject } from "./test-utils/json-object"
-import { rpcRouter } from "./test-utils/rpc-router"
+import {
+  gatewayRefusal,
+  gatewaySession,
+  rpcRouter,
+  type RpcHandler,
+} from "./test-utils/rpc-router"
+import {
+  fakeHermes,
+  fakeHermesGateway,
+  type FakeHermes,
+} from "./test-utils/fake-hermes"
 import { useFakeClock } from "../../../test/support/fake-clock"
 import { captureLogs } from "../../../test/support/log-capture"
-import { PendingRequestKind } from "../../core/events"
+import { until } from "../../core/runtime-contract"
+import { PendingRequestKind, TurnEventKind } from "../../core/events"
+import { CONCEALED_FRAME } from "./guest-setup"
 import { providerSessionId, sessionId } from "../../core/ids"
 import {
   ServerAgentUpdateUnsupportedError,
-  ServerTurnSteerUncertainError,
-  type SessionPatch,
   type SessionScope,
 } from "../../core/runtime"
-import { HermesTurnPublicError, HermesTurnRewindConflictError } from "./run"
+import { HermesTurnPublicError } from "./run"
 import { HermesInteractionPublicError } from "./interactions"
 import {
   HermesContentScopeError,
@@ -93,11 +103,12 @@ function profile(
  */
 function ownedSessionHttp(
   messages?: readonly unknown[],
-  other?: (path: string) => unknown
+  other?: (path: string) => unknown,
+  title = "Owned"
 ) {
   return vi.fn(async (path: string) => {
     if (path.startsWith("/api/sessions/stored?"))
-      return { id: "stored", profile: "researcher", title: "Owned" }
+      return { id: "stored", profile: "researcher", title, source: "acp" }
     if (messages && path.includes("/messages?"))
       return { session_id: "stored", messages }
     if (other) return other(path)
@@ -108,20 +119,20 @@ function ownedSessionHttp(
 describe("Hermes server adapter", () => {
   it("binds workspace models, context, Todos, and activity to the owned stored Session", async () => {
     const router = rpcRouter({
-      "session.resume": async () => ({
-        session_id: "live-secret",
-        running: true,
-        status: "working",
-        info: {
+      "session.resume": async () =>
+        gatewaySession("stored", {
           running: true,
-          usage: {
-            context_source: "provider_usage",
-            context_estimated: false,
-            context_used: 20,
-            context_max: 100,
+          status: "working",
+          info: {
+            running: true,
+            usage: {
+              context_source: "provider_usage",
+              context_estimated: false,
+              context_used: 20,
+              context_max: 100,
+            },
           },
-        },
-      }),
+        }),
       "model.options": async () => ({
         provider: "native",
         model: "small",
@@ -163,12 +174,7 @@ describe("Hermes server adapter", () => {
       state: "running",
     })
     vi.spyOn(adapter, "slashCommands").mockResolvedValue([])
-    expect(
-      JSON.stringify(
-        await adapter.workspaceCapabilities("researcher", sessionId)
-      )
-    ).not.toContain("live-secret")
-    // Hermes truncates the stored turns from the one an Edit or Retry names.
+    // Hermes rewinds the stored turns from the one an Edit or Retry names.
     await expect(
       adapter.workspaceCapabilities("researcher", sessionId)
     ).resolves.toMatchObject({
@@ -178,16 +184,10 @@ describe("Hermes server adapter", () => {
 
   it("refreshes the Session's reported model from its own writes and events", async () => {
     const router = rpcRouter({
-      "session.resume": async () => ({
-        session_id: "live-secret",
-        running: false,
-        info: { provider: "native", model: "small" },
-      }),
-      "config.set": async () => ({
-        key: "model",
-        scope: "session",
-        value: "large",
-      }),
+      "session.resume": async () =>
+        gatewaySession("stored", {
+          info: { provider: "native", model: "small" },
+        }),
       "model.options": async () => ({
         provider: "native",
         model: "small",
@@ -202,7 +202,7 @@ describe("Hermes server adapter", () => {
     })
 
     await adapter.native.resume(researcherScope("stored"))
-    await adapter.native.subscribeLive("live-secret", vi.fn())
+    await adapter.native.subscribe(researcherScope("stored"), vi.fn())
     await expect(adapter.models("researcher", "stored")).resolves.toMatchObject(
       { selectedId: '["native","small"]' }
     )
@@ -217,7 +217,7 @@ describe("Hermes server adapter", () => {
     // connection.
     router.publish({
       type: "session.info",
-      session_id: "live-secret",
+      session_id: "stored",
       payload: {
         provider: "native",
         model: "large-2026-09",
@@ -236,11 +236,6 @@ describe("Hermes server adapter", () => {
 
   it("stages owned attachments and reads the attached image through its artifact id", async () => {
     const router = rpcRouter({
-      "session.resume": async () => ({
-        session_id: "live-secret",
-        running: false,
-        status: "idle",
-      }),
       "image.attach_bytes": async () => ({
         attached: true,
         path: "/private/image.png",
@@ -260,7 +255,8 @@ describe("Hermes server adapter", () => {
     expect(router.calls("image.attach_bytes")).toEqual([
       {
         params: {
-          session_id: "live-secret",
+          session_id: "stored",
+          profile: "researcher",
           content_base64: "data:image/png;base64,aGVsbG8=",
           filename: "image.png",
         },
@@ -429,22 +425,25 @@ describe("Hermes server adapter", () => {
     expect(adapter.publicError(outage)?.kind).toBe("unavailable")
   })
 
-  it("restores pending interactions from owned Session state and reconciles them through a fresh resume that re-delivers what is still open", async () => {
+  it("restores pending interactions from owned Session state and reconciles them through a fresh resume that lists what is still open", async () => {
     // A heal rebinds the Session, so reconciliation must ask Hermes again: only
-    // its own `open_requests` re-delivery confirms the request is still open,
-    // and a cached binding would expire a card the user can still answer.
+    // its own `prompts` listing confirms the prompt is still open, and a cached
+    // binding would expire a card the user can still answer.
     const router = rpcRouter({
-      "session.resume": async () => ({
-        session_id: "live-secret",
-        running: true,
-        open_requests: [
-          {
-            id: "srq-00000000000c",
-            method: "clarify",
-            params: { session_id: "live-secret", question: "Which region?" },
-          },
-        ],
-      }),
+      "session.resume": async () =>
+        gatewaySession("stored", {
+          running: true,
+          prompts: [
+            {
+              kind: "clarify",
+              prompt_id: "prompt-1",
+              execution_generation: 1,
+              question: "Which region?",
+              choices: [],
+              multi_select: false,
+            },
+          ],
+        }),
     })
     const adapter = new HermesServerAdapter({
       ...router,
@@ -455,11 +454,10 @@ describe("Hermes server adapter", () => {
     const reconciled = await adapter.pendingInteractions("researcher", "stored")
 
     expect(router.calls("session.resume")).toHaveLength(2)
-    // Named, or Hermes runs the resumed Session on its own launch surface.
+    // No source: a Session begun elsewhere runs as Hermes adopted it.
     expect(router.calls("session.resume")[0]?.params).toEqual({
       session_id: "stored",
       profile: "researcher",
-      source: "aos-ui",
       omit_messages: true,
     })
     expect(reconciled).toMatchObject({
@@ -467,134 +465,11 @@ describe("Hermes server adapter", () => {
       running: true,
       status: "waiting-for-input",
       requests: [
-        { requestId: "srq-00000000000c", kind: PendingRequestKind.Elicitation },
+        { requestId: "prompt-1", kind: PendingRequestKind.Elicitation },
       ],
     })
-    // The re-delivered request is never answered on the gateway's behalf.
-    expect(router.requests.answer("srq-00000000000c")).toBeUndefined()
-    expect(router.requests.refusal("srq-00000000000c")).toBeUndefined()
-  })
-
-  it.each(["redirected", "queued"] as const)(
-    "accepts only the native %s redirect acknowledgement",
-    async (status) => {
-      const request = vi.fn(async () => ({ status, text: "Correction" }))
-      const adapter = new HermesServerAdapter({ request })
-
-      await expect(
-        adapter.native.redirect("live-secret", "Correction")
-      ).resolves.toBe(status)
-      expect(request).toHaveBeenCalledWith("session.redirect", {
-        session_id: "live-secret",
-        text: "Correction",
-      })
-    }
-  )
-
-  it("rejects malformed redirect acknowledgements and classifies a lost response as uncertain", async () => {
-    const malformed = new HermesServerAdapter({
-      request: vi.fn(async () => ({ status: "accepted" })),
-    })
-    await expect(
-      malformed.native.redirect("live-secret", "Correction")
-    ).rejects.toBeInstanceOf(HermesUnavailableError)
-
-    const uncertain = new HermesServerAdapter({
-      request: vi.fn(async () => {
-        throw new HermesRpcUncertainError()
-      }),
-    })
-    await expect(
-      uncertain.native.redirect("live-secret", "Correction")
-    ).rejects.toBeInstanceOf(ServerTurnSteerUncertainError)
-  })
-
-  it("queues a correction Hermes declines outside a model request, as during compaction", async () => {
-    const request = vi.fn(async (method: string) => {
-      if (method === "session.redirect")
-        return { status: "rejected", text: "Correction" }
-      if (method === "prompt.submit") return { status: "queued" }
-      throw new Error(`unexpected ${method}`)
-    })
-    const adapter = new HermesServerAdapter({ request })
-
-    await expect(
-      adapter.native.redirect("live-secret", "Correction")
-    ).resolves.toBe("queued")
-    expect(request.mock.calls.at(-1)).toEqual([
-      "prompt.submit",
-      { session_id: "live-secret", text: "Correction", queued: true },
-      { signal: undefined },
-    ])
-  })
-
-  it("keeps a declined correction's queued submit uncertain or unavailable as Hermes answers it", async () => {
-    const declined = (submit: () => Promise<unknown>) =>
-      new HermesServerAdapter({
-        request: vi.fn(async (method: string) =>
-          method === "session.redirect"
-            ? { status: "rejected", text: "Correction" }
-            : submit()
-        ),
-      }).native.redirect("live-secret", "Correction")
-
-    await expect(
-      declined(async () => {
-        throw new HermesRpcUncertainError()
-      })
-    ).rejects.toBeInstanceOf(ServerTurnSteerUncertainError)
-    await expect(
-      declined(async () => {
-        throw new HermesRpcRejectedError(-32600)
-      })
-    ).rejects.toBeInstanceOf(HermesUnavailableError)
-  })
-
-  it("guards a first-turn rewind and never appends when the source is stale", async () => {
-    const request = vi.fn(async () => ({ status: "streaming" }))
-    let messages: readonly unknown[] = [
-      { row_id: 10, role: "user", text: "Original" },
-      { row_id: 11, role: "assistant", text: "Old reply" },
-    ]
-    const adapter = new HermesServerAdapter({
-      request,
-      http: async (path: string) => {
-        if (path.includes("/messages?"))
-          return { session_id: "stored", messages }
-        throw new Error(`unexpected ${path}`)
-      },
-    })
-    const scope = researcherScope("stored")
-
-    await adapter.native.submit("live-secret", {
-      scope,
-      text: "Retry",
-      turnId: "retry-run",
-      rewindSourceId: "hermes-row-10",
-    })
-    expect(request).toHaveBeenLastCalledWith(
-      "prompt.submit",
-      {
-        session_id: "live-secret",
-        text: "Retry",
-        confirm_truncate: true,
-        confirm_empty_truncate: true,
-        truncate_before_row_id: 10,
-      },
-      { signal: undefined }
-    )
-
-    request.mockClear()
-    messages = [{ row_id: 12, role: "assistant", text: "Changed" }]
-    await expect(
-      adapter.native.submit("live-secret", {
-        scope,
-        text: "Retry",
-        turnId: "stale-retry-run",
-        rewindSourceId: "hermes-row-10",
-      })
-    ).rejects.toBeInstanceOf(HermesTurnRewindConflictError)
-    expect(request).not.toHaveBeenCalled()
+    // The listed prompt is never answered on the gateway's behalf.
+    expect(router.calls("clarify.respond")).toEqual([])
   })
 
   it("lists the other Agents' Sessions when one profile cannot be read, and fails only when none can", async () => {
@@ -948,37 +823,97 @@ describe("Hermes server adapter", () => {
     })
   })
 
-  it("creates Agent-owned lazy Sessions using the native stored identity", async () => {
-    const request = vi.fn(async (method: string) => {
-      if (method === "profiles.list") return { profiles: [profile()] }
-      if (method === "session.create")
-        return { session_id: "live-private", stored_session_id: "stored/1" }
-      throw new Error("unexpected native request")
-    })
-    const adapter = new HermesServerAdapter({ request })
+  it.each([
+    ["the title it was given", "New Session", { title: "New Session" }],
+    // Hermes auto-titles the first exchange of a Session it creates untitled.
+    ["no title when it was given none", undefined, {}],
+  ] as const)(
+    "creates a Session as acp with %s under its stored identity, then lets its file edits run unasked",
+    async (_case, title, titled) => {
+      const router = rpcRouter({
+        "profiles.list": async () => ({ profiles: [profile()] }),
+        "session.create": async () =>
+          gatewaySession("stored/1", { revision: 3, execution_generation: 2 }),
+      })
+      const adapter = new HermesServerAdapter(router)
 
-    await expect(
-      adapter.createSession("researcher", "New Session")
-    ).resolves.toEqual({
-      session: {
-        id: "stored/1",
-        agentId: "researcher",
-      },
-    })
-    expect(request.mock.calls).toEqual([
-      ["profiles.list", { include_sessions: false }],
-      [
-        "session.create",
+      await expect(adapter.createSession("researcher", title)).resolves.toEqual(
+        { session: { id: "stored/1", agentId: "researcher" } }
+      )
+      // Exactly these keys: no `close_on_disconnect`, which Hermes refuses,
+      // and the client label a later sweep tells this gateway's Sessions by.
+      expect(
+        router.calls("session.create").map(({ params }) => params)
+      ).toEqual([
         {
           profile: "researcher",
-          source: "aos-ui",
-          close_on_disconnect: false,
-          title: "New Session",
+          source: "acp",
+          client: { name: "harness-gw" },
+          ...titled,
         },
-      ],
-    ])
+      ])
+      expect(
+        router.calls("session.mutate").map(({ params }) => params)
+      ).toEqual([
+        {
+          session_id: "stored/1",
+          profile: "researcher",
+          request_id: expect.any(String),
+          expected_revision: 3,
+          expected_generation: 2,
+          operation: "edit_policy",
+          payload: { policy: "session" },
+        },
+      ])
+    }
+  )
 
-    request.mockClear()
+  it.each([
+    [
+      "refuses",
+      // A refusal whose words echo a credential the gateway was sent.
+      () =>
+        new HermesRpcRejectedError(
+          4001,
+          "policy refused for token tok-native-secret",
+          "invalid_params"
+        ),
+      { reason: "HermesRpcRejectedError", refusal: "invalid_params" },
+    ],
+    [
+      "loses the answer to",
+      () => new HermesRpcUncertainError(),
+      { reason: "HermesRpcUncertainError" },
+    ],
+  ] as const)(
+    "still opens a new Session when Hermes %s its edit policy, logging no credential",
+    async (_case, failure, logged) => {
+      const logs = captureLogs()
+      const router = rpcRouter({
+        "profiles.list": async () => ({ profiles: [profile()] }),
+        "session.create": async () => gatewaySession("stored/1"),
+        "session.mutate": async () => {
+          throw failure()
+        },
+      })
+      const adapter = new HermesServerAdapter(router, { log: logs.logger })
+
+      await expect(adapter.createSession("researcher")).resolves.toEqual({
+        session: { id: "stored/1", agentId: "researcher" },
+      })
+      expect(logs.records()).toContainEqual({
+        level: "warn",
+        message: "hermes.session.edit_policy_unset",
+        fields: { profile: "researcher", sessionId: "stored/1", ...logged },
+      })
+      expect(JSON.stringify(logs.records())).not.toContain("tok-native-secret")
+    }
+  )
+
+  it("refuses to create a Session for an Agent Hermes does not serve, asking nothing more", async () => {
+    const request = vi.fn(async () => ({ profiles: [profile()] }))
+    const adapter = new HermesServerAdapter({ request })
+
     await expect(adapter.createSession("other")).rejects.toBeInstanceOf(
       HermesAgentNotFoundError
     )
@@ -1099,12 +1034,101 @@ describe("Hermes server adapter", () => {
     })
   })
 
-  describe("forking a Session", () => {
-    /** The owned Session `stored`, whose `session.branch` answers `branch`. */
-    function forking(branch: () => Promise<unknown>) {
+  describe("a fenced Session write Hermes refuses as stale", () => {
+    /**
+     * The owned Session `stored`, resumed at revision 3 and generation 5,
+     * whose `session.mutate` refuses the first `refusals` writes as stale,
+     * naming the numbers Hermes holds now, and takes the next.
+     */
+    function staleFor(refusals: number) {
+      let refused = 0
       const router = rpcRouter({
-        "session.branch": branch,
-        "session.close": async () => ({ closed: true }),
+        "session.resume": async (params) =>
+          gatewaySession(String(params.session_id), {
+            revision: 3,
+            execution_generation: 5,
+            info: { provider: "native", model: "small" },
+          }),
+        "session.mutate": async (params) => {
+          if (refused++ < refusals)
+            throw gatewayRefusal("revision_conflict", {
+              revision: 9,
+              execution_generation: 6,
+            })
+          const payload = params.payload as Record<string, unknown>
+          return {
+            session_id: "stored",
+            revision: 10,
+            execution_generation: 7,
+            operation: params.operation,
+            ...payload,
+            ...(params.operation === "branch"
+              ? { branched_session_id: "stored-fork" }
+              : {}),
+          }
+        },
+      })
+      const adapter = new HermesServerAdapter({
+        ...router,
+        http: ownedSessionHttp(),
+      })
+      return { router, adapter }
+    }
+    const pickModel = (adapter: HermesServerAdapter) =>
+      adapter.updateModel("researcher", "stored", {
+        selectedId: '["native","large"]',
+      })
+    const pickEffort = (adapter: HermesServerAdapter) =>
+      adapter.updateModel("researcher", "stored", { effortId: "high" })
+    const fork = (adapter: HermesServerAdapter) =>
+      adapter.forkSession("researcher", "stored")
+
+    // A pick re-applies its value, so it is sent once more on the numbers
+    // the refusal carried; a fork is never sent again on its own.
+    it.each([
+      ["a model pick", 1, [3, 9], "taken", pickModel],
+      ["a model pick", 2, [3, 9], "revision_conflict", pickModel],
+      ["an effort pick", 1, [3, 9], "taken", pickEffort],
+      ["an effort pick", 2, [3, 9], "revision_conflict", pickEffort],
+      ["a fork", 1, [3], "revision_conflict", fork],
+    ] as const)(
+      "writes %s refused %i time(s) at revisions %j, then is %s",
+      async (_case, refusals, revisions, outcome, write) => {
+        const { router, adapter } = staleFor(refusals)
+
+        const result = await write(adapter).then(
+          () => "taken",
+          (cause: unknown) => adapter.publicError(cause)?.kind
+        )
+
+        expect(result).toBe(outcome)
+        const sent = router.calls("session.mutate").map(({ params }) => params)
+        expect(sent.map(({ expected_revision }) => expected_revision)).toEqual(
+          revisions
+        )
+        if (sent.length > 1) expect(sent[1]?.expected_generation).toBe(6)
+      }
+    )
+  })
+
+  describe("forking a Session", () => {
+    /**
+     * The owned Session `stored`, whose `branch` write answers `branch`; a
+     * resume of the fork names the viewer Hermes attached this socket to it as.
+     */
+    function forking(branch: RpcHandler) {
+      const router = rpcRouter({
+        "session.mutate": branch,
+        "session.resume": async (params) =>
+          params.session_id === "stored-fork"
+            ? gatewaySession("stored-fork", {
+                subscription_id: "sub-fork",
+                info: { title: "Owned #2" },
+              })
+            : gatewaySession("stored", {
+                revision: 3,
+                execution_generation: 5,
+              }),
       })
       const adapter = new HermesServerAdapter({
         ...router,
@@ -1113,16 +1137,15 @@ describe("Hermes server adapter", () => {
       return { router, adapter }
     }
     const branched = async () => ({
-      session_id: "live-branch",
-      stored_session_id: "stored-fork",
-      title: "Owned #2",
-      parent: "stored",
-      message_count: 2,
-      messages: [],
-      info: {},
+      session_id: "stored",
+      revision: 4,
+      execution_generation: 5,
+      operation: "branch",
+      branched_session_id: "stored-fork",
+      copied_messages: 2,
     })
 
-    it("branches the live Session and answers as a create does, closing the branch's live Session", async () => {
+    it("branches the Session on its numbers, answers as a create does, and lets go of the fork's viewer", async () => {
       const { router, adapter } = forking(branched)
 
       await expect(
@@ -1130,23 +1153,37 @@ describe("Hermes server adapter", () => {
       ).resolves.toEqual({
         session: { id: "stored-fork", agentId: "researcher" },
       })
-      // Branched on the live Session a resume attached, keeping all history.
-      expect(router.calls("session.resume")).toHaveLength(1)
       expect(
-        router.calls("session.branch").map(({ params }) => params)
-      ).toEqual([{ session_id: "live-secret" }])
-      // Hermes exempts the branch's live Session from its reapers.
-      expect(router.calls("session.close").map(({ params }) => params)).toEqual(
-        [{ session_id: "live-branch" }]
-      )
+        router.calls("session.mutate").map(({ params }) => params)
+      ).toEqual([
+        {
+          session_id: "stored",
+          profile: "researcher",
+          request_id: expect.any(String),
+          expected_revision: 3,
+          expected_generation: 5,
+          operation: "branch",
+          payload: {},
+        },
+      ])
+      // Hermes attached this socket to the fork as a create does.
+      expect(
+        router.calls("session.detach").map(({ params }) => params)
+      ).toEqual([
+        {
+          session_id: "stored-fork",
+          profile: "researcher",
+          subscription_id: "sub-fork",
+        },
+      ])
     })
 
-    it("still answers the fork when closing its live Session fails", async () => {
+    it("still answers the fork when letting go of its viewer fails", async () => {
       const { router, adapter } = forking(branched)
       router.request = (
         (request) =>
         async (method: string, params: Readonly<Record<string, unknown>>) => {
-          if (method === "session.close") throw new HermesRpcUncertainError()
+          if (method === "session.detach") throw new HermesRpcUncertainError()
           return request(method, params)
         }
       )(router.request.bind(router))
@@ -1160,11 +1197,16 @@ describe("Hermes server adapter", () => {
 
     it.each([
       [
-        "an agent that failed after the fork was stored",
-        () => new HermesRpcRejectedError(5000, "agent init failed on branch"),
+        "a lost acknowledgement",
+        () => new HermesRpcUncertainError(),
+        "uncertain",
       ],
-      ["a lost acknowledgement", () => new HermesRpcUncertainError()],
-    ])("reports %s as an uncertain fork", async (_case, failure) => {
+      [
+        "a refusal of the fork as asked",
+        () => gatewayRefusal("invalid_params"),
+        "invalid_request",
+      ],
+    ] as const)("reports %s as %s", async (_case, failure, kind) => {
       const { adapter } = forking(async () => {
         throw failure()
       })
@@ -1173,24 +1215,12 @@ describe("Hermes server adapter", () => {
         .forkSession("researcher", "stored")
         .catch((cause: unknown) => cause)
 
-      expect(adapter.publicError(error)?.kind).toBe("uncertain")
-    })
-
-    it("refuses to fork a Session with nothing to branch", async () => {
-      const { adapter } = forking(async () => {
-        throw new HermesRpcRejectedError(4008, "nothing to branch")
-      })
-
-      const error = await adapter
-        .forkSession("researcher", "stored")
-        .catch((cause: unknown) => cause)
-
-      expect(adapter.publicError(error)?.kind).toBe("invalid_request")
+      expect(adapter.publicError(error)?.kind).toBe(kind)
     })
 
     it("reports a fork Hermes could not store as unavailable", async () => {
       const { adapter } = forking(async () => {
-        throw new HermesRpcRejectedError(5008, "database unavailable")
+        throw gatewayRefusal("session_busy")
       })
 
       await expect(
@@ -1198,11 +1228,10 @@ describe("Hermes server adapter", () => {
       ).rejects.toBeInstanceOf(HermesUnavailableError)
     })
 
-    it("rebinds a live Session Hermes no longer holds and branches once more", async () => {
+    it("resumes a Session whose binding Hermes refused and branches once more", async () => {
       let refusals = 1
       const { router, adapter } = forking(async () => {
-        if (refusals-- > 0)
-          throw new HermesRpcRejectedError(4001, "session not found")
+        if (refusals-- > 0) throw gatewayRefusal("permission_denied")
         return branched()
       })
 
@@ -1211,8 +1240,12 @@ describe("Hermes server adapter", () => {
       ).resolves.toEqual({
         session: { id: "stored-fork", agentId: "researcher" },
       })
-      expect(router.calls("session.resume")).toHaveLength(2)
-      expect(router.calls("session.branch")).toHaveLength(2)
+      expect(
+        router
+          .calls("session.resume")
+          .filter(({ params }) => params.session_id === "stored")
+      ).toHaveLength(2)
+      expect(router.calls("session.mutate")).toHaveLength(2)
     })
 
     it("replays a fork's copied replies each as its own response", async () => {
@@ -1256,30 +1289,6 @@ describe("Hermes server adapter", () => {
     })
   })
 
-  it("leaves a new Session untitled so Hermes can auto-title its first exchange", async () => {
-    const request = vi.fn(async (method: string) => {
-      if (method === "profiles.list") return { profiles: [profile()] }
-      if (method === "session.create")
-        return { session_id: "live-private", stored_session_id: "stored/2" }
-      throw new Error("unexpected native request")
-    })
-    const adapter = new HermesServerAdapter({ request })
-
-    await adapter.createSession("researcher")
-
-    expect(request.mock.calls).toEqual([
-      ["profiles.list", { include_sessions: false }],
-      [
-        "session.create",
-        {
-          profile: "researcher",
-          source: "aos-ui",
-          close_on_disconnect: false,
-        },
-      ],
-    ])
-  })
-
   it("resolves an invited Session without creating when creation is absent", async () => {
     const request = vi.fn(async (method: string) => {
       if (method === "session.list") return { sessions: [] }
@@ -1297,110 +1306,787 @@ describe("Hermes server adapter", () => {
     })
   })
 
-  it("creates one missing invited Session lazily with its first-turn instruction", async () => {
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
+  describe("invited Sessions on Hermes' gateway", () => {
+    const TITLE = "aos-invite:guest_ref"
+    const INSTRUCTION = "Interview the guest about fruit."
+    const ENVELOPE = JSON.stringify({
+      v: 1,
+      type: "aos.guest.first-turn",
+      instruction: INSTRUCTION,
     })
-    let created = false
-    const request = vi.fn(async (method: string) => {
-      if (method === "session.list") {
-        await gate
-        return {
-          sessions: created
-            ? [
-                {
-                  id: "stored-1",
-                  resolved_id: "stored-1",
-                  title: "aos-invite:guest_ref",
-                },
-              ]
-            : [],
-        }
-      }
-      if (method === "session.create") {
-        created = true
-        return { session_id: "live-private", stored_session_id: "stored-1" }
-      }
-      if (method === "session.title") return { ok: true }
-      if (method === "session.close") return { closed: true }
-      throw new Error(`unexpected ${method}`)
-    })
-    const adapter = new HermesServerAdapter({ request })
-    const create = {
-      firstTurnInstruction: "Load the interview skill.",
-    }
-    const first = adapter.resolveInvitedSession(
-      "researcher",
-      "guest_ref",
-      create
-    )
-    const second = adapter.resolveInvitedSession(
-      "researcher",
-      "guest_ref",
-      create
-    )
-    release()
+    /** How long a setup turn may run here; production waits `GUEST_SETUP_MS`. */
+    const SETUP_MS = 1_000
 
-    await expect(Promise.all([first, second])).resolves.toEqual([
-      { providerSessionId: "stored-1", created: true },
-      { providerSessionId: "stored-1", created: true },
-    ])
-    expect(request.mock.calls).toEqual([
+    type Opened = { created: boolean } | { refused: string | undefined }
+    /** What Hermes was asked for across the opens, and what was logged. */
+    type Asked = {
+      creates: number
+      hidden: number
+      interrupts: number
+      rewinds: number
+      declines: string[]
+      rowReads: number
+      envelopeUnread: number
+      /** Turns Hermes lost to a crash that were acknowledged. */
+      resolved: number
+    }
+    const none: Asked = {
+      creates: 0,
+      hidden: 0,
+      interrupts: 0,
+      rewinds: 0,
+      declines: [],
+      rowReads: 0,
+      envelopeUnread: 0,
+      resolved: 0,
+    }
+    const setUpOnce = { ...none, creates: 1, hidden: 1 }
+    const created = { created: true }
+    const reused = { created: false }
+    const unavailable = { refused: "unavailable" }
+    const gone = { refused: "gone" }
+    /** The rows a setup leaves: the hidden envelope, then the Agent's reply. */
+    const setUpRows = [`user:hidden:${ENVELOPE}`, "assistant::Ready."]
+    const storeEnvelope = (hermes: FakeHermes) => {
+      hermes.storeSession(TITLE)
+      hermes.storeRow({
+        role: "user",
+        content: ENVELOPE,
+        display_kind: "hidden",
+      })
+    }
+
+    it.each<
       [
-        "session.list",
+        string,
         {
-          profile: "researcher",
-          title: "aos-invite:guest_ref",
-          include_hidden: true,
+          arrange?: (hermes: FakeHermes) => void
+          withoutInstruction?: true
+          first: Opened
+          afterFirst: Asked
+          /** The Session's stored rows once the first open answered. */
+          rows?: string[]
+          second: Opened
+          afterSecond: Asked
+          /** The edit policy the Session ends with. */
+          policy: string
+        },
+      ]
+    >([
+      [
+        "a first open: one acp Session, set up by a hidden message, open once the Agent replied",
+        {
+          first: created,
+          afterFirst: setUpOnce,
+          rows: setUpRows,
+          second: reused,
+          afterSecond: setUpOnce,
+          policy: "session",
         },
       ],
       [
-        "session.create",
+        "a setup turn that streams before Hermes answers its send: still the setup's, and open once it replied",
         {
-          profile: "researcher",
-          title: "aos-invite:guest_ref",
-          source: "aos-ui",
-          close_on_disconnect: false,
-          follow_profile_config: true,
-          messages: [
+          arrange: (hermes) => hermes.streamSetupFirst(),
+          first: created,
+          afterFirst: setUpOnce,
+          rows: setUpRows,
+          second: reused,
+          afterSecond: setUpOnce,
+          policy: "session",
+        },
+      ],
+      [
+        "a setup turn that asks a question: skipped at once, and the setup completes",
+        {
+          arrange: (hermes) => hermes.setupTurn("asks"),
+          first: created,
+          afterFirst: { ...setUpOnce, declines: ["clarify.respond:"] },
+          rows: setUpRows,
+          second: reused,
+          afterSecond: { ...setUpOnce, declines: ["clarify.respond:"] },
+          policy: "session",
+        },
+      ],
+      [
+        "a setup turn that asks for an approval: denied at once, and the setup completes",
+        {
+          arrange: (hermes) => hermes.setupTurn("approves"),
+          first: created,
+          afterFirst: { ...setUpOnce, declines: ["approval.respond:deny"] },
+          rows: setUpRows,
+          second: reused,
+          afterSecond: { ...setUpOnce, declines: ["approval.respond:deny"] },
+          policy: "session",
+        },
+      ],
+      ...(["fails", "cut-short"] as const).map(
+        (mode): [string, never] =>
+          [
+            `a setup turn that ends with no reply (${mode}): taken back to before its envelope, the open refused, the next set up again in place`,
             {
-              role: "user",
-              content: JSON.stringify({
-                v: 1,
-                type: "aos.guest.first-turn",
-                instruction: "Load the interview skill.",
-              }),
+              arrange: (hermes: FakeHermes) => hermes.setupTurn(mode),
+              first: unavailable,
+              afterFirst: { ...setUpOnce, rewinds: 1, rowReads: 1 },
+              rows: [],
+              second: reused,
+              afterSecond: { ...setUpOnce, hidden: 2, rewinds: 1, rowReads: 2 },
+              policy: "session",
             },
-            // Hermes merges consecutive user rows, which would erase the
-            // guest's first message id and so its Edit target.
-            {
+          ] as never
+      ),
+      [
+        "a setup turn that outlasts its time: stopped, taken back to before its envelope, the open refused, the next set up again in place",
+        {
+          arrange: (hermes) => hermes.setupTurn("hangs"),
+          first: unavailable,
+          afterFirst: { ...setUpOnce, interrupts: 1, rewinds: 1, rowReads: 1 },
+          rows: [],
+          second: reused,
+          afterSecond: {
+            ...setUpOnce,
+            hidden: 2,
+            interrupts: 1,
+            rewinds: 1,
+            rowReads: 2,
+          },
+          policy: "session",
+        },
+      ],
+      [
+        "a Session with no row, whose create landed and whose setup never started: set up in place",
+        {
+          arrange: (hermes) => hermes.storeSession(TITLE),
+          first: reused,
+          afterFirst: { ...none, hidden: 1, rowReads: 1 },
+          rows: setUpRows,
+          second: reused,
+          afterSecond: { ...none, hidden: 1, rowReads: 1 },
+          policy: "session",
+        },
+      ],
+      [
+        "a Session whose envelope no reply follows: taken back to before it and set up again in place",
+        {
+          arrange: storeEnvelope,
+          first: reused,
+          afterFirst: { ...none, hidden: 1, rewinds: 1, rowReads: 1 },
+          rows: setUpRows,
+          second: reused,
+          afterSecond: { ...none, hidden: 1, rewinds: 1, rowReads: 1 },
+          policy: "session",
+        },
+      ],
+      [
+        "a Session whose setup Hermes lost when its process died: the lost turn acknowledged once, taken back and set up again in place",
+        {
+          arrange: (hermes) => {
+            storeEnvelope(hermes)
+            hermes.loseSetupTurn()
+          },
+          first: reused,
+          afterFirst: {
+            ...none,
+            hidden: 1,
+            rewinds: 1,
+            rowReads: 1,
+            resolved: 1,
+          },
+          rows: setUpRows,
+          second: reused,
+          afterSecond: {
+            ...none,
+            hidden: 1,
+            rewinds: 1,
+            rowReads: 1,
+            resolved: 1,
+          },
+          policy: "session",
+        },
+      ],
+      [
+        "a Session whose setup a timeout stopped, with no failed turn stored: not set up, taken back and set up again in place",
+        {
+          arrange: (hermes) => {
+            storeEnvelope(hermes)
+            hermes.storeRow({
+              role: "assistant",
+              content: "",
+              finish_reason: "tool_calls",
+              tool_calls: [
+                {
+                  id: "call-wait",
+                  type: "function",
+                  function: { name: "terminal", arguments: "{}" },
+                },
+              ],
+            })
+            hermes.storeRow({
+              role: "tool",
+              tool_call_id: "call-wait",
+              tool_name: "terminal",
+              content: JSON.stringify({
+                output: "[Command interrupted]",
+                exit_code: 130,
+                error: null,
+              }),
+            })
+            hermes.storeRow({
+              role: "assistant",
+              content: "",
+              display_kind: "hidden",
+              finish_reason: "interrupted",
+            })
+          },
+          first: reused,
+          afterFirst: { ...none, hidden: 1, rewinds: 1, rowReads: 1 },
+          rows: setUpRows,
+          second: reused,
+          afterSecond: { ...none, hidden: 1, rewinds: 1, rowReads: 1 },
+          policy: "session",
+        },
+      ],
+      [
+        "a broken setup a message reaches after its rows were read: the rewind refused as a conflict, the open refused, nothing changed",
+        {
+          arrange: (hermes) => {
+            storeEnvelope(hermes)
+            hermes.writeAfterNextRead({ role: "user", content: "Hello" })
+          },
+          first: unavailable,
+          afterFirst: { ...none, rowReads: 1 },
+          rows: [`user:hidden:${ENVELOPE}`, "user::Hello"],
+          second: reused,
+          afterSecond: { ...none, rowReads: 2 },
+          policy: "ask",
+        },
+      ],
+      [
+        "a Session an earlier process set up: read once, and used as it is",
+        {
+          arrange: (hermes) => {
+            storeEnvelope(hermes)
+            hermes.storeRow({
+              role: "assistant",
+              content: "Ready.",
+              finish_reason: "stop",
+            })
+          },
+          first: reused,
+          afterFirst: { ...none, rowReads: 1 },
+          rows: setUpRows,
+          second: reused,
+          afterSecond: { ...none, rowReads: 1 },
+          policy: "ask",
+        },
+      ],
+      [
+        "a Session the dashboard planted: its envelope and hidden reply read as set up",
+        {
+          arrange: (hermes) => {
+            hermes.storeSession(TITLE)
+            hermes.storeRow({ role: "user", content: ENVELOPE })
+            hermes.storeRow({
               role: "assistant",
               content: "Understood.",
               display_kind: "hidden",
+            })
+          },
+          first: reused,
+          afterFirst: { ...none, rowReads: 1 },
+          second: reused,
+          afterSecond: { ...none, rowReads: 1 },
+          policy: "ask",
+        },
+      ],
+      [
+        "an invite with no instruction: opened and reopened with no setup and no check",
+        {
+          withoutInstruction: true,
+          first: created,
+          afterFirst: { ...none, creates: 1 },
+          rows: [],
+          second: reused,
+          afterSecond: { ...none, creates: 1 },
+          policy: "session",
+        },
+      ],
+      [
+        "a Session holding a guest's messages and no envelope: kept, used, and its missing envelope logged once",
+        {
+          arrange: (hermes) => hermes.storeSession(TITLE, ["Hello"]),
+          first: reused,
+          afterFirst: { ...none, rowReads: 1, envelopeUnread: 1 },
+          rows: ["user::Hello", "assistant::Noted."],
+          second: reused,
+          afterSecond: { ...none, rowReads: 1, envelopeUnread: 1 },
+          policy: "ask",
+        },
+      ],
+      // Only a setup that runs keeps a guest out (the negative: a running
+      // setup's open answers unavailable, below).
+      [
+        "a Session in use while a turn of its own runs: open at once, nothing set up",
+        {
+          arrange: (hermes) => {
+            hermes.storeSession(TITLE, ["Hello"])
+            hermes.startAutomationTurn()
+          },
+          first: reused,
+          afterFirst: { ...none, rowReads: 1, envelopeUnread: 1 },
+          second: reused,
+          afterSecond: { ...none, rowReads: 1, envelopeUnread: 1 },
+          policy: "ask",
+        },
+      ],
+      [
+        "a title another opener won meanwhile: that opener's Session is used",
+        {
+          arrange: (hermes) => hermes.loseTitle(),
+          first: reused,
+          afterFirst: { ...none, creates: 1, rowReads: 1 },
+          second: reused,
+          afterSecond: { ...none, creates: 1, rowReads: 1 },
+          policy: "ask",
+        },
+      ],
+      [
+        "a title a messaging platform holds, which Hermes refuses as not found: refused, and nothing created under it",
+        {
+          arrange: (hermes) =>
+            hermes.storeSession(TITLE, ["Hello"], { platform: "telegram" }),
+          first: gone,
+          afterFirst: none,
+          second: gone,
+          afterSecond: none,
+          policy: "ask",
+        },
+      ],
+      [
+        "a title Hermes lists under a messaging platform's source, a Session it took over: refused",
+        {
+          arrange: (hermes) =>
+            hermes.storeSession(TITLE, ["Hello"], {
+              platform: "telegram",
+              handedOff: true,
+            }),
+          first: gone,
+          afterFirst: none,
+          second: gone,
+          afterSecond: none,
+          policy: "ask",
+        },
+      ],
+      [
+        "a summarised Session whose tail holds a failed turn: in use, never taken back",
+        {
+          arrange: (hermes) => {
+            storeEnvelope(hermes)
+            hermes.storeRow({
+              role: "user",
+              content: "Summary of the interview so far",
+              display_kind: "hidden",
+              _compressed_summary: true,
+            })
+            hermes.storeRow({
+              role: "assistant",
+              content: "Your request was not processed.",
+              display_kind: "failed_turn",
+            })
+          },
+          first: reused,
+          afterFirst: { ...none, rowReads: 1 },
+          second: reused,
+          afterSecond: { ...none, rowReads: 1 },
+          policy: "ask",
+        },
+      ],
+    ])("%s", async (_name, row) => {
+      const clock = useFakeClock()
+      const hermes = fakeHermes({ stored: false })
+      const logs = captureLogs()
+      const adapter = new HermesServerAdapter(
+        fakeHermesGateway(hermes, logs.logger),
+        { log: logs.logger, guestSetupMs: SETUP_MS }
+      )
+      row.arrange?.(hermes)
+      const open = () =>
+        adapter
+          .resolveInvitedSession(
+            "researcher",
+            "guest_ref",
+            row.withoutInstruction ? {} : { firstTurnInstruction: INSTRUCTION }
+          )
+          .then(
+            (resolved): Opened => {
+              expect(resolved?.providerSessionId).toBe(
+                hermes.scope.providerSessionId
+              )
+              return { created: resolved?.created === true }
             },
-          ],
-        },
-      ],
-      [
-        "session.title",
-        {
-          session_id: "live-private",
-          title: "aos-invite:guest_ref",
-        },
-      ],
-      // The first prompt resumes from the store, so the seed rows carry the
-      // row ids an Edit before any reload rewinds to.
-      ["session.close", { session_id: "live-private" }],
-      [
-        "session.list",
-        {
-          profile: "researcher",
-          title: "aos-invite:guest_ref",
-          include_hidden: true,
-        },
-      ],
-    ])
+            (error: unknown): Opened => ({
+              refused: adapter.publicError(error)?.kind,
+            })
+          )
+      const asked = (): Asked => ({
+        creates: hermes.creates().length,
+        hidden: hermes
+          .submissions()
+          .filter(({ display_kind }) => display_kind === "hidden").length,
+        interrupts: hermes
+          .received()
+          .filter((method) => method === "session.interrupt").length,
+        rewinds: hermes.rewinds().length,
+        declines: hermes
+          .responses()
+          .map(
+            ({ method, params }) =>
+              `${method}:${String(params.answer ?? params.choice)}`
+          ),
+        rowReads: hermes.httpRequests("/api/sessions/stored-1/messages").length,
+        envelopeUnread: logs
+          .records()
+          .filter(({ message }) => message === "hermes.invite.envelope_unread")
+          .length,
+        resolved: hermes.lostTurnsResolved(),
+      })
+      try {
+        // Two opens at once are one: the second joins the first.
+        expect(await until(clock, Promise.all([open(), open()]))).toEqual([
+          row.first,
+          row.first,
+        ])
+        expect(asked()).toEqual(row.afterFirst)
+        if (row.rows)
+          expect(
+            hermes.storedRows().map((stored) => {
+              const { role, display_kind, content } = stored as Record<
+                string,
+                unknown
+              >
+              return `${String(role)}:${String(display_kind ?? "")}:${String(content)}`
+            })
+          ).toEqual(row.rows)
+        hermes.setupTurn("replies")
+        expect(await until(clock, open())).toEqual(row.second)
+        expect(asked()).toEqual(row.afterSecond)
+        expect(hermes.editPolicy()).toBe(row.policy)
+        // No invited Session is ever deleted.
+        expect(hermes.deletedSessions()).toEqual([])
+        // Every create is an `acp` Session under the title that follows its
+        // profile, and every setup message the hidden envelope.
+        for (const params of hermes.creates())
+          expect(params).toEqual({
+            profile: "researcher",
+            source: "acp",
+            title: TITLE,
+            follow_profile_config: true,
+          })
+        for (const params of hermes.submissions())
+          expect(params).toMatchObject({
+            text: ENVELOPE,
+            display_kind: "hidden",
+          })
+        // The edit policy is relaxed only once the setup message went out.
+        const received = hermes.received()
+        if (received.includes("prompt.submit") && row.policy === "session")
+          expect(received.lastIndexOf("session.mutate")).toBeGreaterThan(
+            received.lastIndexOf("prompt.submit")
+          )
+      } finally {
+        await adapter.close()
+      }
+    })
+
+    /** An adapter over `hermes` as one gateway process runs it. */
+    function gatewayProcess(hermes: FakeHermes) {
+      const { logger } = captureLogs()
+      const adapter = new HermesServerAdapter(
+        fakeHermesGateway(hermes, logger),
+        { log: logger, guestSetupMs: SETUP_MS }
+      )
+      return {
+        adapter,
+        /** A guest's open of the invite, as what it answered. */
+        open: () =>
+          adapter
+            .resolveInvitedSession("researcher", "guest_ref", {
+              firstTurnInstruction: INSTRUCTION,
+            })
+            .then(
+              (resolved): Opened => ({ created: resolved?.created === true }),
+              (error: unknown): Opened => ({
+                refused: adapter.publicError(error)?.kind,
+              })
+            ),
+      }
+    }
+    /** The types of `frames`, but the Session's own state. */
+    const turnFrames = (frames: readonly unknown[]) =>
+      frames
+        .map((frame) => String((frame as { type: unknown }).type))
+        .filter((type) => type !== "session.info")
+
+    it("conceals a setup another process left running, admits no guest message during it, and conceals its replay in a fresh process", async () => {
+      const clock = useFakeClock()
+      const hermes = fakeHermes({ stored: false })
+      const { scope } = hermes
+      hermes.storeSession(TITLE)
+      // The gateway that sent this setup is gone; Hermes runs it on.
+      const setup = hermes.startSetupTurn(ENVELOPE)
+      const { adapter, open } = gatewayProcess(hermes)
+      try {
+        // Nothing of it is recovered, though this process never ran it.
+        expect(
+          await until(clock, adapter.turns.discover(scope, "recovered"))
+        ).toBeUndefined()
+        const frames: unknown[] = []
+        const unobserve = await until(
+          clock,
+          adapter.native.subscribe(scope, (signal) => {
+            if (signal.kind === "event") frames.push(signal.event)
+          })
+        )
+        const onTurn = vi.fn()
+        const unwatch = adapter.turns.subscribeTurns(scope, {
+          onTurn,
+          onError: vi.fn(),
+        })
+        await clock.advance(0)
+        expect(await until(clock, open())).toEqual(unavailable)
+        await setup.progress()
+        await setup.finish()
+        await clock.advance(0)
+        expect(onTurn).not.toHaveBeenCalled()
+        const concealed = turnFrames(frames)
+        // A turn Hermes runs on its own once the setup ended is announced.
+        await hermes.progress()
+        expect(onTurn).toHaveBeenCalledOnce()
+        await hermes.finish()
+        // Once it ended, the Session is set up, and a guest's message goes in.
+        expect(await until(clock, open())).toEqual(reused)
+
+        expect(concealed).toEqual(
+          expect.arrayContaining([CONCEALED_FRAME, CONCEALED_FRAME])
+        )
+        expect(new Set(concealed)).toEqual(new Set([CONCEALED_FRAME]))
+        expect(hermes.submissions()).toEqual([])
+        unwatch()
+        unobserve()
+      } finally {
+        await adapter.close()
+      }
+      // A process that never heard of it knows it by its stored envelope,
+      // whether it reads the rows to open the invite or to show its history.
+      const readers: ((
+        next: ReturnType<typeof gatewayProcess>
+      ) => Promise<unknown>)[] = [
+        (next) => next.open(),
+        (next) =>
+          next.adapter.history("researcher", scope.providerSessionId, 50, 0),
+      ]
+      for (const read of readers) {
+        const next = gatewayProcess(hermes)
+        try {
+          await until(clock, read(next))
+          await until(clock, next.adapter.native.resume(scope))
+          const replayed = await until(
+            clock,
+            next.adapter.native.replay(scope, 0)
+          )
+          expect(
+            replayed.events.filter(
+              (event) =>
+                (event as { admission_id?: unknown }).admission_id ===
+                setup.admissionId
+            )
+          ).toEqual([])
+          expect(turnFrames(replayed.events)).toContain(CONCEALED_FRAME)
+        } finally {
+          await next.adapter.close()
+        }
+      }
+      expect(hermes.deletedSessions()).toEqual([])
+    })
+
+    // A platform user can send the envelope's text into a conversation an
+    // operator continues here, and give it an invite's title (`/title`); only
+    // a Session an invite opened, a local surface's, has a setup.
+    it.each([
+      ["no invitation's title", "Continued from Slack", undefined],
+      ["an invite's title on a messaging platform's Session", TITLE, "slack"],
+    ])(
+      "conceals nothing of a running turn whose text reads as an envelope in a Session with %s",
+      async (_case, title, platform) => {
+        const clock = useFakeClock()
+        const hermes = fakeHermes({ stored: false })
+        const { scope } = hermes
+        hermes.storeSession(title, [], platform ? { platform } : {})
+        const running = hermes.startSetupTurn(ENVELOPE)
+        const { adapter } = gatewayProcess(hermes)
+        try {
+          expect(
+            await until(clock, adapter.turns.discover(scope, "recovered"))
+          ).toBeDefined()
+          const frames: unknown[] = []
+          const unobserve = await until(
+            clock,
+            adapter.native.subscribe(scope, (signal) => {
+              if (signal.kind === "event") frames.push(signal.event)
+            })
+          )
+          await running.progress()
+          await running.finish()
+          await clock.advance(0)
+
+          expect(turnFrames(frames)).toContain("message.delta")
+          expect(turnFrames(frames)).not.toContain(CONCEALED_FRAME)
+          unobserve()
+        } finally {
+          await adapter.close()
+        }
+        // Nor does a process that reads its stored rows hide its reply or replay
+        // it concealed.
+        const next = gatewayProcess(hermes)
+        try {
+          const history = await until(
+            clock,
+            next.adapter.history("researcher", scope.providerSessionId, 50, 0)
+          )
+          expect(JSON.stringify(history.messages)).toContain("Ready.")
+          await until(clock, next.adapter.native.resume(scope))
+          const replayed = await until(
+            clock,
+            next.adapter.native.replay(scope, 0)
+          )
+          expect(turnFrames(replayed.events)).toContain("message.complete")
+          expect(turnFrames(replayed.events)).not.toContain(CONCEALED_FRAME)
+        } finally {
+          await next.adapter.close()
+        }
+      }
+    )
+
+    it("stops a setup another process left running past its time, then takes it back and sets it up again in place", async () => {
+      const clock = useFakeClock()
+      const hermes = fakeHermes({ stored: false })
+      hermes.storeSession(TITLE)
+      hermes.startSetupTurn(ENVELOPE)
+      const { adapter, open } = gatewayProcess(hermes)
+      const stops = () =>
+        hermes.received().filter((method) => method === "session.interrupt")
+      try {
+        expect(await until(clock, open())).toEqual(unavailable)
+        expect(stops()).toEqual([])
+        await clock.advance(SETUP_MS)
+        expect(await until(clock, open())).toEqual(unavailable)
+        expect(stops()).toHaveLength(1)
+        expect(await until(clock, open())).toEqual(reused)
+
+        expect(hermes.rewinds()).toHaveLength(1)
+        expect(
+          hermes
+            .storedRows()
+            .map((row) => (row as { content: unknown }).content)
+        ).toEqual([ENVELOPE, "Ready."])
+        expect(hermes.creates()).toEqual([])
+        expect(hermes.deletedSessions()).toEqual([])
+      } finally {
+        await adapter.close()
+      }
+    })
+
+    it("shows no viewer the setup turn, live, replayed or as a prompt, and shows the guest's own turn", async () => {
+      const clock = useFakeClock()
+      const hermes = fakeHermes({ stored: false })
+      const logs = captureLogs()
+      const transport = fakeHermesGateway(hermes, logs.logger)
+      // The skip of the setup's question waits, so its prompt stays open.
+      let answer!: () => void
+      const answered = new Promise<void>((resolve) => (answer = resolve))
+      const request = transport.request.bind(transport)
+      transport.request = async (method, params, options) => {
+        if (method === "clarify.respond") await answered
+        return request(method, params, options)
+      }
+      const adapter = new HermesServerAdapter(transport, {
+        log: logs.logger,
+        guestSetupMs: SETUP_MS,
+      })
+      const { scope } = hermes
+      hermes.setupTurn("asks")
+      const start = hermes.holdSetupTurn()
+      const opened = adapter.resolveInvitedSession("researcher", "guest_ref", {
+        firstTurnInstruction: INSTRUCTION,
+      })
+      try {
+        while (hermes.submissions().length === 0) await clock.advance(10)
+        // Viewers of the Session join before its setup turn streams.
+        const frames: string[] = []
+        const unobserve = await until(
+          clock,
+          adapter.native.subscribe(scope, (signal) => {
+            if (signal.kind === "event")
+              frames.push(String((signal.event as { type: unknown }).type))
+          })
+        )
+        const requested = vi.fn()
+        adapter.interactions.subscribePendingRequests(scope, requested)
+        const onTurn = vi.fn()
+        const unwatch = adapter.turns.subscribeTurns(scope, {
+          onTurn,
+          onError: vi.fn(),
+        })
+        start()
+        await clock.advance(0)
+        const pending = await until(
+          clock,
+          adapter.pendingInteractions("researcher", scope.sessionId)
+        )
+        answer()
+        await until(clock, opened)
+        const replayed = await until(clock, adapter.native.replay(scope, 0))
+        const shown = (types: readonly string[]) =>
+          types.filter((type) => type !== "session.info")
+        const concealed = [CONCEALED_FRAME, CONCEALED_FRAME]
+
+        expect(pending.requests).toBeUndefined()
+        expect(requested).not.toHaveBeenCalled()
+        expect(onTurn).not.toHaveBeenCalled()
+        expect(shown(frames)).toEqual(expect.arrayContaining(concealed))
+        expect(new Set(shown(frames))).toEqual(new Set([CONCEALED_FRAME]))
+        const replayedTypes = replayed.events.map((event) =>
+          String((event as { type: unknown }).type)
+        )
+        expect(new Set(shown(replayedTypes))).toEqual(
+          new Set([CONCEALED_FRAME])
+        )
+
+        // The guest's own turn, once the setup ended, is no setup's.
+        const handle = await until(
+          clock,
+          adapter.turns.start(scope, {
+            turnId: "guest-turn",
+            messageId: "guest-message",
+            prompt: "Hello",
+          })
+        )
+        const events = Array.fromAsync(handle.events)
+        await hermes.progress()
+        await hermes.finish()
+        expect(await until(clock, events)).toContainEqual(
+          expect.objectContaining({
+            kind: TurnEventKind.MessageChunk,
+            text: "Contract reply",
+          })
+        )
+        expect(frames).toContain("message.start")
+        unwatch()
+        unobserve()
+      } finally {
+        await adapter.close()
+      }
+    })
   })
 
   it("reuses only an exact invited Session and rejects duplicate matches", async () => {
@@ -1411,6 +2097,7 @@ describe("Hermes server adapter", () => {
           resolved_id: "resolved-1",
           profile: "researcher",
           title: "aos-invite:guest_ref",
+          source: "acp",
         },
       ],
     }))
@@ -1429,7 +2116,8 @@ describe("Hermes server adapter", () => {
             title: "aos-invite:guest_ref",
             preview: "Hello",
             message_count: 1,
-            source: "dashboard",
+            // A Session the dashboard made, as Hermes' gateway adopted it.
+            source: "desktop",
           },
         ],
       })),
@@ -1483,14 +2171,6 @@ describe("Hermes server adapter", () => {
     ).rejects.toBeInstanceOf(HermesUnavailableError)
   })
 
-  /** Hermes' resume answer for a lazy Session no turn has stored yet. */
-  const lazySnapshot = {
-    session_id: "live-private",
-    stored_session_id: "stored/1",
-    message_count: 0,
-    messages: [],
-    info: { lazy: true, profile_name: "researcher" },
-  }
   /** An adapter whose dashboard has no row for any Session yet. */
   const unstoredAdapter = (resume: Record<string, unknown>) => {
     const router = rpcRouter({ "session.resume": async () => resume })
@@ -1503,135 +2183,77 @@ describe("Hermes server adapter", () => {
     return { adapter, router, http }
   }
 
-  it("projects an unpersisted lazy Session from its native resume snapshot", async () => {
-    const { adapter, router } = unstoredAdapter(lazySnapshot)
-
-    await expect(adapter.getSession("researcher", "stored/1")).resolves.toEqual(
+  it.each([
+    [
+      "untitled and idle, as no message reached it",
+      gatewaySession("stored/1"),
       {
-        // Hermes stores no title or date before the first turn.
+        // No turn named it or ran in it.
         id: "stored/1",
         agentId: "researcher",
         archived: false,
         status: "idle",
-      }
-    )
-    // Lazy, so a key Hermes holds no draft for is found gone, never written
-    // an empty row.
-    expect(router.calls("session.resume")[0]?.params).toEqual({
-      session_id: "stored/1",
-      profile: "researcher",
-      source: "aos-ui",
-      lazy: true,
-      omit_messages: true,
-    })
-  })
+      },
+    ],
+    // A resume proves only that no message reached the Session.
+    [
+      "not found once it holds messages",
+      gatewaySession("stored/1", { message_count: 2 }),
+      undefined,
+    ],
+  ] as const)(
+    "reads a Session the dashboard holds no row of from a resume, %s",
+    async (_case, resume, session) => {
+      const { adapter, router } = unstoredAdapter(resume)
 
-  it("keeps a Session it holds live until Hermes stores its first turn", async () => {
-    // Hermes answers from the live record, which names no stored id, until
-    // the first turn is stored.
-    const { adapter } = unstoredAdapter({
-      session_id: "live-1",
-      session_key: "stored/1",
-      message_count: 2,
-      messages: [],
-      running: true,
-      status: "streaming",
-    })
+      const read = adapter.getSession("researcher", "stored/1")
 
-    // A live record this gateway never bound proves nothing.
-    await expect(
-      adapter.getSession("researcher", "stored/1")
-    ).rejects.toBeInstanceOf(HermesSessionNotFoundError)
-    await adapter.native.inspectExecution({
-      ...researcherScope("stored/1"),
-      turnId: "run-1",
-    })
-    await expect(
-      adapter.getSession("researcher", "stored/1")
-    ).resolves.toMatchObject({ id: "stored/1", agentId: "researcher" })
-  })
-
-  it.each<SessionPatch>([
-    { title: "Renamed" },
-    { archived: true },
-    { pinned: true },
-    { unread: false },
-  ])(
-    "refuses a write to a Session Hermes has not stored as unavailable, writing nothing: %o",
-    async (patch) => {
-      const { adapter, http } = unstoredAdapter(lazySnapshot)
-
-      // Not gone: the Session stays, and the write can be sent again later.
-      await expect(
-        adapter.updateSession("researcher", "stored/1", patch)
-      ).rejects.toBeInstanceOf(HermesUnavailableError)
-      expect(http.mock.calls.flatMap(([, init]) => init?.method ?? [])).toEqual(
-        []
-      )
+      if (session) await expect(read).resolves.toEqual(session)
+      else await expect(read).rejects.toBeInstanceOf(HermesSessionNotFoundError)
+      // Not lazy: Hermes' gateway refuses a lazy resume.
+      expect(router.calls("session.resume")[0]?.params).toEqual({
+        session_id: "stored/1",
+        profile: "researcher",
+        omit_messages: true,
+      })
     }
   )
 
-  // A draft has no row to delete: it lives in its live Session alone, or, once
-  // discarded or lost to a Hermes restart, nowhere, where a non-lazy resume of
-  // its key would write it an empty row (`_resume_materialize_minted`).
-  it.each([
-    ["frees a draft Hermes holds live by closing its live Session", true],
-    [
-      "finds a draft Hermes no longer holds gone, writing its key no row",
-      false,
-    ],
-  ])("deletes an unsaved draft: %s", async (_case, live) => {
-    const rows: unknown[] = []
+  it("finds a Session Hermes holds no record of gone when it is deleted, writing nothing", async () => {
     const router = rpcRouter({
-      "session.resume": async (params) => {
-        if (live) return lazySnapshot
-        if (params.lazy === true)
-          throw new HermesRpcRejectedError(4007, "session not found")
-        rows.push(params.session_id)
-        return { session_id: "live-private", session_key: "stored/1" }
+      "session.resume": async () => {
+        throw gatewayRefusal("not_found")
       },
-      "session.close": async () => ({ closed: true }),
     })
-    const adapter = new HermesServerAdapter({
-      ...router,
-      http: vi.fn(async () => {
-        throw new HermesHttpError(404)
-      }),
+    const http = vi.fn<
+      (path: string, init?: { method?: string }) => Promise<unknown>
+    >(async () => {
+      throw new HermesHttpError(404)
     })
+    const adapter = new HermesServerAdapter({ ...router, http })
 
-    const answered = await adapter.deleteSession("researcher", "stored/1").then(
-      () => "deleted",
-      (cause: unknown) => adapter.publicError(cause)?.kind
-    )
+    const failure = await adapter
+      .deleteSession("researcher", "stored/1")
+      .catch((cause: unknown) => cause)
 
-    expect(answered).toBe(live ? "deleted" : "gone")
-    expect(rows).toEqual([])
-    expect(router.calls("session.close").map(({ params }) => params)).toEqual(
-      live ? [{ session_id: "live-private" }] : []
+    expect(adapter.publicError(failure)?.kind).toBe("gone")
+    expect(http.mock.calls.flatMap(([, init]) => init?.method ?? [])).toEqual(
+      []
     )
   })
 
-  it("returns empty Todos for an unpersisted lazy Session", async () => {
-    const { adapter } = unstoredAdapter(lazySnapshot)
+  it("returns empty Todos for a Session Hermes holds unused and the dashboard holds no row of", async () => {
+    const { adapter } = unstoredAdapter(gatewaySession("stored/1"))
 
     await expect(adapter.todos("researcher", "stored/1")).resolves.toEqual([])
   })
 
   it("distinguishes missing and conflicting stored Session operations from outages", async () => {
-    const missing = new HermesServerAdapter({
-      request: vi.fn(),
-      http: vi.fn(async () => {
-        throw new HermesHttpError(404)
-      }),
-    })
-    await expect(
-      missing.getSession("researcher", "missing")
-    ).rejects.toBeInstanceOf(HermesSessionNotFoundError)
-    // Hermes answers a resume of a Session it holds no record of with 4007
-    // (`tui_gateway/methods_session.py` `_resume_locate`).
+    // Hermes' gateway refuses a resume of a Session it holds no record of as
+    // `not_found`.
     const unknown = new HermesServerAdapter({
       request: vi.fn(async () => {
-        throw new HermesRpcRejectedError(4007, "session not found")
+        throw gatewayRefusal("not_found")
       }),
       http: vi.fn(async () => {
         throw new HermesHttpError(404)
@@ -1699,7 +2321,10 @@ describe("Hermes server adapter", () => {
     ).rejects.toBeInstanceOf(HermesUnavailableError)
 
     const removedDuringHistory = new HermesServerAdapter({
-      request: vi.fn(),
+      // Removed: Hermes holds no record of it either.
+      request: vi.fn(async () => {
+        throw gatewayRefusal("not_found")
+      }),
       http: vi
         .fn()
         .mockResolvedValueOnce({
@@ -1919,6 +2544,286 @@ describe("Hermes server adapter", () => {
     ).rejects.toBeInstanceOf(HermesUnavailableError)
   })
 
+  describe("Sessions nothing used", () => {
+    /**
+     * A row as Hermes' gateway lists a Session it stored at create and no
+     * message reached; another client left this one by default.
+     */
+    const emptyRow = (id: string, fields: Record<string, unknown> = {}) => ({
+      id,
+      profile: "researcher",
+      title: "",
+      source: "gui",
+      created_source: "desktop",
+      message_count: 0,
+      preview: "",
+      pinned: false,
+      archived: false,
+      started_at: 100,
+      ended_at: null,
+      last_active: 100,
+      ...fields,
+    })
+    /** Hermes answering its list and its search with `rows`. */
+    const listing = (rows: () => readonly unknown[]) =>
+      vi.fn(async (path: string) =>
+        path.startsWith("/api/sessions/search?")
+          ? { results: rows() }
+          : { sessions: rows(), total: rows().length }
+      )
+
+    it.each([
+      ["leaves out a row nothing used", {}, false],
+      ["keeps an empty row its operator titled", { title: "Notes" }, true],
+      ["keeps an empty invited row", { title: "aos-invite:guest_ref" }, true],
+      ["keeps an empty pinned row", { pinned: true }, true],
+      ["keeps an empty archived row", { archived: true }, true],
+      ["keeps a row holding messages", { message_count: 3 }, true],
+      [
+        "keeps a row carrying no message count",
+        { message_count: undefined },
+        true,
+      ],
+      // Hermes counts only the rows a chat still holds.
+      ["keeps an empty row a rewind emptied", { rewind_count: 1 }, true],
+      [
+        "keeps a compacted chat's row",
+        { continuation_kind: "compression", _lineage_root_id: "root" },
+        true,
+      ],
+      ["keeps an empty row its first prompt names", { preview: "Hi" }, true],
+    ] as const)(
+      "%s from the list and the search",
+      async (_case, fields, kept) => {
+        const http = listing(() => [emptyRow("empty", fields)])
+        const adapter = new HermesServerAdapter({ request: vi.fn(), http })
+
+        const listed = await adapter.listSessions("researcher", 50, 0)
+        const found = await adapter.searchSessions("researcher", "notes")
+
+        for (const page of [listed, found])
+          expect(page.sessions.map(({ id }) => id)).toEqual(
+            kept ? ["empty"] : []
+          )
+      }
+    )
+
+    it("keeps an empty row this gateway holds, an admission pending in it", async () => {
+      const router = rpcRouter({
+        "session.resume": async () =>
+          gatewaySession("held", {
+            pending: [{ admission_id: "admission-1", status: "queued" }],
+          }),
+      })
+      const http = listing(() => [emptyRow("held")])
+      const adapter = new HermesServerAdapter({ ...router, http })
+      await adapter.native.resume(researcherScope("held"))
+
+      const listed = await adapter.listSessions("researcher", 50, 0)
+      const found = await adapter.searchSessions("researcher", "notes")
+
+      for (const page of [listed, found]) {
+        expect(page.sessions.map(({ id }) => id)).toEqual(["held"])
+        // No message reached it: dated by nothing, as its detail read reads.
+        expect(page.sessions[0]).not.toHaveProperty("createdAt")
+        expect(page.sessions[0]).not.toHaveProperty("updatedAt")
+      }
+    })
+
+    it("reads past a page holding only rows it leaves out", async () => {
+      const used = { id: "used", profile: "researcher", last_active: 50 }
+      const rows = [emptyRow("empty"), used]
+      const http = vi.fn(async (path: string) => {
+        const query = new URL(path, "http://native.test").searchParams
+        const offset = Number(query.get("offset"))
+        return {
+          sessions: rows.slice(offset, offset + Number(query.get("limit"))),
+          total: rows.length,
+        }
+      })
+      const adapter = new HermesServerAdapter({ request: vi.fn(), http })
+
+      await expect(adapter.listSessions("researcher", 1, 0)).resolves.toEqual(
+        expect.objectContaining({
+          sessions: [expect.objectContaining({ id: "used" })],
+          total: 1,
+        })
+      )
+      expect(http).toHaveBeenCalledTimes(2)
+    })
+
+    /**
+     * Leftovers as a list reads them, each last active ten minutes ago, and
+     * Hermes answering each one's resume from `resumes`; the dashboard
+     * deletes a Session on its fenced delete, refused as `deleteStatus`
+     * answers.
+     */
+    function leftovers(
+      rows: readonly unknown[],
+      resumes: Readonly<Record<string, () => Promise<unknown>>>,
+      deleteStatus: () => number = () => 200
+    ) {
+      const router = rpcRouter({
+        "session.resume": (params) => resumes[String(params.session_id)]!(),
+      })
+      const http = vi.fn(
+        async (path: string, init?: { method?: string }): Promise<unknown> => {
+          if (path.startsWith("/api/sessions?"))
+            return { sessions: rows, total: rows.length }
+          if (path.includes("/mutation-snapshot?"))
+            return { exists: true, runtime_revision: 0, runtime_generation: 0 }
+          if (init?.method === "DELETE") {
+            const status = deleteStatus()
+            if (status !== 200) throw new HermesHttpError(status)
+            return { ok: true }
+          }
+          throw new Error(`unexpected ${path}`)
+        }
+      )
+      const logs = captureLogs()
+      const adapter = new HermesServerAdapter(
+        { ...router, http },
+        { sessionIdleMs: 300_000, log: logs.logger }
+      )
+      const deleted = () =>
+        http.mock.calls.flatMap(([path, init]) =>
+          init?.method === "DELETE" ? [path.split("?")[0]] : []
+        )
+      const resumed = () =>
+        router.calls("session.resume").map(({ params }) => params.session_id)
+      return { adapter, router, logs, deleted, resumed }
+    }
+    /** This gateway's own create, as Hermes resumes it. */
+    const own =
+      (id: string, fields: Record<string, unknown> = {}) =>
+      () =>
+        Promise.resolve(
+          gatewaySession(id, {
+            info: { source: "acp", client: { name: "harness-gw" } },
+            ...fields,
+          })
+        )
+
+    it("deletes a Session this gateway left unused for a whole idle window, and nothing it must keep", async () => {
+      const clock = useFakeClock()
+      const old = Date.now() / 1000 - 600
+      const acp = (id: string, fields: Record<string, unknown> = {}) =>
+        emptyRow(id, {
+          source: "local",
+          created_source: "acp",
+          started_at: old,
+          last_active: old,
+          ...fields,
+        })
+      const { adapter, router, deleted, resumed, logs } = leftovers(
+        [
+          acp("left"),
+          acp("titled", { title: "Notes" }),
+          acp("invited", { title: "aos-invite:guest_ref" }),
+          acp("pinned", { pinned: true }),
+          acp("archived", { archived: true }),
+          acp("messages", { message_count: 2 }),
+          acp("uncounted", { message_count: undefined }),
+          acp("recent", { last_active: Date.now() / 1000 - 60 }),
+          emptyRow("desktop", { started_at: old, last_active: old }),
+          acp("pending"),
+          acp("running"),
+          // Hermes' own editor threads are `acp` too, and name no client.
+          acp("editor"),
+          acp("attached"),
+        ],
+        {
+          left: own("left"),
+          pending: own("pending", {
+            pending: [{ admission_id: "admission-1", status: "queued" }],
+          }),
+          running: own("running", { running: true }),
+          editor: () => Promise.resolve(gatewaySession("editor")),
+          attached: own("attached"),
+        }
+      )
+      await adapter.native.resume(researcherScope("attached"))
+
+      await adapter.listSessions("researcher", 50, 0)
+      await clock.advance(0)
+
+      expect(deleted()).toEqual(["/api/sessions/left"])
+      // Each deletion leaves one trace, naming only whose Session it was.
+      expect(
+        logs
+          .records()
+          .filter(({ message }) => message === "hermes.session.swept")
+      ).toEqual([
+        {
+          level: "info",
+          message: "hermes.session.swept",
+          fields: { profile: "researcher", sessionId: "left" },
+        },
+      ])
+      expect(resumed()).toEqual([
+        "attached",
+        "left",
+        "pending",
+        "running",
+        "editor",
+      ])
+      // The viewer each kept one's resume opened is released again.
+      expect(
+        router.calls("session.detach").map(({ params }) => params.session_id)
+      ).toEqual(["pending", "running", "editor"])
+    })
+
+    it("sweeps an Agent once per idle window, never holding the list's answer, and tries a refused delete again next window", async () => {
+      const clock = useFakeClock()
+      const old = Date.now() / 1000 - 600
+      let release = () => {}
+      const held = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      let status = 409
+      const { adapter, deleted, resumed, logs } = leftovers(
+        [
+          emptyRow("left", {
+            source: "local",
+            created_source: "acp",
+            started_at: old,
+            last_active: old,
+          }),
+        ],
+        { left: () => held.then(own("left")) },
+        () => status
+      )
+
+      await expect(
+        adapter.listSessions("researcher", 50, 0)
+      ).resolves.toMatchObject({ sessions: [] })
+      release()
+      await clock.advance(0)
+      await adapter.listSessions("researcher", 50, 0)
+      await clock.advance(0)
+
+      expect(resumed()).toEqual(["left"])
+      expect(deleted()).toEqual(["/api/sessions/left"])
+      expect(logs.records()).toContainEqual({
+        level: "debug",
+        message: "hermes.session.sweep_skipped",
+        fields: {
+          profile: "researcher",
+          sessionId: "left",
+          reason: "HermesSessionConflictError",
+        },
+      })
+
+      status = 200
+      await clock.advance(300_000)
+      await adapter.listSessions("researcher", 50, 0)
+      await clock.advance(0)
+
+      expect(resumed()).toEqual(["left", "left"])
+      expect(deleted()).toEqual(["/api/sessions/left", "/api/sessions/left"])
+    })
+  })
+
   it("reads the stored flags the Session detail read reports as integers", async () => {
     const adapter = new HermesServerAdapter({
       request: vi.fn(),
@@ -1992,15 +2897,8 @@ describe("Hermes server adapter", () => {
   describe("a Session whose REST write Hermes refuses", () => {
     // Hermes holds the row but takes no fenced write under the label it was
     // created with, as for every Session created as `aos-ui`.
-    function refusing(handlers: Parameters<typeof rpcRouter>[0] = {}) {
-      const router = rpcRouter({
-        "session.title": async () => ({}),
-        "session.archive": async () => ({}),
-        "session.close": async () => ({}),
-        "session.delete": async () => ({}),
-        "commands.catalog": async () => ({ pairs: [] }),
-        ...handlers,
-      })
+    function refusing() {
+      const router = rpcRouter()
       const http = vi.fn(async (path: string, init?: { method?: string }) => {
         if (init?.method) throw new HermesHttpError(404)
         if (path.startsWith("/api/sessions/stored/mutation-snapshot?"))
@@ -2011,89 +2909,45 @@ describe("Hermes server adapter", () => {
       })
       return { router, adapter: new HermesServerAdapter({ ...router, http }) }
     }
-    const socketWrites = (router: ReturnType<typeof rpcRouter>) =>
-      ["session.title", "session.archive", "session.delete"].flatMap((method) =>
-        router.calls(method).map(({ params }) => [method, params])
-      )
-
+    // Hermes' gateway has no socket rename, archive or delete, and no other
+    // route for a pin or read state: a refused write stays refused.
     it.each([
       [
-        { title: "Renamed" },
-        ["session.title", { session_id: "live-secret", title: "Renamed" }],
+        "a rename",
+        (adapter: HermesServerAdapter) =>
+          adapter.updateSession("researcher", "stored", { title: "Renamed" }),
       ],
       [
-        { archived: true },
-        [
-          "session.archive",
-          { session_id: "stored", profile: "researcher", archived: true },
-        ],
+        "an archive",
+        (adapter: HermesServerAdapter) =>
+          adapter.updateSession("researcher", "stored", { archived: true }),
+      ],
+      [
+        "a pin",
+        (adapter: HermesServerAdapter) =>
+          adapter.updateSession("researcher", "stored", { pinned: true }),
+      ],
+      [
+        "read state",
+        (adapter: HermesServerAdapter) =>
+          adapter.updateSession("researcher", "stored", { unread: true }),
+      ],
+      [
+        "a delete",
+        (adapter: HermesServerAdapter) =>
+          adapter.deleteSession("researcher", "stored"),
       ],
     ] as const)(
-      "writes %o on the dashboard socket instead",
-      async (patch, write) => {
+      "refuses %s as a change Hermes cannot store",
+      async (_case, write) => {
         const { router, adapter } = refusing()
 
-        await adapter.updateSession("researcher", "stored", patch)
-
-        expect(socketWrites(router)).toEqual([write])
-      }
-    )
-
-    it.each([{ pinned: true }, { unread: true }])(
-      "refuses %o as a change Hermes cannot store",
-      async (patch) => {
-        const { router, adapter } = refusing()
-
-        const failure = await adapter
-          .updateSession("researcher", "stored", patch)
-          .catch((cause: unknown) => cause)
+        const failure = await write(adapter).catch((cause: unknown) => cause)
 
         expect(adapter.publicError(failure)?.kind).toBe("unsupported")
-        expect(socketWrites(router)).toEqual([])
+        expect(router.calls("session.mutate")).toEqual([])
       }
     )
-
-    // The processes its turns left running go with it: none is read again.
-    it("deletes on the dashboard socket once the gateway's own idle binding is closed, and forgets its processes", async () => {
-      const { router, adapter } = refusing()
-      const forget = vi.spyOn(adapter.turns, "forgetSession")
-      await adapter.slashCommands("researcher", "stored")
-
-      await adapter.deleteSession("researcher", "stored")
-
-      expect(router.calls("session.close").map(({ params }) => params)).toEqual(
-        [{ session_id: "live-secret" }]
-      )
-      expect(socketWrites(router)).toEqual([
-        ["session.delete", { session_id: "stored", profile: "researcher" }],
-      ])
-      expect(forget.mock.calls).toEqual([
-        [{ agentId: "researcher", providerSessionId: "stored" }],
-      ])
-    })
-
-    it("never closes a running Session, and reports Hermes refusing its delete as a conflict", async () => {
-      const { router, adapter } = refusing({
-        "session.resume": async () => ({
-          session_id: "live-secret",
-          running: true,
-        }),
-        "session.delete": async () => {
-          throw new HermesRpcRejectedError(
-            4023,
-            "cannot delete an active session"
-          )
-        },
-      })
-      await adapter.slashCommands("researcher", "stored")
-
-      const failure = await adapter
-        .deleteSession("researcher", "stored")
-        .catch((cause: unknown) => cause)
-
-      expect(adapter.publicError(failure)?.kind).toBe("revision_conflict")
-      expect(router.calls("session.close")).toEqual([])
-    })
   })
 
   it("declares the native pin and read state available, and read state temporarily unavailable during an outage", async () => {
@@ -2633,11 +3487,12 @@ describe("Hermes server adapter", () => {
       store: readonly unknown[],
       request = vi.fn(async (method: string): Promise<unknown> => {
         throw new Error(`unexpected ${method}`)
-      })
+      }),
+      title?: string
     ) => {
       const http = vi.fn(async (path: string) => {
         if (path.startsWith("/api/sessions/stored?"))
-          return { id: "stored", profile: "researcher" }
+          return { id: "stored", profile: "researcher", title, source: "acp" }
         const query = new URL(`http://hermes${path}`).searchParams
         const limit = Number(query.get("limit"))
         const offset = Number(query.get("offset"))
@@ -2739,6 +3594,42 @@ describe("Hermes server adapter", () => {
       ])
       expect(request).not.toHaveBeenCalled()
     })
+
+    // A setup's own plan is the setup's: the guest lane forwards the plan.
+    it.each([
+      ["an invited Session's setup", "aos-invite:guest_ref", false],
+      ["any other Session's", "Owned", true],
+    ])(
+      "shows the plan of a turn under a message that reads as an envelope only outside an invitation: %s",
+      async (_case, title, planned) => {
+        const envelope = JSON.stringify({
+          v: 1,
+          type: "aos.guest.first-turn",
+          instruction: "Interview the guest.",
+        })
+        const adapter = transcriptAdapter(
+          [
+            { id: "e", role: "user", content: envelope },
+            todoCall,
+            todoResult,
+            assistant("ready", { finish_reason: "stop" }),
+            user("hello"),
+            assistant("welcome", { finish_reason: "stop" }),
+          ],
+          undefined,
+          title
+        )
+
+        const history = await adapter.history("researcher", "stored", 50, 0)
+
+        expect(
+          history.messages.some(
+            (message) =>
+              message.role === "activity" && message.activityType === "PLAN"
+          )
+        ).toBe(planned)
+      }
+    )
 
     it("restores the failed turn on the newest page of a long Session", async () => {
       const request = vi.fn(async (method: string): Promise<unknown> => {
@@ -3215,7 +4106,7 @@ describe("Hermes server adapter", () => {
             4009,
             "session disconnect interrupt settling"
           )
-        return { session_id: "live-secret" }
+        return gatewaySession("stored")
       },
     })
     const wait = vi.fn(async () => undefined)
@@ -3225,7 +4116,7 @@ describe("Hermes server adapter", () => {
 
     await expect(
       adapter.native.resume(researcherScope("stored"))
-    ).resolves.toMatchObject({ liveSessionId: "live-secret" })
+    ).resolves.toMatchObject({ running: false })
     expect(wait).toHaveBeenCalledTimes(2)
   })
 
@@ -3259,18 +4150,15 @@ describe("Hermes server adapter", () => {
     const router = rpcRouter({
       "session.resume": async () => {
         resumes += 1
-        if (resumes > 1)
-          throw new HermesRpcRejectedError(4007, "session not found")
-        return { session_id: "live-first" }
+        if (resumes > 1) throw gatewayRefusal("not_found")
+        return gatewaySession("stored")
       },
     })
     const adapter = new HermesServerAdapter(router)
     const scope = researcherScope("stored")
-    await expect(adapter.native.resume(scope)).resolves.toMatchObject({
-      liveSessionId: "live-first",
-    })
+    await adapter.native.resume(scope)
     const signals: string[] = []
-    await adapter.native.subscribeLive("live-first", (signal) =>
+    await adapter.native.subscribe(scope, (signal) =>
       signals.push(
         signal.kind === "lost" ? `lost:${signal.reason}` : signal.kind
       )
@@ -3286,11 +4174,7 @@ describe("Hermes server adapter", () => {
   })
 
   it.each([
-    [
-      "its Session is gone",
-      () => new HermesRpcRejectedError(4007, "session not found"),
-      "gone",
-    ],
+    ["its Session is gone", () => gatewayRefusal("not_found"), "gone"],
     [
       "Hermes refuses the token",
       () => new HermesAuthenticationError(),
@@ -3327,13 +4211,13 @@ describe("Hermes server adapter", () => {
       "session.resume": async () => {
         resumes += 1
         if (resumes === 2) throw new HermesUnavailableError()
-        return { session_id: "live-first" }
+        return gatewaySession("stored")
       },
     })
     const adapter = new HermesServerAdapter(router, { log: logs.logger })
     const scope = researcherScope("stored")
     await adapter.native.resume(scope)
-    await adapter.native.subscribeLive("live-first", vi.fn())
+    await adapter.native.subscribe(scope, vi.fn())
 
     await router.connection.restored()
 
@@ -3433,8 +4317,7 @@ describe("Hermes server adapter", () => {
     async (_case, kind, attempt) => {
       const adapter = new HermesServerAdapter({
         request: vi.fn(async (method: string) => {
-          if (method === "session.resume")
-            return { session_id: "live-secret", running: false }
+          if (method === "session.resume") return gatewaySession("stored")
           if (method === "profiles.list") return { profiles: [profile()] }
           // The frame went out and its outcome was lost.
           throw new HermesRpcUncertainError()
@@ -3467,44 +4350,29 @@ describe("Hermes server adapter", () => {
     }
   )
 
-  it("closes an idle Session once no pending request retains it, but never an unsent draft", async () => {
+  it("releases an idle Session with session.detach and the subscription its resume answered, once no pending prompt retains it", async () => {
     vi.useFakeTimers()
     try {
+      const approval = (promptId: string, command: string) => ({
+        kind: "approval",
+        prompt_id: promptId,
+        execution_generation: 1,
+        command,
+        choices: ["once", "deny"],
+      })
       let resumes = 0
       const router = rpcRouter({
-        "session.resume": async (params) => {
-          if (params.session_id === "draft")
-            return {
-              session_id: "live-draft",
-              stored_session_id: "draft",
-              message_count: 0,
-              messages: [],
-              info: { lazy: true, profile_name: "researcher" },
-            }
+        "session.resume": async () => {
           resumes += 1
-          return {
-            session_id: "live-secret",
-            running: false,
-            status: "idle",
-            ...(resumes === 1
-              ? {
-                  open_requests: [
-                    {
-                      id: "srq-00000000000c",
-                      method: "approval",
-                      params: {
-                        session_id: "live-secret",
-                        request_id: "approval-1",
-                        command: "Allow this action?",
-                        choices: ["once", "deny"],
-                      },
-                    },
-                  ],
-                }
-              : {}),
-          }
+          // The second answer is written after the live prompt was raised,
+          // and lists neither prompt.
+          return gatewaySession("stored", {
+            subscription_id: `sub-${resumes}`,
+            last_sequence: resumes === 1 ? 0 : 1,
+            prompts:
+              resumes === 1 ? [approval("prompt-1", "Allow this action?")] : [],
+          })
         },
-        "session.close": async () => ({ closed: true }),
       })
       const adapter = new HermesServerAdapter(router, { sessionIdleMs: 1_000 })
       const scope = {
@@ -3515,71 +4383,62 @@ describe("Hermes server adapter", () => {
       expect(await adapter.native.inspectExecution(scope)).toMatchObject({
         status: "waiting-for-input",
         requests: [
-          {
-            requestId: "srq-00000000000c",
-            kind: PendingRequestKind.Permission,
-          },
+          { requestId: "prompt-1", kind: PendingRequestKind.Permission },
         ],
       })
-      // A live request for the same Session keeps the attachment retained.
-      router.requests.deliver(
-        "approval",
-        {
-          session_id: "live-secret",
-          request_id: "approval-2",
-          command: "Allow the next action?",
-          choices: ["once", "deny"],
-        },
-        { id: "srq-00000000000d" }
-      )
+      // A live prompt for the same Session keeps the attachment retained.
+      router.publish({
+        type: "approval.request",
+        session_id: "stored",
+        seq: 1,
+        replay_epoch: "e1",
+        payload: approval("prompt-2", "Allow the next action?"),
+      })
       await vi.advanceTimersByTimeAsync(0)
       await vi.advanceTimersByTimeAsync(1_000)
-      expect(router.calls("session.close")).toHaveLength(0)
+      expect(router.calls("session.detach")).toHaveLength(0)
 
       expect(await adapter.native.inspectExecution(scope)).toMatchObject({
         status: "idle",
       })
-      // An unsent draft exists only in its live Session, so idling it out must
-      // never close it natively.
-      await adapter.native.inspectExecution({
-        ...scope,
-        ...researcherScope("draft"),
-      })
       await vi.advanceTimersByTimeAsync(1_000)
 
-      expect(router.calls("session.close").map(({ params }) => params)).toEqual(
-        [{ session_id: "live-secret" }]
-      )
+      expect(
+        router.calls("session.detach").map(({ params }) => params)
+      ).toEqual([
+        {
+          session_id: "stored",
+          profile: "researcher",
+          subscription_id: "sub-2",
+        },
+      ])
     } finally {
       vi.useRealTimers()
     }
   })
 
-  /** Hermes' lazy resume of a key it stores a row for: no stored id. */
-  const storedRow = { stored_session_id: undefined, session_key: "draft" }
-
   it.each([
-    ["an unsent draft, closing its live Session", {}, "closed"],
-    // A non-lazy resume of a draft Hermes restarted out of wrote its key one.
+    ["one no message reached, over the dashboard's fenced delete", {}, true],
     [
-      "an empty row, closing its live Session and deleting the row",
-      storedRow,
-      "deleted",
+      "no Session Hermes stored a message of since",
+      { message_count: 4 },
+      false,
     ],
-    ["no draft Hermes stored since", { message_count: 4 }, "kept"],
-    ["no row holding a message", { ...storedRow, message_count: 2 }, "kept"],
-    ["no draft Hermes runs", { running: true }, "kept"],
-  ] as const)("discards %s", async (_, resumed, outcome) => {
+    ["no Session Hermes runs a turn of", { running: true }, false],
+    [
+      "no Session Hermes lists an admission of",
+      { pending: [{ admission_id: "admission-1", status: "queued" }] },
+      false,
+    ],
+    // A title given at create is the operator's as much as one given since.
+    [
+      "no Session with a title",
+      { info: { source: "acp", title: "Notes" } },
+      false,
+    ],
+  ] as const)("discards %s", async (_, resumed, deleted) => {
     const router = rpcRouter({
-      "session.resume": async () => ({
-        session_id: "live-draft",
-        stored_session_id: "draft",
-        message_count: 0,
-        messages: [],
-        info: { lazy: true, profile_name: "researcher" },
-        ...resumed,
-      }),
-      "session.close": async () => ({ closed: true }),
+      "session.resume": async () => gatewaySession("draft", resumed),
     })
     const http = vi.fn<
       (path: string, init?: { method?: string }) => Promise<unknown>
@@ -3592,40 +4451,31 @@ describe("Hermes server adapter", () => {
     const forget = vi.spyOn(adapter.turns, "forgetSession")
 
     await expect(adapter.discardSession("researcher", "draft")).resolves.toBe(
-      outcome !== "kept"
+      deleted
     )
-    expect(forget).toHaveBeenCalledTimes(outcome === "kept" ? 0 : 1)
-    expect(router.calls("session.close").map(({ params }) => params)).toEqual(
-      outcome === "kept" ? [] : [{ session_id: "live-draft" }]
-    )
+    expect(forget).toHaveBeenCalledTimes(deleted ? 1 : 0)
     expect(
       http.mock.calls.flatMap(([path, init]) =>
         init?.method === "DELETE" ? [path.split("?")[0]] : []
       )
-    ).toEqual(outcome === "deleted" ? ["/api/sessions/draft"] : [])
+    ).toEqual(deleted ? ["/api/sessions/draft"] : [])
+    // Deleted, it has no viewer left to release.
+    expect(router.calls("session.detach")).toEqual([])
+    expect(router.calls("session.resume")[0]?.params).toEqual({
+      session_id: "draft",
+      profile: "researcher",
+      omit_messages: true,
+    })
   })
 
-  it("finds a draft Hermes restarted out of gone, writing its key no row", async () => {
-    // Restarted, Hermes holds no live draft for the key: a lazy resume finds
-    // it gone, and any other writes the key an empty row and opens it
-    // (`_resume_locate`, tui_gateway/methods_session.py).
-    const rows: unknown[] = []
+  it("finds a Session Hermes holds no record of gone when it is discarded", async () => {
     const router = rpcRouter({
-      "session.resume": async (params) => {
-        if (params.lazy === true)
-          throw new HermesRpcRejectedError(4007, "session not found")
-        rows.push(params.session_id)
-        return {
-          session_id: "live-draft",
-          session_key: "draft",
-          message_count: 0,
-          messages: [],
-          info: { model: "contract-model" },
-          running: false,
-        }
+      "session.resume": async () => {
+        throw gatewayRefusal("not_found")
       },
     })
-    const adapter = new HermesServerAdapter(router)
+    const http = vi.fn()
+    const adapter = new HermesServerAdapter({ ...router, http })
 
     const answered = await adapter.discardSession("researcher", "draft").then(
       (discarded) => discarded,
@@ -3633,8 +4483,39 @@ describe("Hermes server adapter", () => {
     )
 
     expect(answered).toBe("gone")
-    expect(rows).toEqual([])
-    expect(router.calls("session.close")).toEqual([])
+    expect(http).not.toHaveBeenCalled()
+  })
+
+  it("keeps a Session Hermes marked ended listed and resumable", async () => {
+    // Hermes ends an idle `acp` row once its last viewer detaches, and
+    // reopens it on its next turn (`end_reason: "acp_disconnect"`).
+    const row = {
+      id: "stored/1",
+      profile: "researcher",
+      title: "One",
+      last_active: 1,
+      ended_at: 2,
+      end_reason: "acp_disconnect",
+    }
+    const router = rpcRouter({
+      "session.resume": async () => gatewaySession("stored/1"),
+      "commands.catalog": async () => ({ pairs: [] }),
+    })
+    const adapter = new HermesServerAdapter({
+      ...router,
+      http: vi.fn(async (path: string) =>
+        path.startsWith("/api/sessions?") ? { sessions: [row], total: 1 } : row
+      ),
+    })
+
+    const page = await adapter.listSessions("researcher", 50, 0)
+    await adapter.slashCommands("researcher", "stored/1")
+
+    expect(page.sessions.map(({ id }) => id)).toEqual(["stored/1"])
+    expect(router.calls("session.resume")).toHaveLength(1)
+    expect(router.calls("commands.catalog")[0]?.params).toMatchObject({
+      session_id: "stored/1",
+    })
   })
 
   describe("retained failed turn", () => {
@@ -3657,7 +4538,8 @@ describe("Hermes server adapter", () => {
 
     function failedTurnAdapter(
       rows: readonly unknown[],
-      snapshot: Record<string, unknown> | undefined = inflight
+      snapshot: Record<string, unknown> | undefined = inflight,
+      title?: string
     ) {
       const request = vi.fn(async (method: string) => {
         if (method === "session.resume")
@@ -3672,7 +4554,7 @@ describe("Hermes server adapter", () => {
       return {
         adapter: new HermesServerAdapter({
           request,
-          http: ownedSessionHttp(rows),
+          http: ownedSessionHttp(rows, undefined, title),
         }),
         request,
       }
@@ -3778,6 +4660,32 @@ describe("Hermes server adapter", () => {
         })
         expect(history.messages.at(-1)).not.toHaveProperty("status")
         expect(request).not.toHaveBeenCalled()
+      }
+    )
+
+    // Only an invited Session has a setup: elsewhere a message that reads as
+    // an envelope is somebody's, and its failed turn is theirs.
+    it.each([
+      ["an invited Session", "aos-invite:guest_ref", ["user"], 0],
+      ["any other Session", "Owned", ["user", "assistant"], 1],
+    ])(
+      "restores a failed turn under a message that reads as an envelope only outside an invitation: %s",
+      async (_case, title, roles, resumes) => {
+        const envelope = JSON.stringify({
+          v: 1,
+          type: "aos.guest.first-turn",
+          instruction: "Interview the guest.",
+        })
+        const { adapter, request } = failedTurnAdapter(
+          [{ id: "user-1", role: "user", content: envelope, timestamp: 1 }],
+          { ...inflight, user: envelope },
+          title
+        )
+
+        const history = await adapter.history("researcher", "stored", 200, 0)
+
+        expect(history.messages.map(({ role }) => role)).toEqual(roles)
+        expect(request).toHaveBeenCalledTimes(resumes)
       }
     )
 

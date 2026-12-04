@@ -27,6 +27,7 @@ import type {
   AttachmentSignal,
 } from "./attachment-registry"
 import {
+  CHILD_TRANSCRIPT_READ_MS,
   HermesTurnEngine,
   PROCESS_POLL_MS,
   HermesTurnRewindConflictError,
@@ -45,7 +46,7 @@ import type {
   HermesTurnNative,
   HermesSubmitPrompt,
 } from "./run-native"
-import { projectHermesHistory } from "./history"
+import { hermesAdmissionMessageId, projectHermesHistory } from "./history"
 import { hermesInflightTurn, restoredHermesFailedTurn } from "./inflight"
 import {
   advisoryErrorThenComplete,
@@ -89,60 +90,62 @@ function runtime(overrides: Partial<HermesTurnNative> = {}): HermesTurnNative {
     overrides.replay ??
     (async () => ({ epoch: "epoch-1", lastSeen: 0, events: [] }))
   return {
-    resume: async () => ({ liveSessionId: "live-secret", running: false }),
-    subscribeLive: async () => () => undefined,
+    resume: async () => ({ running: false }),
+    subscribe: async () => () => undefined,
     cursor: async () => ({ epoch: "epoch-1", latestSeq: 0 }),
-    submit: async () => ({ acknowledgement: "accepted", status: "streaming" }),
-    redirect: async () => "redirected",
+    submit: async () => ({ acknowledgement: "accepted" }),
+    redirect: async () => ({ status: "redirected" }),
     interrupt: async () => "interrupted",
+    cancel: async () => "interrupted",
+    storedResponses: async () => 0,
     status: async () => "idle",
     retain: async () => () => undefined,
     inspectExecution: async () => ({ running: false, status: "idle" }),
     subscribePendingRequests: () => () => undefined,
     respondInteractions: async () => [],
     answering: () => false,
-    watchChild: async () => () => undefined,
+    childTranscript: async () => ({ rows: [] }),
     interruptChild: async () => undefined,
     // Hermes holds no process until a test says it does.
     processes: async () => [],
     killProcess: async () => undefined,
     ...overrides,
-    // Hermes answers `session.events.since` with -32602 unless the cursor is an
-    // integer, so no replay may ever be issued without one.
-    replay: async (liveSessionId: string, after: number) => {
+    // Hermes refuses `session.events.since` unless the cursor is an integer,
+    // so no replay may ever be issued without one.
+    replay: async (scope: HermesTurnScope, after: number, epoch?: string) => {
       expect(Number.isSafeInteger(after)).toBe(true)
       expect(after).toBeGreaterThanOrEqual(0)
-      return replay(liveSessionId, after)
+      return replay(scope, after, epoch)
     },
   }
 }
 
 /**
- * One native observation stream shared by every live Session, like the
- * registry's: a test publishes frames and connection signals per live id and
- * an unsubscribed observer stops receiving both.
+ * One native observation stream shared by every Session, like the
+ * registry's: a test publishes frames and connection signals per Session id
+ * and an unsubscribed observer stops receiving both.
  */
 function observation() {
   const observers = new Map<string, AttachmentObserver>()
   return {
-    subscribeLive: async (
-      liveSessionId: string,
+    subscribe: async (
+      { providerSessionId }: HermesTurnScope,
       observer: AttachmentObserver
     ) => {
-      observers.set(liveSessionId, observer)
+      observers.set(providerSessionId, observer)
       return () => {
-        if (observers.get(liveSessionId) === observer)
-          observers.delete(liveSessionId)
+        if (observers.get(providerSessionId) === observer)
+          observers.delete(providerSessionId)
       }
     },
-    subscribed(liveSessionId: string) {
-      return observers.has(liveSessionId)
+    subscribed(sessionId: string) {
+      return observers.has(sessionId)
     },
-    publish(liveSessionId: string, event: unknown) {
-      observers.get(liveSessionId)?.({ kind: "event", event })
+    publish(sessionId: string, event: unknown) {
+      observers.get(sessionId)?.({ kind: "event", event })
     },
-    signal(liveSessionId: string, signal: AttachmentSignal) {
-      observers.get(liveSessionId)?.(signal)
+    signal(sessionId: string, signal: AttachmentSignal) {
+      observers.get(sessionId)?.(signal)
     },
   }
 }
@@ -157,13 +160,13 @@ function liveEngine(
 ) {
   const attachment = observation()
   const engine = new HermesTurnEngine(
-    runtime({ subscribeLive: attachment.subscribeLive, ...native }),
+    runtime({ subscribe: attachment.subscribe, ...native }),
     options
   )
   return {
     engine,
     attachment,
-    publish: (event: unknown) => attachment.publish("live-secret", event),
+    publish: (event: unknown) => attachment.publish("stored-session", event),
   }
 }
 
@@ -246,10 +249,7 @@ async function collectToWait<T>(handle: { events: AsyncIterable<T> }) {
 }
 
 /** Hermes' answer to a prompt it accepted and is streaming. */
-const accepted = {
-  acknowledgement: "accepted",
-  status: "streaming",
-} as const
+const accepted = { acknowledgement: "accepted" } as const
 
 /**
  * Runs one prompt turn whose submit streams `frames` on the live Session, and
@@ -263,10 +263,10 @@ async function streamedTurn(
   const engine = new HermesTurnEngine(
     runtime({
       ...native,
-      subscribeLive: attachment.subscribeLive,
+      subscribe: attachment.subscribe,
       submit: async () => {
-        for (const frame of frames(nativeTurn("live-secret", 1)))
-          attachment.publish("live-secret", frame)
+        for (const frame of frames(nativeTurn("stored-session", 1)))
+          attachment.publish("stored-session", frame)
         return accepted
       },
     })
@@ -296,16 +296,17 @@ async function settledWithin(handle: { settled: Promise<void> }, ms: number) {
 describe("HermesRunEngine", () => {
   it("keeps one AOS turn while redirecting into a distinct assistant generation", async () => {
     const attachment = observation()
-    const publish = (event: unknown) => attachment.publish("live-secret", event)
-    const redirect = vi.fn(async () => "redirected" as const)
+    const publish = (event: unknown) =>
+      attachment.publish("stored-session", event)
+    const redirect = vi.fn(async () => ({ status: "redirected" as const }))
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
+        subscribe: attachment.subscribe,
         redirect,
       })
     )
     const handle = await engine.start(scope, input())
-    const t = nativeTurn("live-secret", 1)
+    const t = nativeTurn("stored-session", 1)
     publish(t.messageStart("reply-before"))
     publish(t.delta("Before"))
     publish(t.toolStart("tool-1", "read_file", {}))
@@ -321,7 +322,7 @@ describe("HermesRunEngine", () => {
     publish(t.idle())
 
     const events = await collect(handle)
-    expect(redirect).toHaveBeenCalledWith("live-secret", "Correction")
+    expect(redirect).toHaveBeenCalledWith(scope, "Correction", undefined)
     expect(ofKind(events, TurnEventKind.TurnStarted)).toHaveLength(1)
     expect(ofKind(events, TurnEventKind.TurnEnded)).toHaveLength(1)
     expect(messageIds(events)).toEqual([
@@ -335,14 +336,14 @@ describe("HermesRunEngine", () => {
       { toolCallId: "tool-1" },
     ])
   })
-  it("finds a landed steer for a rewind naming its request id, in its own Session only", async () => {
+  it("finds a landed steer for a rewind naming its request id, through its turn's prompt, in its own Session only", async () => {
     const submit = vi.fn<HermesTurnNative["submit"]>(async () => ({
       ...accepted,
-      userRowId: 7,
+      admissionId: "adm-7",
     }))
     const { engine, publish } = liveEngine({ submit })
     const handle = await engine.start(scope, input())
-    const t = nativeTurn("live-secret", 1)
+    const t = nativeTurn("stored-session", 1)
     publish(t.messageStart("reply-before"))
     await handle.steer?.({ requestId: "steer-1", text: " Use the draft " })
     publish(t.complete("reply-before", "Before"))
@@ -366,20 +367,25 @@ describe("HermesRunEngine", () => {
       )
 
     expect(
-      submit.mock.calls.map(([, prompt]) => prompt.rewindCorrection)
+      submit.mock.calls.map(([prompt]) => prompt.rewindCorrection)
     ).toEqual([
       undefined,
-      { anchor: "hermes-row-7", text: "Use the draft", occurrence: 0 },
+      {
+        anchor: "hermes-admission-adm-7",
+        text: "Use the draft",
+        occurrence: 0,
+      },
       undefined,
     ])
   })
   it("holds an early native idle boundary until redirect acknowledgement", async () => {
     const attachment = observation()
-    const publish = (event: unknown) => attachment.publish("live-secret", event)
-    const t = nativeTurn("live-secret", 1)
+    const publish = (event: unknown) =>
+      attachment.publish("stored-session", event)
+    const t = nativeTurn("stored-session", 1)
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
+        subscribe: attachment.subscribe,
         redirect: async () => {
           publish(
             t.frame("message.complete", {
@@ -388,7 +394,7 @@ describe("HermesRunEngine", () => {
             })
           )
           publish(t.idle())
-          return "redirected"
+          return { status: "redirected" as const }
         },
       })
     )
@@ -418,7 +424,7 @@ describe("HermesRunEngine", () => {
       const { engine, publish } = liveEngine()
 
       const first = await engine.start(scope, input())
-      const t = nativeTurn("live-secret", 1)
+      const t = nativeTurn("stored-session", 1)
       publish(t.messageStart("reply"))
       publish(t.delta("Done"))
       publish(complete(t))
@@ -431,92 +437,28 @@ describe("HermesRunEngine", () => {
   )
 
   describe("the id Hermes stored the prompt under", () => {
-    const receipt = {
-      row_ids: [7, 8, 9, 10],
-      complete: true,
-      user_row_id: 7,
-      final_assistant_row_id: 10,
-    }
-
-    async function turnOf(
-      persisted_turn: unknown,
-      {
-        userRowId,
-        status = "complete",
-      }: { userRowId?: number; status?: string } = {}
-    ) {
-      const { engine, publish } = liveEngine({
-        submit: async () => ({
-          acknowledgement: "accepted",
-          status: "streaming",
-          ...(userRowId === undefined ? {} : { userRowId }),
-        }),
-      })
-      const handle = await engine.start(scope, input())
-      const t = nativeTurn("live-secret", 1)
-      publish(t.messageStart("reply"))
-      publish(t.delta("Done"))
-      publish(
-        t.frame("message.complete", {
-          message_id: "reply",
-          text: "Done",
-          status,
-          persisted_turn,
+    // Hermes' gateway admits a prompt durably, under the admission its answer
+    // names: the prompt is answered as stored then, however its turn ends,
+    // under the id history knows it by.
+    it.each(["complete", "interrupted", "error"])(
+      "proves the prompt stored by its admission before a turn that ends %s runs",
+      async (status) => {
+        const { engine, publish } = liveEngine({
+          submit: async () => ({
+            acknowledgement: "accepted",
+            admissionId: "adm-1",
+          }),
         })
-      )
-      publish(t.idle())
-      return handle
-    }
+        const handle = await engine.start(scope, input())
 
-    it("proves the prompt stored by the submit's row, or else by the turn's receipt", async () => {
-      // A stopped turn never earns a complete receipt, so only the submit
-      // answer proves where the prompt was saved.
-      await expect(
-        (
-          await turnOf(
-            { ...receipt, complete: false },
-            { userRowId: 3, status: "interrupted" }
-          )
-        ).stored
-      ).resolves.toBe("hermes-row-3")
-      await expect((await turnOf(receipt)).stored).resolves.toBe("hermes-row-7")
-    })
-
-    it("ends the receipt of a stopped or failed turn unproven, as it ended", async () => {
-      await expect(
-        (await turnOf(undefined, { status: "interrupted" })).stored
-      ).rejects.toMatchObject({ ending: "stopped" })
-      await expect(
-        (await turnOf(undefined, { status: "error" })).stored
-      ).rejects.toMatchObject({
-        ending: "failed",
-        code: "HGW_PROVIDER_RUN_FAILED",
-      })
-    })
-
-    it.each([
-      ["a partial receipt", { ...receipt, complete: false }],
-      ["no user row", { ...receipt, user_row_id: undefined }],
-      [
-        "a user row that does not open the turn",
-        { ...receipt, user_row_id: 8 },
-      ],
-      ["no final reply", { ...receipt, final_assistant_row_id: undefined }],
-      [
-        "a final reply that does not close it",
-        { ...receipt, final_assistant_row_id: 9 },
-      ],
-      ["rows out of order", { ...receipt, row_ids: [7, 9, 8, 10] }],
-      ["a fractional row", { ...receipt, row_ids: [7, 8.5, 9, 10] }],
-      ["no reply row", { ...receipt, row_ids: [7], final_assistant_row_id: 7 }],
-      ["no receipt", undefined],
-    ])("ends the receipt unproven by %s", async (_, persisted) => {
-      const handle = await turnOf(persisted)
-      expect(
-        ofKind(await collect(handle), TurnEventKind.TurnEnded)
-      ).toHaveLength(1)
-      await expect(handle.stored).rejects.toMatchObject({ ending: "ended" })
-    })
+        await expect(handle.stored).resolves.toBe("hermes-admission-adm-1")
+        const t = nativeTurn("stored-session", 1)
+        publish(t.messageStart("reply"))
+        publish(t.frame("message.complete", { text: "Done", status }))
+        publish(t.idle())
+        await collect(handle)
+      }
+    )
 
     it.each([
       [
@@ -576,7 +518,6 @@ describe("HermesRunEngine", () => {
       const { engine } = liveEngine({
         submit: async () => ({
           acknowledgement: "accepted",
-          status: "streaming",
           completion: { output: "Done." },
         }),
       })
@@ -706,7 +647,6 @@ describe("HermesRunEngine", () => {
     await engine.start(scope, input({ prompt: "" }))
 
     expect(submit).toHaveBeenCalledWith(
-      "live-secret",
       expect.objectContaining({ text: "" }),
       undefined
     )
@@ -738,12 +678,13 @@ describe("HermesRunEngine", () => {
 
   it("pauses on a native Hermes request and resumes it without submitting a prompt", async () => {
     const attachment = observation()
-    const publish = (event: unknown) => attachment.publish("live-secret", event)
+    const publish = (event: unknown) =>
+      attachment.publish("stored-session", event)
     const interrupt = pendingRequests()
     let submits = 0
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
+        subscribe: attachment.subscribe,
         subscribePendingRequests: interrupt.subscribePendingRequests,
         submit: async () => {
           submits += 1
@@ -763,7 +704,7 @@ describe("HermesRunEngine", () => {
               payload: "once",
             },
           ])
-          const t = nativeTurn("live-secret", 1)
+          const t = nativeTurn("stored-session", 1)
           publish(t.messageStart("continued"))
           publish(t.delta("Done"))
           publish(t.frame("message.complete", {}))
@@ -822,13 +763,13 @@ describe("HermesRunEngine", () => {
     const interrupt = pendingRequests()
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
+        subscribe: attachment.subscribe,
         subscribePendingRequests: interrupt.subscribePendingRequests,
         submit: async () => {
-          const t = nativeTurn("live-secret", 1)
-          attachment.publish("live-secret", t.messageStart("message-1"))
+          const t = nativeTurn("stored-session", 1)
+          attachment.publish("stored-session", t.messageStart("message-1"))
           for (const [type, payload] of frames)
-            attachment.publish("live-secret", t.frame(type, payload))
+            attachment.publish("stored-session", t.frame(type, payload))
           interrupt.raise(request)
           return accepted
         },
@@ -891,9 +832,9 @@ describe("HermesRunEngine", () => {
     const handle = await engine.start(scope, input())
     expect(interrupt.subscribed()).toBe(1)
 
-    attachment.publish("live-secret", turn.messageStart("msg-1"))
-    attachment.publish("live-secret", turn.complete("msg-1", "Done"))
-    attachment.publish("live-secret", turn.idle())
+    attachment.publish("stored-session", turn.messageStart("msg-1"))
+    attachment.publish("stored-session", turn.complete("msg-1", "Done"))
+    attachment.publish("stored-session", turn.idle())
     await collect(handle)
 
     // The settling watcher keeps the native observation until Hermes reports
@@ -936,11 +877,12 @@ describe("HermesRunEngine", () => {
 
   it("streams a resumed interaction when Hermes continues without another message start", async () => {
     const attachment = observation()
-    const publish = (event: unknown) => attachment.publish("live-secret", event)
+    const publish = (event: unknown) =>
+      attachment.publish("stored-session", event)
     const interrupt = pendingRequests()
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
+        subscribe: attachment.subscribe,
         subscribePendingRequests: interrupt.subscribePendingRequests,
         submit: async () => {
           interrupt.raise({
@@ -951,7 +893,7 @@ describe("HermesRunEngine", () => {
           return accepted
         },
         respondInteractions: async () => {
-          const t = nativeTurn("live-secret", 1)
+          const t = nativeTurn("stored-session", 1)
           publish(
             t.frame("tool.complete", {
               tool_id: "clarify-call",
@@ -1066,13 +1008,59 @@ describe("HermesRunEngine", () => {
     )
     return {
       handle,
-      publish: (frame: unknown) => attachment.publish("live-secret", frame),
+      publish: (frame: unknown) => attachment.publish("stored-session", frame),
     }
   }
 
+  // After a restart the answer resumes a turn no run of this engine sent: it
+  // is the admission the resume lists running, whose question's call history
+  // holds as its first response, so the reply is its second.
+  it("names an answer's reply after a restart as history names it", async () => {
+    const { handle, publish } = await resumedRun({
+      resume: async () => ({ running: true, admission: "adm-9" }),
+      storedResponses: async () => 0,
+    })
+    const turn = nativeTurn("stored-session", 2)
+    const own = <T extends object>(frame: T) => ({
+      ...frame,
+      admission_id: "adm-9",
+    })
+
+    publish(own(turn.toolComplete("clarify-1", "clarify", { answer: "red" })))
+    publish(own(turn.delta("red")))
+    publish(own(turn.frame("message.complete", { text: "red" })))
+    publish(turn.idle())
+
+    const [, ask, reply] = projectHermesHistory([
+      { id: 1, role: "user", content: "Ask me", platform_message_id: "adm-9" },
+      {
+        id: 2,
+        role: "assistant",
+        content: "",
+        finish_reason: "tool_calls",
+        tool_calls: [
+          {
+            id: "clarify-1",
+            type: "function",
+            function: { name: "clarify", arguments: "{}" },
+          },
+        ],
+      },
+      { id: 3, role: "tool", tool_call_id: "clarify-1", content: "red" },
+      { id: 4, role: "assistant", content: "red", finish_reason: "stop" },
+    ])
+    const events = await collect(handle)
+    expect(ofKind(events, TurnEventKind.ToolCallStarted)).toEqual([
+      expect.objectContaining({ parentMessageId: ask?.id }),
+    ])
+    expect(ofKind(events, TurnEventKind.MessageChunk)).toEqual([
+      { kind: TurnEventKind.MessageChunk, messageId: reply?.id, text: "red" },
+    ])
+  })
+
   it("ends a resumed interaction on Hermes' idle frame when its generation never completes", async () => {
     const { handle, publish } = await resumedRun()
-    const turn = nativeTurn("live-secret", 2)
+    const turn = nativeTurn("stored-session", 2)
 
     // Hermes ran the answered tool and streamed the answer, then went idle
     // without a `message.complete` for the generation the answer resumed.
@@ -1098,7 +1086,7 @@ describe("HermesRunEngine", () => {
 
   it("keeps a resumed interaction open when Hermes idles before the answer resumes its turn", async () => {
     const { handle, publish } = await resumedRun()
-    const turn = nativeTurn("live-secret", 2)
+    const turn = nativeTurn("stored-session", 2)
 
     // The idle frame belongs to the wait the answer just ended, so the turn
     // Hermes then runs is still this run's.
@@ -1123,7 +1111,7 @@ describe("HermesRunEngine", () => {
 
     // Nothing was published since the answer, and Hermes still reports itself
     // idle when the bounded re-read asks: no assistant turn ever ran.
-    publish(nativeTurn("live-secret", 2).idle())
+    publish(nativeTurn("stored-session", 2).idle())
 
     // The verdict waits for the bounded re-read, not for the next Send.
     const settling = settledWithin(handle, 2_000)
@@ -1192,7 +1180,7 @@ describe("HermesRunEngine", () => {
     const { handle, publish } = await resumedRun({
       respondInteractions: async () => [{ status: "held" as const }],
     })
-    const turn = nativeTurn("live-secret", 2)
+    const turn = nativeTurn("stored-session", 2)
 
     // The held answer reaches Hermes later, and its turn goes on.
     publish(turn.messageStart("continued"))
@@ -1278,7 +1266,6 @@ describe("HermesRunEngine", () => {
       runtime({
         submit: async () => ({
           acknowledgement: "accepted" as const,
-          status: "streaming" as const,
           completion: {
             output: "Undid 1 turn.",
             composerPrefill: "Earlier question",
@@ -1377,12 +1364,13 @@ describe("HermesRunEngine", () => {
 
   it("settles a tool before the run when Hermes loses its completion event", async () => {
     const attachment = observation()
-    const publish = (event: unknown) => attachment.publish("live-secret", event)
+    const publish = (event: unknown) =>
+      attachment.publish("stored-session", event)
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
+        subscribe: attachment.subscribe,
         submit: async () => {
-          const t = nativeTurn("live-secret", 1)
+          const t = nativeTurn("stored-session", 1)
           publish(t.messageStart("message-42"))
           publish(
             t.toolStart("call-lost-complete", "search", { query: "evidence" })
@@ -1475,7 +1463,7 @@ describe("HermesRunEngine", () => {
     const handle = await engine.start(scope, input())
 
     await expect(handle.stop()).resolves.toBe("stopping")
-    publish(nativeTurn("live-secret", 1).idle())
+    publish(nativeTurn("stored-session", 1).idle())
 
     await expect(collect(handle)).resolves.toEqual([
       { kind: TurnEventKind.TurnStarted },
@@ -1514,7 +1502,7 @@ describe("HermesRunEngine", () => {
       }
     )
     const handle = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("message-42"))
     publish(turn.error("Could not switch model"))
     // Hermes answers the reconciling read before the turn continues.
@@ -1559,7 +1547,7 @@ describe("HermesRunEngine", () => {
       { log }
     )
     const handle = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("message-7"))
     publish(turn.error("advisory model switch rejected"))
     await new Promise((resolve) => setTimeout(resolve, 0))
@@ -1638,16 +1626,17 @@ describe("HermesRunEngine", () => {
 
   it("starts a new run without downloading Hermes retained replay", async () => {
     const attachment = observation()
-    const publish = (event: unknown) => attachment.publish("live-secret", event)
+    const publish = (event: unknown) =>
+      attachment.publish("stored-session", event)
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
+        subscribe: attachment.subscribe,
         cursor: async () => ({ epoch: "epoch-1", latestSeq: 328 }),
         replay: async () => {
           throw new Error("retained replay exceeds the transport limit")
         },
         submit: async () => {
-          const t = nativeTurn("live-secret", 329)
+          const t = nativeTurn("stored-session", 329)
           publish(t.messageStart("message-43"))
           publish(t.delta("Current"))
           publish(
@@ -1677,8 +1666,8 @@ describe("HermesRunEngine", () => {
           epoch: "epoch-1",
           lastSeen: 2,
           events: [
-            nativeTurn("live-secret", 2).delta("later"),
-            nativeTurn("live-secret", 1).delta("earlier"),
+            nativeTurn("stored-session", 2).delta("later"),
+            nativeTurn("stored-session", 1).delta("earlier"),
           ],
         }),
         submit: async () => {
@@ -1707,13 +1696,14 @@ describe("HermesRunEngine", () => {
 
   it("replays missed events from the same Hermes epoch before buffered live events", async () => {
     const attachment = observation()
-    const publish = (event: unknown) => attachment.publish("live-secret", event)
+    const publish = (event: unknown) =>
+      attachment.publish("stored-session", event)
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
-        replay: async (_liveSessionId: string, after: number) => {
+        subscribe: attachment.subscribe,
+        replay: async (_scope: HermesTurnScope, after: number) => {
           expect(after).toBe(10)
-          const t = nativeTurn("live-secret", 11)
+          const t = nativeTurn("stored-session", 11)
           const missed = [t.messageStart("message-42"), t.delta("Recovered")]
           publish(t.frame("message.complete", {}))
           return { epoch: "epoch-1", lastSeen: 12, events: missed }
@@ -1735,6 +1725,76 @@ describe("HermesRunEngine", () => {
         text: "Recovered",
       },
       { kind: TurnEventKind.TurnEnded, stopReason: StopReason.EndTurn },
+    ])
+  })
+
+  // A gateway restart left the turn running past one finished response: the
+  // run resumes at its next one, named as history names it.
+  it("numbers a turn recovered midway after a finished response as history does", async () => {
+    const attachment = observation()
+    const stored = [
+      { id: 1, role: "user", content: "Read it", platform_message_id: "adm-9" },
+      {
+        id: 2,
+        role: "assistant",
+        content: "",
+        finish_reason: "tool_calls",
+        tool_calls: [
+          {
+            id: "c1",
+            type: "function",
+            function: { name: "read_file", arguments: "{}" },
+          },
+        ],
+      },
+      { id: 3, role: "tool", tool_call_id: "c1", content: "three names" },
+    ]
+    const engine = new HermesTurnEngine(
+      runtime({
+        subscribe: attachment.subscribe,
+        resume: async () => ({ running: true, admission: "adm-9" }),
+        storedResponses: async (_scope, admissionId) =>
+          admissionId === "adm-9" ? 1 : 0,
+        replay: async () => {
+          const t = nativeTurn("stored-session", 11)
+          const missed = [
+            { ...t.delta("The notes name three."), admission_id: "adm-9" },
+          ]
+          attachment.publish("stored-session", {
+            ...t.frame("message.complete", {}),
+            admission_id: "adm-9",
+          })
+          return { epoch: "epoch-1", lastSeen: 11, events: missed }
+        },
+      })
+    )
+
+    const handle = await engine.recover(scope, {
+      sessionId: scope.sessionId,
+      turnId: "run-1",
+      position: hermesRecoveryToken.mint({ epoch: "epoch-1", lastSeen: 10 }),
+    })
+
+    const [, , reply] = projectHermesHistory([
+      ...stored,
+      {
+        id: 4,
+        role: "assistant",
+        content: "The notes name three.",
+        finish_reason: "stop",
+      },
+    ])
+    expect(reply?.id).toBe(`${hermesAdmissionMessageId("adm-9")}-2`)
+    expect(
+      (await collect(handle)).filter(
+        (event) => event.kind === TurnEventKind.MessageChunk
+      )
+    ).toEqual([
+      {
+        kind: TurnEventKind.MessageChunk,
+        messageId: reply?.id,
+        text: "The notes name three.",
+      },
     ])
   })
 
@@ -1768,7 +1828,7 @@ describe("HermesRunEngine", () => {
       runtime({
         resume: async () => {
           await resumeGate
-          return { liveSessionId: "live-secret", running: false }
+          return { liveSessionId: "stored-session", running: false }
         },
       })
     )
@@ -1788,7 +1848,7 @@ describe("HermesRunEngine", () => {
         resume: async () => {
           attempts += 1
           if (attempts === 1) throw new Error("temporary outage")
-          return { liveSessionId: "live-secret", running: false }
+          return { liveSessionId: "stored-session", running: false }
         },
       })
     )
@@ -1819,7 +1879,10 @@ describe("HermesRunEngine", () => {
     })
     const handle = await engine.start(scope, input())
 
-    attachment.signal("live-secret", { kind: "lost", reason: "disconnected" })
+    attachment.signal("stored-session", {
+      kind: "lost",
+      reason: "disconnected",
+    })
 
     await expect(collect(handle)).resolves.toEqual([
       { kind: TurnEventKind.TurnStarted },
@@ -1841,7 +1904,7 @@ describe("HermesRunEngine", () => {
       cursor: async () => ({ epoch: "epoch-7", latestSeq: 40 }),
     })
     const handle = await engine.start(scope, input())
-    publish(nativeTurn("live-secret", 41).messageStart("message-42"))
+    publish(nativeTurn("stored-session", 41).messageStart("message-42"))
 
     expect(hermesRecoveryToken.read(handle.recoveryPosition())).toEqual({
       epoch: "epoch-7",
@@ -1849,38 +1912,78 @@ describe("HermesRunEngine", () => {
     })
   })
 
-  it("reconstructs an active run from authoritative Hermes recovery after gateway restart", async () => {
-    const t = nativeTurn("live-secret", 1)
-    let submissions = 0
-    const { engine, attachment } = liveEngine({
-      status: async () => "working",
-      replay: async (_liveSessionId, after) => {
-        expect(after).toBe(0)
-        return {
-          epoch: "epoch-after-restart",
-          lastSeen: 2,
-          events: [t.messageStart("message-42"), t.delta("Recovered")],
-        }
-      },
-      submit: async () => {
-        submissions += 1
-        return accepted
-      },
-    })
+  // The turn a restart left running is the admission its frames name, so it
+  // streams under the ids history gives its rows, once, and never under one of
+  // the run's own making. Hermes' own automation turns name a structured one.
+  it.each([
+    ["a sent prompt's admission", "4f1c2d"],
+    ["an automation's admission", '["async_delegation","deleg_1",""]'],
+  ])(
+    "reconstructs an active run after a gateway restart under %s, as history numbers it",
+    async (_case, admissionId) => {
+      const t = nativeTurn("stored-session", 1)
+      const own = <T extends object>(frame: T) => ({
+        ...frame,
+        admission_id: admissionId,
+        execution_generation: 3,
+      })
+      let submissions = 0
+      const { engine, attachment } = liveEngine({
+        status: async () => "working",
+        replay: async (_scope, after) => {
+          expect(after).toBe(0)
+          return {
+            epoch: "epoch-after-restart",
+            lastSeen: 2,
+            events: [
+              own(t.messageStart("message-42")),
+              own(t.delta("Recovered")),
+            ],
+          }
+        },
+        submit: async () => {
+          submissions += 1
+          return accepted
+        },
+      })
 
-    const resumed = await engine.recover(scope, {
-      sessionId: scope.sessionId,
-      turnId: "restored-run",
-    })
-    attachment.publish("live-secret", t.frame("message.complete", {}))
+      const resumed = await engine.recover(scope, {
+        sessionId: scope.sessionId,
+        turnId: "restored-run",
+      })
+      attachment.publish("stored-session", own(t.frame("message.complete", {})))
 
-    await expect(collect(resumed)).resolves.toMatchObject([
-      { kind: TurnEventKind.TurnStarted },
-      { kind: TurnEventKind.MessageChunk, text: "Recovered" },
-      { kind: TurnEventKind.TurnEnded, stopReason: StopReason.EndTurn },
-    ])
-    expect(submissions).toBe(0)
-  })
+      const events = await collect(resumed)
+      const [, answer] = projectHermesHistory([
+        {
+          id: 1,
+          role: "user",
+          content: "Count to three",
+          platform_message_id: admissionId,
+        },
+        {
+          id: 2,
+          role: "assistant",
+          content: "Recovered",
+          finish_reason: "stop",
+        },
+      ])
+      expect(answer?.id).toMatch(/^hermes-admission-[A-Za-z0-9_-]+-1$/u)
+      expect(events).toEqual([
+        { kind: TurnEventKind.TurnStarted },
+        {
+          kind: TurnEventKind.MessageChunk,
+          messageId: answer?.id,
+          text: "Recovered",
+        },
+        expect.objectContaining({
+          kind: TurnEventKind.TurnEnded,
+          stopReason: StopReason.EndTurn,
+        }),
+      ])
+      expect(submissions).toBe(0)
+    }
+  )
 
   it("completes a known tool when Hermes omits its repeated name", async () => {
     const events = await streamedTurn((t) => [
@@ -1910,7 +2013,7 @@ describe("HermesRunEngine", () => {
           pattern:
             "(/srv/private/a),../relative/b,~/home/c,C:\\Users\\private\\d,\\\\server\\share\\e",
           path: "/srv/private/workspace",
-          native_metadata: { live_session_id: "live-secret" },
+          native_metadata: { live_session_id: "stored-session" },
         },
         result: {
           status: "ok",
@@ -1940,7 +2043,7 @@ describe("HermesRunEngine", () => {
       }),
       failed: false,
     })
-    expect(JSON.stringify(events)).not.toContain("live-secret")
+    expect(JSON.stringify(events)).not.toContain("stored-session")
   })
 
   it("bounds multibyte and deeply nested tool output", async () => {
@@ -2219,7 +2322,7 @@ describe("HermesRunEngine", () => {
       const engine = new HermesTurnEngine(
         runtime({
           status: async () => status,
-          submit: async (_liveSessionId, prompt) => {
+          submit: async (prompt) => {
             prompts.push(prompt.text)
             return accepted
           },
@@ -2245,7 +2348,7 @@ describe("HermesRunEngine", () => {
           status: "running" as const,
         }),
         status: async () => "working",
-        subscribeLive: async () => {
+        subscribe: async () => {
           observations += 1
           return () => undefined
         },
@@ -2293,7 +2396,7 @@ describe("HermesRunEngine", () => {
     overrides: Partial<HermesTurnNative> = {},
     options: { lostInteractionGraceMs?: number } = {}
   ) {
-    const ring = nativeTurn("live-secret", 1)
+    const ring = nativeTurn("stored-session", 1)
     const retained = [
       ring.messageStart("question-turn"),
       ring.delta("Before I continue, I need one answer."),
@@ -2313,12 +2416,12 @@ describe("HermesRunEngine", () => {
         }),
         cursor: async () => ({ epoch: "epoch-1", latestSeq: 3 }),
         status: async () => native.status,
-        interrupt: async (liveSessionId) => {
-          interrupted.push(liveSessionId)
+        interrupt: async ({ providerSessionId }) => {
+          interrupted.push(providerSessionId)
           native.status = "idle"
           return "interrupted"
         },
-        submit: async (_liveSessionId, prompt) => {
+        submit: async (prompt) => {
           submitted.push(prompt.text)
           return accepted
         },
@@ -2355,7 +2458,7 @@ describe("HermesRunEngine", () => {
 
       await expect(discovered!.handle.stop()).resolves.toBe("idle")
       await reading
-      expect(interrupted).toEqual(["live-secret"])
+      expect(interrupted).toEqual(["stored-session"])
       expect(events.at(-1)).toMatchObject({ kind: TurnEventKind.TurnEnded })
 
       // Stop settled the native turn, so the Session takes the next prompt.
@@ -2471,7 +2574,7 @@ describe("HermesRunEngine", () => {
 
   it("ignores malformed, cross-Session, and duplicate native events", async () => {
     const cursors: number[] = []
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     const start = turn.messageStart("message-42")
     const delta = turn.delta("Hello")
     const unreadableText = turn.frame("message.delta", {
@@ -2479,7 +2582,7 @@ describe("HermesRunEngine", () => {
     })
     const complete = turn.complete("message-42", "Hello")
     const { engine, attachment } = liveEngine({
-      replay: async (_liveSessionId, after) => {
+      replay: async (_scope, after) => {
         cursors.push(after)
         return { epoch: "epoch-1", lastSeen: 2, events: [start, delta] }
       },
@@ -2487,17 +2590,17 @@ describe("HermesRunEngine", () => {
 
     const handle = await engine.start(scope, input())
     // Another live Session's frame never belongs to this run.
-    attachment.publish("live-secret", {
+    attachment.publish("stored-session", {
       ...start,
       session_id: "other-live-session",
     })
     // An unreadable sequence is dropped, so the stream skips frame 1 and the
     // run must read Hermes' ring once instead of accepting frame 2 as the next.
-    attachment.publish("live-secret", { ...start, seq: "1" })
-    attachment.publish("live-secret", delta)
-    attachment.publish("live-secret", delta)
-    attachment.publish("live-secret", unreadableText)
-    attachment.publish("live-secret", complete)
+    attachment.publish("stored-session", { ...start, seq: "1" })
+    attachment.publish("stored-session", delta)
+    attachment.publish("stored-session", delta)
+    attachment.publish("stored-session", unreadableText)
+    attachment.publish("stored-session", complete)
 
     const events = await collect(handle)
     expect(cursors).toEqual([0])
@@ -2517,7 +2620,7 @@ describe("HermesRunEngine", () => {
     let unsubscribes = 0
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: async () => () => {
+        subscribe: async () => () => {
           unsubscribes += 1
         },
         replay: async () => {
@@ -2553,7 +2656,7 @@ describe("HermesRunEngine", () => {
     })
     await engine.start(scope, input())
 
-    publish(nativeTurn("live-secret", 1).idle())
+    publish(nativeTurn("stored-session", 1).idle())
 
     await expect(
       engine.start(scope, input({ turnId: "run-2" }))
@@ -2568,7 +2671,7 @@ describe("HermesRunEngine", () => {
           lastSeen: 5_000,
           events: Array.from({ length: 4_097 }, () => ({
             type: "message.delta",
-            session_id: "live-secret",
+            session_id: "stored-session",
             payload: { text: "x" },
           })),
         }),
@@ -2596,7 +2699,7 @@ describe("HermesRunEngine", () => {
     let unsubscribes = 0
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: async () => () => {
+        subscribe: async () => () => {
           unsubscribes += 1
         },
         status: async () => {
@@ -2637,8 +2740,8 @@ describe("HermesRunEngine", () => {
     let submissions = 0
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: async (_liveSessionId, observer) => {
-          const t = nativeTurn("live-secret", 1)
+        subscribe: async (_scope, observer) => {
+          const t = nativeTurn("stored-session", 1)
           for (let count = 1; count <= 4_097; count += 1)
             observer({ kind: "event", event: t.delta("x") })
           return () => undefined
@@ -2668,10 +2771,10 @@ describe("HermesRunEngine", () => {
     let submissions = 0
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: async (_liveSessionId, observer) => {
+        subscribe: async (_scope, observer) => {
           observer({
             kind: "event",
-            event: nativeTurn("live-secret", 1).delta("x".repeat(4_194_305)),
+            event: nativeTurn("stored-session", 1).delta("x".repeat(4_194_305)),
           })
           return () => undefined
         },
@@ -2693,7 +2796,7 @@ describe("HermesRunEngine", () => {
 
   it("counts lone-surrogate JSON escaping in recovery and pre-active budgets", async () => {
     const chunk = "\ud800".repeat(340_000)
-    const t = nativeTurn("live-secret", 1)
+    const t = nativeTurn("stored-session", 1)
     const recovered = new HermesTurnEngine(
       runtime({
         replay: async () => ({
@@ -2728,8 +2831,8 @@ describe("HermesRunEngine", () => {
     let submissions = 0
     const preActive = new HermesTurnEngine(
       runtime({
-        subscribeLive: async (_liveSessionId, observer) => {
-          const t = nativeTurn("live-secret", 1)
+        subscribe: async (_scope, observer) => {
+          const t = nativeTurn("stored-session", 1)
           for (let count = 1; count <= 4; count += 1)
             observer({ kind: "event", event: t.delta(chunk) })
           return () => undefined
@@ -2761,7 +2864,7 @@ describe("HermesRunEngine", () => {
     await expect(iterator.next()).resolves.toMatchObject({
       value: { kind: TurnEventKind.TurnStarted },
     })
-    const t = nativeTurn("live-secret", 1)
+    const t = nativeTurn("stored-session", 1)
     publish(t.messageStart("message-42"))
     publish(t.delta(chunk))
     const content = iterator.next()
@@ -2811,12 +2914,13 @@ describe("HermesRunEngine", () => {
   it("ignores unrelated pre-active events without consuming the Session buffer", async () => {
     let payloadReads = 0
     const attachment = observation()
-    const publish = (event: unknown) => attachment.publish("live-secret", event)
+    const publish = (event: unknown) =>
+      attachment.publish("stored-session", event)
     let submissions = 0
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: async (liveSessionId: string, observer) => {
-          await attachment.subscribeLive(liveSessionId, observer)
+        subscribe: async (scope, observer) => {
+          await attachment.subscribe(scope, observer)
           observer({
             kind: "event",
             event: nativeTurn("another-live-session", 1).delta(
@@ -2841,7 +2945,7 @@ describe("HermesRunEngine", () => {
         },
         submit: async () => {
           submissions += 1
-          publish(nativeTurn("live-secret", 1).frame("message.complete", {}))
+          publish(nativeTurn("stored-session", 1).frame("message.complete", {}))
           return accepted
         },
       })
@@ -2856,12 +2960,13 @@ describe("HermesRunEngine", () => {
 
   it("terminalizes overflow and admits the next run", async () => {
     const attachment = observation()
-    const publish = (event: unknown) => attachment.publish("live-secret", event)
+    const publish = (event: unknown) =>
+      attachment.publish("stored-session", event)
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
+        subscribe: attachment.subscribe,
         submit: async () => {
-          const t = nativeTurn("live-secret", 1)
+          const t = nativeTurn("stored-session", 1)
           publish(t.messageStart("message-42"))
           publish(t.delta("x".repeat(4_194_305)))
           return accepted
@@ -2886,7 +2991,6 @@ describe("HermesRunEngine", () => {
   it("never submits a stale first start after its terminal event admits a second run", async () => {
     const attachment = observation()
     const submitted: string[] = []
-    let resumes = 0
     let releaseFirstStatus: (() => void) | undefined
     let markFirstStatusEntered: (() => void) | undefined
     const firstStatusEntered = new Promise<void>((resolve) => {
@@ -2894,19 +2998,11 @@ describe("HermesRunEngine", () => {
     })
     const engine = new HermesTurnEngine(
       runtime({
-        resume: async () => ({
-          liveSessionId: `live-${++resumes}`,
-          running: false,
-        }),
-        subscribeLive: attachment.subscribeLive,
-        status: async (liveSessionId) => {
+        subscribe: attachment.subscribe,
+        status: async () => {
           // Only the first run's own gate is held open; later reads (the
           // settling watcher, the second run's gate) answer immediately.
-          if (
-            liveSessionId !== "live-1" ||
-            markFirstStatusEntered === undefined
-          )
-            return "idle"
+          if (markFirstStatusEntered === undefined) return "idle"
           markFirstStatusEntered()
           markFirstStatusEntered = undefined
           await new Promise<void>((resolve) => {
@@ -2914,8 +3010,8 @@ describe("HermesRunEngine", () => {
           })
           return "idle"
         },
-        submit: async (liveSessionId) => {
-          submitted.push(liveSessionId)
+        submit: async (prompt) => {
+          submitted.push(prompt.turnId)
           return accepted
         },
       })
@@ -2923,9 +3019,9 @@ describe("HermesRunEngine", () => {
 
     const firstStart = engine.start(scope, input())
     await firstStatusEntered
-    attachment.publish("live-1", {
+    attachment.publish("stored-session", {
       type: "message.complete",
-      session_id: "live-1",
+      session_id: "stored-session",
       seq: 1,
       payload: {},
     })
@@ -2933,15 +3029,15 @@ describe("HermesRunEngine", () => {
     releaseFirstStatus?.()
     const first = await firstStart
 
-    expect(submitted).toEqual(["live-2"])
+    expect(submitted).toEqual(["run-2"])
     await expect(collect(first)).resolves.toContainEqual({
       kind: TurnEventKind.TurnEnded,
       stopReason: StopReason.EndTurn,
     })
-    attachment.publish("live-2", {
+    attachment.publish("stored-session", {
       type: "message.complete",
-      session_id: "live-2",
-      seq: 1,
+      session_id: "stored-session",
+      seq: 2,
       payload: {},
     })
     await collect(second)
@@ -2952,9 +3048,9 @@ describe("HermesRunEngine", () => {
     async (mode) => {
       const attachment = observation()
       const publish = (event: unknown) =>
-        attachment.publish("live-secret", event)
+        attachment.publish("stored-session", event)
       const disconnect = () =>
-        attachment.signal("live-secret", {
+        attachment.signal("stored-session", {
           kind: "lost",
           reason: "disconnected",
         })
@@ -2966,7 +3062,7 @@ describe("HermesRunEngine", () => {
       })
       const engine = new HermesTurnEngine(
         runtime({
-          subscribeLive: attachment.subscribeLive,
+          subscribe: attachment.subscribe,
           status: async () => {
             markStatusEntered?.()
             await new Promise<void>((resolve) => {
@@ -2985,7 +3081,7 @@ describe("HermesRunEngine", () => {
       await statusEntered
       if (mode === "interrupted") disconnect()
       else {
-        const t = nativeTurn("live-secret", 1)
+        const t = nativeTurn("stored-session", 1)
         publish(t.messageStart("message-42"))
         publish(t.delta("x".repeat(4_194_305)))
       }
@@ -3038,7 +3134,7 @@ describe("HermesRunEngine", () => {
     // The coordinator's normal state: parked in `next()` with nothing queued.
     const parked = iterator.next()
 
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("message-42"))
     publish(turn.delta("x".repeat(4_194_305)))
 
@@ -3120,7 +3216,7 @@ describe("HermesRunEngine", () => {
   })
 
   it("replays only the open native turn when a running Session is discovered", async () => {
-    const ring = nativeTurn("live-secret", 1)
+    const ring = nativeTurn("stored-session", 1)
     const retained = [
       ring.messageStart("old-message"),
       ring.delta("old"),
@@ -3133,7 +3229,7 @@ describe("HermesRunEngine", () => {
     const { engine, attachment } = liveEngine({
       inspectExecution: async () => ({ running: true, status: "running" }),
       status: async () => "working",
-      replay: async (_liveSessionId, after) => {
+      replay: async (_scope, after) => {
         cursors.push(after)
         return { epoch: "epoch-1", lastSeen: 6, events: retained }
       },
@@ -3144,10 +3240,10 @@ describe("HermesRunEngine", () => {
     // The ring still holds the open turn's own start, so a reload can replay it.
     expect(discovered?.fromStart).toBe(true)
     attachment.publish(
-      "live-secret",
+      "stored-session",
       ring.complete("new-message", "new", "complete")
     )
-    attachment.publish("live-secret", ring.idle())
+    attachment.publish("stored-session", ring.idle())
 
     await expect(collect(discovered!.handle)).resolves.toEqual([
       { kind: TurnEventKind.TurnStarted },
@@ -3162,7 +3258,7 @@ describe("HermesRunEngine", () => {
   })
 
   it("discovers nothing when Hermes' turn ended before it could be joined", async () => {
-    const closed = nativeTurn("live-secret", 1)
+    const closed = nativeTurn("stored-session", 1)
     const warn = vi.fn()
     const engine = new HermesTurnEngine(
       runtime({
@@ -3189,7 +3285,7 @@ describe("HermesRunEngine", () => {
   })
 
   it("requires reconciliation when a recovered idle Session has no open turn", async () => {
-    const closed = nativeTurn("live-secret", 1)
+    const closed = nativeTurn("stored-session", 1)
     const engine = new HermesTurnEngine(
       runtime({
         status: async () => "idle",
@@ -3222,7 +3318,7 @@ describe("HermesRunEngine", () => {
   })
 
   it("observes from the live cursor when a running discovered ring closed its last turn", async () => {
-    const closed = nativeTurn("live-secret", 1)
+    const closed = nativeTurn("stored-session", 1)
     const { engine, attachment } = liveEngine({
       inspectExecution: async () => ({ running: true, status: "running" }),
       status: async () => "working",
@@ -3241,10 +3337,10 @@ describe("HermesRunEngine", () => {
     const discovered: Discovered = await engine.discover(scope, "recovered-run")
     // Joined from the live cursor, so the turn's own start was never read.
     expect(discovered?.fromStart).toBe(false)
-    const live = nativeTurn("live-secret", 43)
-    attachment.publish("live-secret", live.messageStart("new-message"))
-    attachment.publish("live-secret", live.delta("new"))
-    attachment.publish("live-secret", live.complete("new-message", "new"))
+    const live = nativeTurn("stored-session", 43)
+    attachment.publish("stored-session", live.messageStart("new-message"))
+    attachment.publish("stored-session", live.delta("new"))
+    attachment.publish("stored-session", live.complete("new-message", "new"))
 
     const events = await collect(discovered!.handle)
     expect(events).toContainEqual({
@@ -3258,14 +3354,14 @@ describe("HermesRunEngine", () => {
 
   it("catches up once from the run cursor when the socket reattaches", async () => {
     const cursors: number[] = []
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     const start = turn.messageStart("message-42")
     const toolStart = turn.toolStart("call-1", "read_file", { path: "a.md" })
     const toolComplete = turn.toolComplete("call-1", "read_file", "contents")
     const delta = turn.delta("Hello")
     const complete = turn.complete("message-42", "Hello")
     const { engine, attachment } = liveEngine({
-      replay: async (_liveSessionId, after) => {
+      replay: async (_scope, after) => {
         cursors.push(after)
         return {
           epoch: "epoch-1",
@@ -3276,10 +3372,10 @@ describe("HermesRunEngine", () => {
     })
 
     const handle = await engine.start(scope, input())
-    attachment.publish("live-secret", start)
-    attachment.publish("live-secret", toolStart)
-    attachment.signal("live-secret", { kind: "reattached" })
-    attachment.publish("live-secret", complete)
+    attachment.publish("stored-session", start)
+    attachment.publish("stored-session", toolStart)
+    attachment.signal("stored-session", { kind: "reattached" })
+    attachment.publish("stored-session", complete)
 
     const events = await collect(handle)
     expect(cursors).toEqual([2])
@@ -3313,24 +3409,24 @@ describe("HermesRunEngine", () => {
 
   it("keeps a run streaming when the healed socket missed no frame", async () => {
     const cursors: number[] = []
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     const start = turn.messageStart("message-42")
     const delta = turn.delta("Hello")
     const complete = turn.complete("message-42", "Hello")
     const { engine, attachment } = liveEngine({
       // Hermes emitted nothing while the socket was down, so its page for the
       // run's own cursor is empty.
-      replay: async (_liveSessionId, after) => {
+      replay: async (_scope, after) => {
         cursors.push(after)
         return { epoch: "epoch-1", lastSeen: after, events: [] }
       },
     })
 
     const handle = await engine.start(scope, input())
-    attachment.publish("live-secret", start)
-    attachment.publish("live-secret", delta)
-    attachment.signal("live-secret", { kind: "reattached" })
-    attachment.publish("live-secret", complete)
+    attachment.publish("stored-session", start)
+    attachment.publish("stored-session", delta)
+    attachment.signal("stored-session", { kind: "reattached" })
+    attachment.publish("stored-session", complete)
 
     const events = await collect(handle)
     expect(cursors).toEqual([2])
@@ -3347,24 +3443,24 @@ describe("HermesRunEngine", () => {
 
   it("fills a live sequence hole with one catch-up and delivers the held frame once", async () => {
     const cursors: number[] = []
-    const turn = nativeTurn("live-secret", 5)
+    const turn = nativeTurn("stored-session", 5)
     const start = turn.messageStart("message-42")
     const missed = [turn.delta("one"), turn.delta("two")]
     const held = turn.delta("three")
     const complete = turn.complete("message-42", "onetwothree")
     const { engine, attachment } = liveEngine({
       cursor: async () => ({ epoch: "epoch-1", latestSeq: 4 }),
-      replay: async (_liveSessionId, after) => {
+      replay: async (_scope, after) => {
         cursors.push(after)
         return { epoch: "epoch-1", lastSeen: 7, events: missed }
       },
     })
 
     const handle = await engine.start(scope, input())
-    attachment.publish("live-secret", start)
-    attachment.publish("live-secret", held)
+    attachment.publish("stored-session", start)
+    attachment.publish("stored-session", held)
     await Promise.resolve()
-    attachment.publish("live-secret", complete)
+    attachment.publish("stored-session", complete)
 
     const events = await collect(handle)
     expect(cursors).toEqual([5])
@@ -3377,7 +3473,7 @@ describe("HermesRunEngine", () => {
   })
 
   it("requires reconciliation when a catch-up page is truncated", async () => {
-    const turn = nativeTurn("live-secret", 5)
+    const turn = nativeTurn("stored-session", 5)
     const { engine, attachment } = liveEngine({
       cursor: async () => ({ epoch: "epoch-1", latestSeq: 4 }),
       replay: async () => ({
@@ -3389,10 +3485,10 @@ describe("HermesRunEngine", () => {
     })
 
     const handle = await engine.start(scope, input())
-    attachment.publish("live-secret", turn.messageStart("message-42"))
+    attachment.publish("stored-session", turn.messageStart("message-42"))
     attachment.publish(
-      "live-secret",
-      nativeTurn("live-secret", 8).delta("held")
+      "stored-session",
+      nativeTurn("stored-session", 8).delta("held")
     )
 
     await expect(collect(handle)).resolves.toEqual([
@@ -3407,20 +3503,20 @@ describe("HermesRunEngine", () => {
   })
 
   it("requires reconciliation when Hermes restarts a live sequence inside one epoch", async () => {
-    const turn = nativeTurn("live-secret", 301)
+    const turn = nativeTurn("stored-session", 301)
     const { engine, attachment } = liveEngine({
       cursor: async () => ({ epoch: "epoch-1", latestSeq: 300 }),
     })
 
     const handle = await engine.start(scope, input())
-    attachment.publish("live-secret", turn.messageStart("message-42"))
-    attachment.publish("live-secret", turn.delta("one"))
-    attachment.publish("live-secret", turn.delta("two"))
-    attachment.publish("live-secret", turn.delta("three"))
-    attachment.publish("live-secret", turn.delta("four"))
+    attachment.publish("stored-session", turn.messageStart("message-42"))
+    attachment.publish("stored-session", turn.delta("one"))
+    attachment.publish("stored-session", turn.delta("two"))
+    attachment.publish("stored-session", turn.delta("three"))
+    attachment.publish("stored-session", turn.delta("four"))
     attachment.publish(
-      "live-secret",
-      nativeTurn("live-secret", 1).delta("evicted")
+      "stored-session",
+      nativeTurn("stored-session", 1).delta("evicted")
     )
 
     const events = await collect(handle)
@@ -3434,14 +3530,14 @@ describe("HermesRunEngine", () => {
   })
 
   it("detaches once on a lost connection and continues from the browser cursor", async () => {
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     const start = turn.messageStart("message-42")
     const first = turn.delta("Hello")
     const second = turn.delta(" world")
     const complete = turn.complete("message-42", "Hello world")
     let submissions = 0
     const { engine, attachment } = liveEngine({
-      replay: async (_liveSessionId, after) => {
+      replay: async (_scope, after) => {
         expect(after).toBe(2)
         return { epoch: "epoch-1", lastSeen: 4, events: [second, complete] }
       },
@@ -3452,9 +3548,12 @@ describe("HermesRunEngine", () => {
     })
 
     const handle = await engine.start(scope, input())
-    attachment.publish("live-secret", start)
-    attachment.publish("live-secret", first)
-    attachment.signal("live-secret", { kind: "lost", reason: "disconnected" })
+    attachment.publish("stored-session", start)
+    attachment.publish("stored-session", first)
+    attachment.signal("stored-session", {
+      kind: "lost",
+      reason: "disconnected",
+    })
 
     await expect(collect(handle)).resolves.toEqual([
       { kind: TurnEventKind.TurnStarted },
@@ -3497,7 +3596,7 @@ describe("HermesRunEngine", () => {
     const { engine, attachment } = liveEngine()
 
     const handle = await engine.start(scope, input())
-    attachment.signal("live-secret", { kind: "lost", reason: "rebound" })
+    attachment.signal("stored-session", { kind: "lost", reason: "rebound" })
 
     await expect(collect(handle)).resolves.toEqual([
       { kind: TurnEventKind.TurnStarted },
@@ -3512,7 +3611,7 @@ describe("HermesRunEngine", () => {
 
   it("publishes TTS audio once, from the reply's MEDIA line, when the socket reattaches mid tool", async () => {
     const audioPath = "/home/alice/voice-memos/out/quick-brief.mp3"
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     const start = turn.messageStart("message-media")
     const toolStart = turn.toolStart("tts-call", "text_to_speech", {
       text: "Quarterly update",
@@ -3527,7 +3626,7 @@ describe("HermesRunEngine", () => {
     const spoken = turn.delta(`Your brief is ready.\nMEDIA:${audioPath}`)
     const complete = turn.complete("message-media", "")
     const { engine, attachment } = liveEngine({
-      replay: async (_liveSessionId, after) => {
+      replay: async (_scope, after) => {
         expect(after).toBe(2)
         return {
           epoch: "epoch-1",
@@ -3538,9 +3637,9 @@ describe("HermesRunEngine", () => {
     })
 
     const handle = await engine.start(scope, input())
-    attachment.publish("live-secret", start)
-    attachment.publish("live-secret", toolStart)
-    attachment.signal("live-secret", { kind: "reattached" })
+    attachment.publish("stored-session", start)
+    attachment.publish("stored-session", toolStart)
+    attachment.signal("stored-session", { kind: "reattached" })
 
     const events = await collect(handle)
     expect(ofKind(events, TurnEventKind.ArtifactPublished)).toMatchObject([
@@ -3569,31 +3668,28 @@ describe("HermesRunEngine", () => {
       providerSessionId: providerSessionId("stored-other"),
       sessionId: sessionId("hermes:research:stored-other"),
     }
-    const first = nativeTurn("live-a", 1)
-    const second = nativeTurn("live-b", 1)
+    const first = nativeTurn("stored-session", 1)
+    const second = nativeTurn("stored-other", 1)
     const firstStart = first.messageStart("message-a")
     const firstMissed = first.delta("alpha")
     const firstHeld = first.complete("message-a", "alpha")
     const secondStart = second.messageStart("message-b")
     const secondMissed = second.delta("beta")
     const secondHeld = second.complete("message-b", "beta")
-    const cursors: { liveSessionId: string; after: number }[] = []
+    const cursors: { sessionId: string; after: number }[] = []
     const engine = new HermesTurnEngine(
       runtime({
-        resume: async (candidate) => ({
-          liveSessionId:
-            candidate.providerSessionId === scope.providerSessionId
-              ? "live-a"
-              : "live-b",
-          running: false,
-        }),
-        subscribeLive: attachment.subscribeLive,
-        replay: async (liveSessionId, after) => {
-          cursors.push({ liveSessionId, after })
+        subscribe: attachment.subscribe,
+        replay: async ({ providerSessionId }, after) => {
+          cursors.push({ sessionId: providerSessionId, after })
           return {
             epoch: "epoch-1",
             lastSeen: 2,
-            events: [liveSessionId === "live-a" ? firstMissed : secondMissed],
+            events: [
+              providerSessionId === scope.providerSessionId
+                ? firstMissed
+                : secondMissed,
+            ],
           }
         },
       })
@@ -3601,10 +3697,10 @@ describe("HermesRunEngine", () => {
 
     const runA = await engine.start(scope, input({ turnId: "run-a" }))
     const runB = await engine.start(other, input({ turnId: "run-b" }))
-    attachment.publish("live-a", firstStart)
-    attachment.publish("live-b", secondStart)
-    attachment.publish("live-a", firstHeld)
-    attachment.publish("live-b", secondHeld)
+    attachment.publish("stored-session", firstStart)
+    attachment.publish("stored-other", secondStart)
+    attachment.publish("stored-session", firstHeld)
+    attachment.publish("stored-other", secondHeld)
 
     await expect(collect(runA)).resolves.toEqual([
       { kind: TurnEventKind.TurnStarted },
@@ -3625,13 +3721,13 @@ describe("HermesRunEngine", () => {
       { kind: TurnEventKind.TurnEnded, stopReason: StopReason.EndTurn },
     ])
     expect(cursors).toEqual([
-      { liveSessionId: "live-a", after: 1 },
-      { liveSessionId: "live-b", after: 1 },
+      { sessionId: "stored-session", after: 1 },
+      { sessionId: "stored-other", after: 1 },
     ])
   })
 
   it("freezes an uncertain run at the last delivered frame and replays it on reconnect", async () => {
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     const start = turn.messageStart("message-42")
     const delta = turn.delta("Hello")
     const complete = turn.complete("message-42", "Hello")
@@ -3641,7 +3737,7 @@ describe("HermesRunEngine", () => {
         submissions += 1
         return { acknowledgement: "uncertain" as const }
       },
-      replay: async (_liveSessionId, after) => {
+      replay: async (_scope, after) => {
         expect(after).toBe(0)
         return {
           epoch: "epoch-1",
@@ -3652,8 +3748,8 @@ describe("HermesRunEngine", () => {
     })
 
     const handle = await engine.start(scope, input())
-    attachment.publish("live-secret", start)
-    attachment.publish("live-secret", delta)
+    attachment.publish("stored-session", start)
+    attachment.publish("stored-session", delta)
 
     await expect(collect(handle)).resolves.toEqual([
       { kind: TurnEventKind.TurnStarted },
@@ -3689,7 +3785,7 @@ describe("HermesRunEngine", () => {
 
   it("abandons a catch-up in flight when the run detaches", async () => {
     const attachment = observation()
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     const start = turn.messageStart("message-42")
     const missed = turn.delta("missed ")
     const held = turn.delta("held")
@@ -3705,8 +3801,8 @@ describe("HermesRunEngine", () => {
     })
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
-        replay: async (_liveSessionId, after) => {
+        subscribe: attachment.subscribe,
+        replay: async (_scope, after) => {
           cursors.push(after)
           pageIssued()
           return new Promise<HermesRecovery>((resolve) => {
@@ -3716,7 +3812,7 @@ describe("HermesRunEngine", () => {
         submit: async () => {
           // The hole opens while the prompt is still in flight, so a catch-up is
           // running when the uncertain acknowledgement detaches the run.
-          attachment.publish("live-secret", held)
+          attachment.publish("stored-session", held)
           await submitting
           return { acknowledgement: "uncertain" as const }
         },
@@ -3757,7 +3853,7 @@ describe("HermesRunEngine", () => {
 
   it("ignores a stale catch-up page after the run reattaches from the browser cursor", async () => {
     const attachment = observation()
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     const start = turn.messageStart("message-42")
     const missed = turn.delta("missed ")
     const held = turn.delta("held")
@@ -3774,7 +3870,7 @@ describe("HermesRunEngine", () => {
     })
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
+        subscribe: attachment.subscribe,
         replay: async () => {
           pages += 1
           if (pages > 1)
@@ -3789,7 +3885,7 @@ describe("HermesRunEngine", () => {
           })
         },
         submit: async () => {
-          attachment.publish("live-secret", held)
+          attachment.publish("stored-session", held)
           await submitting
           return { acknowledgement: "uncertain" as const }
         },
@@ -3810,7 +3906,7 @@ describe("HermesRunEngine", () => {
     // it can no longer speak for this run's cursor.
     releaseStale({ epoch: "epoch-1", lastSeen: 2, events: [start, missed] })
     await new Promise((resolve) => setTimeout(resolve, 0))
-    attachment.publish("live-secret", complete)
+    attachment.publish("stored-session", complete)
 
     await expect(collect(resumed)).resolves.toEqual([
       { kind: TurnEventKind.TurnStarted },
@@ -3892,34 +3988,36 @@ describe("HermesRunEngine", () => {
     }
   )
 
-  it("rebinds the durable Session once and resubmits when Hermes reports it gone", async () => {
+  it("rebinds the durable Session once and resubmits when Hermes refuses its binding", async () => {
     const attachment = observation()
     let resumes = 0
-    const submitted: string[] = []
+    let subscriptions = 0
+    let submits = 0
     const engine = new HermesTurnEngine(
       runtime({
-        resume: async () => ({
-          liveSessionId: `live-${++resumes}`,
-          running: false,
-        }),
-        subscribeLive: attachment.subscribeLive,
-        submit: async (liveSessionId) => {
-          submitted.push(liveSessionId)
-          return liveSessionId === "live-1"
-            ? { acknowledgement: "rejected", reason: "session-gone" }
-            : accepted
+        resume: async () => {
+          resumes += 1
+          return { running: false }
         },
+        subscribe: async (session, observer) => {
+          subscriptions += 1
+          return attachment.subscribe(session, observer)
+        },
+        submit: async () =>
+          ++submits === 1
+            ? { acknowledgement: "rejected", reason: "session-gone" }
+            : accepted,
       })
     )
 
     const handle = await engine.start(scope, input())
-    const turn = nativeTurn("live-2", 1)
-    attachment.publish("live-2", turn.messageStart("message-42"))
-    attachment.publish("live-2", turn.complete("message-42", ""))
+    const turn = nativeTurn("stored-session", 1)
+    attachment.publish("stored-session", turn.messageStart("message-42"))
+    attachment.publish("stored-session", turn.complete("message-42", ""))
 
-    expect(submitted).toEqual(["live-1", "live-2"])
+    expect(submits).toBe(2)
     expect(resumes).toBe(2)
-    expect(attachment.subscribed("live-1")).toBe(false)
+    expect(subscriptions).toBe(2)
     await expect(collect(handle)).resolves.toEqual([
       { kind: TurnEventKind.TurnStarted },
       { kind: TurnEventKind.TurnEnded, stopReason: StopReason.EndTurn },
@@ -3927,16 +4025,11 @@ describe("HermesRunEngine", () => {
   })
 
   it("requires reconciliation when a rebound Session rejects the prompt again", async () => {
-    const submitted: string[] = []
-    let resumes = 0
+    let submits = 0
     const engine = new HermesTurnEngine(
       runtime({
-        resume: async () => ({
-          liveSessionId: `live-${++resumes}`,
-          running: false,
-        }),
-        submit: async (liveSessionId) => {
-          submitted.push(liveSessionId)
+        submit: async () => {
+          submits += 1
           return { acknowledgement: "rejected", reason: "session-gone" }
         },
       })
@@ -3951,7 +4044,7 @@ describe("HermesRunEngine", () => {
         code: "HGW_RESET_REQUIRED",
       },
     ])
-    expect(submitted).toEqual(["live-1", "live-2"])
+    expect(submits).toBe(2)
   })
 
   it("admits a new run over an uncertain one only when Hermes reports it settled", async () => {
@@ -3979,7 +4072,7 @@ describe("HermesRunEngine", () => {
     let submissions = 0
     const engine = new HermesTurnEngine(
       runtime({
-        submit: async (_liveSessionId, _prompt, signal) => {
+        submit: async (_prompt, signal) => {
           submissions += 1
           if (submissions === 1) throw new Error("bearer submit-secret")
           // Native writes nothing for an admission already abandoned.
@@ -4029,7 +4122,7 @@ describe("HermesRunEngine", () => {
           retained.push(reason)
           return () => undefined
         },
-        submit: async (_liveSessionId: string, prompt: HermesSubmitPrompt) => {
+        submit: async (prompt: HermesSubmitPrompt) => {
           submitted.push(prompt.turnId)
           return accepted
         },
@@ -4042,7 +4135,7 @@ describe("HermesRunEngine", () => {
       status,
       retained,
       submitted,
-      publish: (frame: unknown) => attachment.publish("live-secret", frame),
+      publish: (frame: unknown) => attachment.publish("stored-session", frame),
     }
   }
 
@@ -4053,7 +4146,7 @@ describe("HermesRunEngine", () => {
   ) {
     const { engine, publish } = settlement([], {}, options)
     const handle = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("reply"))
     publish(turn.frame("message.complete", { status: "error", ...payload }))
     publish(turn.idle())
@@ -4072,7 +4165,7 @@ describe("HermesRunEngine", () => {
         "idle",
       ])
       const first = await engine.start(scope, input())
-      const turn = nativeTurn("live-secret", 1)
+      const turn = nativeTurn("stored-session", 1)
       publish(turn.messageStart("reply"))
       publish(turn.complete("reply", "Done"))
       await first.settled
@@ -4096,7 +4189,7 @@ describe("HermesRunEngine", () => {
         retain: () => new Promise<() => void>(() => {}),
       })
       const first = await engine.start(scope, input())
-      const turn = nativeTurn("live-secret", 1)
+      const turn = nativeTurn("stored-session", 1)
       publish(turn.messageStart("reply"))
       publish(turn.complete("reply", "Done"))
       await first.settled
@@ -4125,7 +4218,7 @@ describe("HermesRunEngine", () => {
         },
       })
       const first = await engine.start(scope, input())
-      const turn = nativeTurn("live-secret", 1)
+      const turn = nativeTurn("stored-session", 1)
       publish(turn.messageStart("reply"))
       publish(turn.complete("reply", "Done"))
       await first.settled
@@ -4143,13 +4236,13 @@ describe("HermesRunEngine", () => {
   it("holds a settling retainer and admits back-to-back turns", async () => {
     const { engine, retained, submitted, publish } = settlement()
     const first = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("reply"))
     publish(turn.complete("reply", "Done"))
     await first.settled
 
     const second = await engine.start(scope, input({ turnId: "run-2" }))
-    const drained = nativeTurn("live-secret", 1)
+    const drained = nativeTurn("stored-session", 1)
     publish(drained.messageStart("reply-again"))
     publish(drained.complete("reply-again", "Done again"))
 
@@ -4163,7 +4256,7 @@ describe("HermesRunEngine", () => {
   it("reports an interrupted native completion as stopped with stopped tools", async () => {
     const { engine, publish } = settlement(["idle", "working"])
     const handle = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("reply"))
     publish(turn.toolStart("tool-1", "terminal", { command: "sleep 60" }))
 
@@ -4186,7 +4279,7 @@ describe("HermesRunEngine", () => {
     // own `interrupted` outcome says the open tools were cut short.
     const { engine, publish } = settlement()
     const handle = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("reply"))
     publish(turn.toolStart("tool-1", "terminal", { command: "sleep 60" }))
     publish(turn.complete("reply", "", "interrupted"))
@@ -4207,7 +4300,7 @@ describe("HermesRunEngine", () => {
     // `starting`, then cancels the turn with a bare error and goes idle.
     const { engine, publish } = settlement(["idle", "starting", "idle"])
     const handle = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
 
     await expect(handle.stop()).resolves.toBe("stopping")
     publish(turn.error("Turn cancelled before the agent was ready"))
@@ -4236,7 +4329,7 @@ describe("HermesRunEngine", () => {
   it("fails a steered turn that Hermes ended with a native error", async () => {
     const { engine, publish } = settlement()
     const handle = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("reply-before"))
     publish(turn.delta("Before"))
 
@@ -4261,52 +4354,14 @@ describe("HermesRunEngine", () => {
     })
   })
 
-  it("fails the running turn Hermes merged an in-place prompt into", async () => {
-    // A `steered` admission means Hermes folded the prompt into the turn that is
-    // already running, so that turn's completion is this run's own outcome and
-    // no further `message.start` arrives.
-    const log = { warn: vi.fn() }
-    const { engine, publish } = settlement(
-      [],
-      {
-        submit: async () => ({
-          acknowledgement: "accepted" as const,
-          status: "steered" as const,
-        }),
-      },
-      { log }
-    )
-    const handle = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
-    publish(
-      turn.frame("message.complete", {
-        status: "error",
-        error: "agent build timed out",
-        error_surface: { layer: "agent", code: "agent_init_failed" },
-      })
-    )
-    publish(turn.idle())
-
-    const events = await collect(handle)
-    expect(events.at(-1)).toEqual({
-      kind: TurnEventKind.TurnFailed,
-      message:
-        "Hermes could not start the agent for this Session.\nagent build timed out",
-      code: "HGW_PROVIDER_AGENT_UNAVAILABLE",
-    })
-    expect(
-      log.warn.mock.calls.filter(([, event]) => event === "hermes.turn.failed")
-    ).toHaveLength(1)
-  })
-
   it("keeps a queued steer running until Hermes starts the drained turn", async () => {
     vi.useFakeTimers()
     try {
       const { engine, publish } = settlement(["idle", "working"], {
-        redirect: async () => "queued",
+        redirect: async () => ({ status: "queued" as const }),
       })
       const handle = await engine.start(scope, input())
-      const turn = nativeTurn("live-secret", 1)
+      const turn = nativeTurn("stored-session", 1)
       publish(turn.messageStart("reply-before"))
       publish(turn.delta("Before"))
 
@@ -4342,10 +4397,13 @@ describe("HermesRunEngine", () => {
     vi.useFakeTimers()
     try {
       const { engine, publish } = settlement(["idle", "working"], {
-        submit: async () => ({ acknowledgement: "accepted", status: "queued" }),
+        submit: async () => ({
+          acknowledgement: "accepted",
+          admissionId: "admission-2",
+        }),
       })
       const handle = await engine.start(scope, input())
-      const turn = nativeTurn("live-secret", 1)
+      const turn = nativeTurn("stored-session", 1)
       // Hermes always ends the turn the gateway was admitted behind before it reports
       // idle, so neither frame describes the turn this run is waiting for.
       publish(turn.complete("previous-reply", "Previous answer"))
@@ -4365,7 +4423,7 @@ describe("HermesRunEngine", () => {
       publish(turn.idle())
 
       const events = await collect(handle)
-      expect(messageIds(events)).toEqual(["run-1:assistant-1"])
+      expect(messageIds(events)).toEqual(["hermes-admission-admission-2-1"])
       expect(JSON.stringify(events)).not.toContain("Previous answer")
       expect([
         ...ofKind(events, TurnEventKind.TurnEnded),
@@ -4382,10 +4440,13 @@ describe("HermesRunEngine", () => {
     vi.useFakeTimers()
     try {
       const { engine, publish } = settlement(["idle", "idle"], {
-        submit: async () => ({ acknowledgement: "accepted", status: "queued" }),
+        submit: async () => ({
+          acknowledgement: "accepted",
+          admissionId: "admission-2",
+        }),
       })
       const handle = await engine.start(scope, input())
-      const turn = nativeTurn("live-secret", 1)
+      const turn = nativeTurn("stored-session", 1)
       publish(turn.complete("previous-reply", "Previous answer"))
       publish(turn.idle())
       // Hermes drained nothing inside the grace and still reports no turn, so no
@@ -4418,12 +4479,12 @@ describe("HermesRunEngine", () => {
         {
           submit: async () => ({
             acknowledgement: "accepted",
-            status: "queued",
+            admissionId: "admission-2",
           }),
         }
       )
       const handle = await engine.start(scope, input())
-      const turn = nativeTurn("live-secret", 1)
+      const turn = nativeTurn("stored-session", 1)
       publish(turn.complete("previous-reply", "Previous answer"))
       publish(turn.idle())
       await vi.advanceTimersByTimeAsync(5_000)
@@ -4689,7 +4750,8 @@ describe("HermesRunEngine", () => {
   it("keeps the run open through the failed-tool recovery sequence", async () => {
     const { engine, publish } = settlement()
     const handle = await engine.start(scope, input())
-    for (const frame of failedToolThenRecovery("live-secret", 1)) publish(frame)
+    for (const frame of failedToolThenRecovery("stored-session", 1))
+      publish(frame)
 
     const events = await collect(handle)
     expect(events).not.toContainEqual(
@@ -4715,7 +4777,7 @@ describe("HermesRunEngine", () => {
     const log = { warn: vi.fn() }
     const { engine, publish } = settlement(["idle", "working"], {}, { log })
     const handle = await engine.start(scope, input())
-    for (const frame of advisoryErrorThenComplete("live-secret", 1)) {
+    for (const frame of advisoryErrorThenComplete("stored-session", 1)) {
       publish(frame)
       // The sequence's precondition: Hermes answers the reconciling status read
       // while the turn is still open, so the verdict decides this outcome.
@@ -4739,7 +4801,8 @@ describe("HermesRunEngine", () => {
   it("fails the terminal-error sequence once at the idle edge", async () => {
     const { engine, publish } = settlement()
     const handle = await engine.start(scope, input())
-    for (const frame of terminalErrorThenIdle("live-secret", 1)) publish(frame)
+    for (const frame of terminalErrorThenIdle("stored-session", 1))
+      publish(frame)
 
     const events = await collect(handle)
     expect(events).toContainEqual({
@@ -4765,13 +4828,13 @@ describe("HermesRunEngine", () => {
           // Hermes admitted this turn behind the one still running.
           submit: async () => ({
             acknowledgement: "accepted" as const,
-            status: "queued" as const,
+            admissionId: "admission-2",
           }),
         },
         { log }
       )
       const handle = await engine.start(scope, input())
-      const previous = nativeTurn("live-secret", 1)
+      const previous = nativeTurn("stored-session", 1)
 
       // The previous turn ends with a bare error frame and no idle session.info,
       // so only authoritative status reads can settle this run.
@@ -4812,10 +4875,10 @@ describe("HermesRunEngine", () => {
           if (reads === 1) return "idle"
           throw new HermesUnavailableError()
         },
-        redirect: async () => "queued",
+        redirect: async () => ({ status: "queued" as const }),
       })
       const handle = await engine.start(scope, input())
-      const previous = nativeTurn("live-secret", 1)
+      const previous = nativeTurn("stored-session", 1)
       publish(previous.messageStart("reply-before"))
       publish(previous.delta("Before"))
 
@@ -4864,14 +4927,14 @@ describe("HermesRunEngine", () => {
         if (reads > 1) await catchUpStarted
         return "idle"
       },
-      replay: async (_liveSessionId: string, after: number) => {
+      replay: async (_scope: HermesTurnScope, after: number) => {
         cursors.push(after)
         announceCatchUp()
         return page
       },
     })
     const handle = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("msg-1"))
     publish(turn.error("provider hiccup"))
     const completion = turn.complete("msg-1", "Done")
@@ -4909,7 +4972,7 @@ describe("HermesRunEngine", () => {
     await expect(handle.stop()).rejects.toMatchObject({
       code: "HGW_STOP_UNCERTAIN",
     })
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("msg-1"))
     for (let index = 0; index < 5_000; index += 1) publish(turn.delta("chunk"))
     await Promise.resolve()
@@ -4928,7 +4991,7 @@ describe("HermesRunEngine", () => {
   })
 
   it("replays the frames a Stop-uncertain run stopped consuming", async () => {
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     const frames = [
       turn.messageStart("msg-1"),
       turn.delta("After the Stop"),
@@ -4938,7 +5001,7 @@ describe("HermesRunEngine", () => {
       interrupt: async () => {
         throw new HermesUnavailableError()
       },
-      replay: async (_liveSessionId, after) => ({
+      replay: async (_scope, after) => ({
         epoch: "epoch-1",
         lastSeen: 3,
         truncated: false,
@@ -4973,14 +5036,14 @@ describe("HermesRunEngine", () => {
   })
 
   it("catches up when a replayed page stops short of the reported watermark", async () => {
-    const turn = nativeTurn("live-secret", 6)
+    const turn = nativeTurn("stored-session", 6)
     const start = turn.messageStart("msg-1")
     const first = turn.delta("Hello")
     const second = turn.delta(" there")
     const completion = turn.complete("msg-1", "Hello there")
     const cursors: number[] = []
     const { engine, publish } = liveEngine({
-      replay: async (_liveSessionId: string, after: number) => {
+      replay: async (_scope: HermesTurnScope, after: number) => {
         cursors.push(after)
         // Hermes reports a watermark of 9 but returns only seq 6 first.
         return {
@@ -5317,9 +5380,9 @@ describe("live and refreshed Hermes tool projection agree", () => {
       const attachment = observation()
       const engine = new HermesTurnEngine(
         runtime({
-          subscribeLive: attachment.subscribeLive,
+          subscribe: attachment.subscribe,
           submit: async () => {
-            const turn = nativeTurn("live-secret", 1)
+            const turn = nativeTurn("stored-session", 1)
             for (const frame of [
               turn.messageStart("message-media-line"),
               turn.delta(text.slice(0, 20)),
@@ -5327,7 +5390,7 @@ describe("live and refreshed Hermes tool projection agree", () => {
               turn.complete("message-media-line", text),
               turn.idle(),
             ])
-              attachment.publish("live-secret", frame)
+              attachment.publish("stored-session", frame)
             return accepted
           },
         }),
@@ -5379,7 +5442,7 @@ describe("Hermes native provider facts", () => {
   ) {
     return streamedTurn(frames, {
       resume: async () => ({
-        liveSessionId: "live-secret",
+        liveSessionId: "stored-session",
         running: false,
         info,
       }),
@@ -5596,43 +5659,6 @@ describe("Hermes native provider facts", () => {
     ])
   })
 
-  it("names a compaction after the prompt row Hermes stored, as its stored carrier is named", async () => {
-    const { engine, publish } = liveEngine({
-      submit: async () => ({ ...accepted, userRowId: 7 }),
-    })
-    const handle = await engine.start(scope, input())
-    const t = nativeTurn("live-secret", 1)
-    publish(t.messageStart("m1"))
-    publish(t.frame("status.update", { kind: "compacting", text: "Wait" }))
-    publish(t.frame("status.update", { kind: "compacted", text: "Done" }))
-    publish(t.complete("m1", "Done"))
-    const events = await collect(handle)
-
-    const live = ofKind(events, TurnEventKind.CompactionUpdated)
-    expect(live.map(({ compactionId }) => compactionId)).toEqual([
-      "hermes-row-7:compaction:1",
-      "hermes-row-7:compaction:1",
-    ])
-    // The carrier Hermes stores for it replays under the same id, so a reload
-    // during the turn drops the stored one and shows the divider once.
-    const stored = projectHermesHistory([
-      { row_id: 7, role: "user", content: "Hello Hermes" },
-      {
-        row_id: 8,
-        role: "user",
-        display_kind: "hidden",
-        content: "Synthetic summary",
-        _compressed_summary: true,
-      },
-    ])
-    expect(stored).toContainEqual(
-      expect.objectContaining({
-        activityType: "COMPACTION",
-        content: { compactionId: live[0]!.compactionId },
-      })
-    )
-  })
-
   it("cancels a compaction Hermes never confirmed when the turn ends", async () => {
     // Hermes' gateway tags a threshold notice as `compacting` and never
     // follows it with `compacted`.
@@ -5668,61 +5694,107 @@ describe("Hermes child Sessions", () => {
   const CHILD = "20261013_101500_c0ffee"
   const GRANDCHILD = "20261013_101530_beef01"
 
-  /** A run whose child watches the test feeds, as Hermes' mirror would. */
+  /** Rows of the child's stored transcript, as `session.transcript` pages them. */
+  const PROMPT = {
+    role: "user",
+    text: "Inspect the notes",
+    row_id: 151,
+    timestamp: 1_796_306_035.1,
+    row_kind: "message",
+  }
+  const CALL = {
+    role: "tool",
+    name: "read_file",
+    context: "notes.md",
+    tool_call_id: "call-read",
+    timestamp: 1_796_306_037.6,
+    args: { path: "notes.md" },
+    row_kind: "message",
+  }
+  const reply = (text: string, row_id: number, timestamp: number) => ({
+    role: "assistant",
+    text,
+    row_id,
+    timestamp,
+    row_kind: "message",
+  })
+
+  /**
+   * A child's stored transcript as Hermes pages it: two rows a page, a cursor
+   * naming how many rows its reader holds, read on until a page is empty. A
+   * rewrite (a compaction, under new row ids) makes a cursor from before it
+   * start again from the first page.
+   */
+  function storedTranscript() {
+    let rows: Record<string, unknown>[] = []
+    let version = 0
+    const reads: { subagentId: string; cursor?: string }[] = []
+    return {
+      reads,
+      write(...more: Record<string, unknown>[]) {
+        rows.push(...more)
+      },
+      rewrite(next: Record<string, unknown>[]) {
+        rows = next
+        version += 1
+      },
+      read: async (
+        _scope: HermesTurnScope,
+        subagentId: string,
+        cursor?: string
+      ) => {
+        reads.push({ subagentId, ...(cursor === undefined ? {} : { cursor }) })
+        const [from, held] = cursor?.split(":").map(Number) ?? [version, 0]
+        const start = from === version ? held! : 0
+        const page = rows.slice(start, start + 2)
+        return { rows: page, cursor: `${version}:${start + page.length}` }
+      },
+    }
+  }
+
+  /** A run whose child's transcript the test writes, as Hermes stores it. */
   function delegating(
     native: Partial<HermesTurnNative> = {},
     options: { log?: HermesLog; childSessions?: HermesChildSessions } = {}
   ) {
-    const watches: {
-      childSessionId: string
-      observer: (event: unknown) => void
-      stopped: boolean
-    }[] = []
+    const transcript = storedTranscript()
     const interrupts: [string, string][] = []
     const attachment = observation()
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
-        watchChild: async (_scope, childSessionId, observer) => {
-          const watch = { childSessionId, observer, stopped: false }
-          watches.push(watch)
-          return () => {
-            watch.stopped = true
-          }
-        },
-        interruptChild: async (liveSessionId, subagentId) => {
-          interrupts.push([liveSessionId, subagentId])
+        subscribe: attachment.subscribe,
+        childTranscript: transcript.read,
+        interruptChild: async ({ providerSessionId }, subagentId) => {
+          interrupts.push([providerSessionId, subagentId])
         },
         ...native,
       }),
       options
     )
-    const mirror = nativeTurn("live-watch", 1)
     return {
       engine,
-      watches,
+      transcript,
       interrupts,
-      mirror,
-      publish: (event: unknown) => attachment.publish("live-secret", event),
-      mirrored: (event: unknown) => watches.at(-1)!.observer(event),
+      publish: (event: unknown) => attachment.publish("stored-session", event),
     }
+  }
+
+  /** What every `subagent.*` frame of the child the turn delegates to names. */
+  const IDENTITY = {
+    subagent_id: "sa-0-1",
+    child_session_id: CHILD,
+    goal: "Inspect the notes\nRead every page.",
+    depth: 0,
+    model: "claude-safe",
+    task_index: 0,
+    task_count: 1,
   }
 
   /** `subagent.start` of the child the turn delegates to. */
   const started = (
     t: NativeTurnBuilder,
     fields: Record<string, unknown> = {}
-  ) =>
-    t.frame("subagent.start", {
-      subagent_id: "sa-0-1",
-      child_session_id: CHILD,
-      goal: "Inspect the notes\nRead every page.",
-      depth: 0,
-      model: "claude-safe",
-      task_index: 0,
-      task_count: 1,
-      ...fields,
-    })
+  ) => t.frame("subagent.start", { ...IDENTITY, ...fields })
 
   /** Every event naming `id`, past the call that spawned it. */
   const naming = (events: readonly TurnEvent[], id: string) =>
@@ -5733,40 +5805,47 @@ describe("Hermes child Sessions", () => {
         event.kind !== TurnEventKind.ToolCallFinished
     )
 
-  it("announces a delegated child under Hermes' stored id before anything of its own, then streams its watch", async () => {
-    const { engine, publish, watches, mirror, mirrored } = delegating()
+  /** The events of `id`'s own stream. */
+  const own = (events: readonly TurnEvent[], id = CHILD) =>
+    ofKind(events, TurnEventKind.ChildSessionEvent).flatMap(
+      ({ childSessionId, event }) => (childSessionId === id ? [event] : [])
+    )
+
+  it("announces a child from the parent's stream, then shows each row of its transcript once and in order", async () => {
+    const clock = useFakeClock()
+    const { engine, publish, transcript } = delegating()
     const handle = await engine.start(scope, input())
-    const t = nativeTurn("live-secret", 1)
-    const call = `submirror:${CHILD}:1`
+    const t = nativeTurn("stored-session", 1)
     publish(t.messageStart("m1"))
     publish(t.toolStart("delegate-1", "delegate_task", { goal: "Inspect" }))
+    transcript.write(PROMPT)
     publish(started(t))
-    // The watch has opened before the child streams into it.
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    mirrored(mirror.frame("message.start"))
-    mirrored(mirror.delta("Child at work."))
-    mirrored(mirror.frame("reasoning.delta", { text: "⠋ thinking" }))
-    mirrored(mirror.frame("tool.start", { name: "read_file", tool_id: call }))
-    mirrored(
-      mirror.frame("tool.complete", { name: "read_file", tool_id: call })
-    )
+    await clock.advance(0)
+    transcript.write(CALL)
+    publish(t.frame("subagent.tool", { ...IDENTITY, tool_name: "read_file" }))
+    publish(t.frame("subagent.thinking", IDENTITY))
+    // Reads that find nothing new show nothing again.
+    await clock.advance(CHILD_TRANSCRIPT_READ_MS * 3)
+    // Its reply is stored as Hermes completes it, which only a read after
+    // the completion shows.
+    transcript.write(reply("child", 155, 1_796_306_048.4))
+    publish(t.frame("subagent.progress", { ...IDENTITY, text: "read_file" }))
     publish(
       t.frame("subagent.complete", {
-        subagent_id: "sa-0-1",
-        child_session_id: CHILD,
-        depth: 0,
+        ...IDENTITY,
         status: "completed",
-        summary: "Child at work.",
+        summary: "child",
         input_tokens: 30,
         output_tokens: 12,
         duration_seconds: 2.5,
         files_read: ["/workspace/notes.md", "notes.md"],
-        model: "claude-safe",
       })
     )
-    mirrored(mirror.frame("message.complete", { text: "Child at work." }))
-    // The watch is Hermes' live Session alone, closed once the child ends.
-    await vi.waitFor(() => expect(watches[0]?.stopped).toBe(true))
+    await clock.advance(0)
+    const reads = transcript.reads.length
+    await clock.advance(CHILD_TRANSCRIPT_READ_MS * 3)
+    // Reading stopped with the read after the completion.
+    expect(transcript.reads).toHaveLength(reads)
     publish(t.toolComplete("delegate-1", "delegate_task", { results: [] }))
     publish(t.complete("m1", "Done."))
     const events = await collect(handle)
@@ -5781,127 +5860,116 @@ describe("Hermes child Sessions", () => {
       cancellable: true,
       model: "claude-safe",
     })
-    expect(
-      ofKind(events, TurnEventKind.ChildSessionEvent).map((event) => event)
-    ).toEqual(
-      [
-        { kind: TurnEventKind.TurnStarted },
-        {
-          kind: TurnEventKind.MessageChunk,
-          messageId: `${CHILD}:reply`,
-          text: "Child at work.",
-        },
-        {
-          kind: TurnEventKind.ToolCallStarted,
-          toolCallId: call,
-          title: "read_file",
-          name: "read_file",
-          toolKind: ToolKind.Read,
-          parentMessageId: `${CHILD}:reply`,
-        },
-        {
-          kind: TurnEventKind.ToolCallInputChunk,
-          toolCallId: call,
-          delta: "{}",
-        },
-        { kind: TurnEventKind.ToolCallInputEnded, toolCallId: call },
-        {
-          kind: TurnEventKind.ToolCallFinished,
-          toolCallId: call,
-          output: JSON.stringify({ status: "completed" }),
-          failed: false,
-        },
-        {
-          kind: TurnEventKind.TurnEnded,
-          stopReason: StopReason.EndTurn,
-          usage: [{ model: "claude-safe", inputTokens: 30, outputTokens: 12 }],
-        },
-      ].map((event) => ({
-        kind: TurnEventKind.ChildSessionEvent,
+    // Its responses are numbered from its prompt's row, as history numbers
+    // them: the call opens the first, the prose after it the second.
+    expect(own(events)).toEqual([
+      { kind: TurnEventKind.TurnStarted },
+      {
+        kind: TurnEventKind.ToolCallStarted,
+        toolCallId: "call-read",
+        title: "read_file",
+        name: "read_file",
+        toolKind: ToolKind.Read,
+        parentMessageId: "hermes-row-151-1",
+      },
+      {
+        kind: TurnEventKind.ToolCallInputChunk,
+        toolCallId: "call-read",
+        delta: JSON.stringify({ path: "notes.md" }),
+      },
+      { kind: TurnEventKind.ToolCallInputEnded, toolCallId: "call-read" },
+      {
+        kind: TurnEventKind.ToolCallFinished,
+        toolCallId: "call-read",
+        output: JSON.stringify({ status: "completed" }),
+        failed: false,
+      },
+      {
+        kind: TurnEventKind.MessageChunk,
+        messageId: "hermes-row-151-2",
+        text: "child",
+      },
+      {
+        kind: TurnEventKind.TurnEnded,
+        stopReason: StopReason.EndTurn,
+        usage: [{ model: "claude-safe", inputTokens: 30, outputTokens: 12 }],
+      },
+    ])
+    // Its progress changed nothing the announcement had not said.
+    expect(ofKind(events, TurnEventKind.ChildSessionUpdated)).toEqual([
+      naming(events, CHILD)[0],
+      {
+        kind: TurnEventKind.ChildSessionUpdated,
         childSessionId: CHILD,
-        event,
-      }))
-    )
-    expect(ofKind(events, TurnEventKind.ChildSessionUpdated).at(-1)).toEqual({
-      kind: TurnEventKind.ChildSessionUpdated,
-      childSessionId: CHILD,
-      status: "idle",
-      model: "claude-safe",
-      summary: "Child at work.",
-      durationMs: 2500,
-      filesRead: ["/workspace/notes.md"],
-    })
-    // The old subagent report is gone: a child is reported only as itself.
-    expect(eventKinds(events)).not.toContain("subagent-updated")
-    expect(watches).toMatchObject([{ childSessionId: CHILD }])
+        status: "idle",
+        model: "claude-safe",
+        summary: "child",
+        durationMs: 2500,
+        filesRead: ["/workspace/notes.md"],
+      },
+    ])
+    expect(transcript.reads.slice(0, 2)).toEqual([
+      { subagentId: "sa-0-1" },
+      { subagentId: "sa-0-1", cursor: "0:1" },
+    ])
   })
 
-  // Hermes reports a child's tokens only on `subagent.complete`, which the
-  // mirror's own completion may come before, or stand in for when it relayed
-  // nothing: the child's own end carries them either way.
-  it.each([
-    ["the mirror completed first", true],
-    ["the mirror relayed nothing", false],
-  ])(
-    "ends a child with the tokens Hermes reported where %s",
-    async (_case, mirrorFirst) => {
-      const { engine, publish, mirror, mirrored } = delegating()
-      const handle = await engine.start(scope, input())
-      const t = nativeTurn("live-secret", 1)
-      publish(t.messageStart("m1"))
-      publish(t.toolStart("delegate-1", "delegate_task", { goal: "Inspect" }))
-      publish(started(t))
-      await new Promise((resolve) => setTimeout(resolve, 0))
-      if (mirrorFirst) {
-        mirrored(mirror.frame("message.start"))
-        mirrored(mirror.delta("Child at work."))
-        mirrored(mirror.frame("message.complete", { text: "Child at work." }))
-        await new Promise((resolve) => setTimeout(resolve, 0))
-      }
-      publish(
-        t.frame("subagent.complete", {
-          subagent_id: "sa-0-1",
-          child_session_id: CHILD,
-          depth: 0,
-          status: "completed",
-          summary: "Child at work.",
-          input_tokens: 30,
-          output_tokens: 12,
-          model: "claude-safe",
-        })
-      )
-      publish(t.toolComplete("delegate-1", "delegate_task", { results: [] }))
-      publish(t.complete("m1", "Done."))
-      const events = await collect(handle)
+  it("shows a page that starts the transcript again without a row it already showed", async () => {
+    const clock = useFakeClock()
+    const { engine, publish, transcript } = delegating()
+    const handle = await engine.start(scope, input())
+    const t = nativeTurn("stored-session", 1)
+    publish(t.messageStart("m1"))
+    const first = reply("First.", 152, 1_796_306_036.2)
+    transcript.write(PROMPT, first)
+    publish(started(t))
+    await clock.advance(0)
+    // A compaction rewrote the rows under new ids, and the child went on.
+    transcript.rewrite([
+      { ...PROMPT, row_id: 201 },
+      { ...first, row_id: 202 },
+      reply("Second.", 203, 1_796_306_039.9),
+    ])
+    await clock.advance(CHILD_TRANSCRIPT_READ_MS)
+    publish(t.frame("subagent.complete", { ...IDENTITY, status: "completed" }))
+    await clock.advance(0)
+    publish(t.complete("m1", ""))
+    const events = await collect(handle)
 
-      const own = ofKind(events, TurnEventKind.ChildSessionEvent).map(
-        ({ event }) => event
+    expect(
+      own(events).flatMap((event) =>
+        event.kind === TurnEventKind.MessageChunk ? [event] : []
       )
-      expect(
-        own.filter(({ kind }) => kind === TurnEventKind.TurnEnded)
-      ).toEqual([
-        {
-          kind: TurnEventKind.TurnEnded,
-          stopReason: StopReason.EndTurn,
-          usage: [{ model: "claude-safe", inputTokens: 30, outputTokens: 12 }],
-        },
-      ])
-    }
-  )
+    ).toEqual([
+      {
+        kind: TurnEventKind.MessageChunk,
+        messageId: "hermes-row-151-1",
+        text: "First.",
+      },
+      {
+        kind: TurnEventKind.MessageChunk,
+        messageId: "hermes-row-151-1",
+        text: "Second.",
+      },
+    ])
+  })
 
   // Nothing follows a child past its parent's turn: one still at work then is
-  // reported unobserved, with nothing left to stop it by.
-  it("reports a child still at work when the turn ends as unknown, no longer cancellable", async () => {
-    const { engine, publish } = delegating()
+  // reported unobserved, with nothing left to stop it by, and read no more.
+  it("reports a child still at work when the turn ends as unknown, no longer cancellable, and stops reading it", async () => {
+    const clock = useFakeClock()
+    const { engine, publish, transcript } = delegating()
     const handle = await engine.start(scope, input())
-    const t = nativeTurn("live-secret", 1)
+    const t = nativeTurn("stored-session", 1)
     publish(t.messageStart("m1"))
     publish(t.toolStart("delegate-1", "delegate_task", { goal: "Inspect" }))
     publish(started(t))
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await clock.advance(CHILD_TRANSCRIPT_READ_MS)
     publish(t.toolComplete("delegate-1", "delegate_task", { results: [] }))
     publish(t.complete("m1", "Done."))
     const events = await collect(handle)
+    const reads = transcript.reads.length
+    await clock.advance(CHILD_TRANSCRIPT_READ_MS * 3)
 
     const reports = ofKind(events, TurnEventKind.ChildSessionUpdated)
     expect(reports.at(-1)).toEqual({
@@ -5913,73 +5981,133 @@ describe("Hermes child Sessions", () => {
     expect(events.indexOf(reports.at(-1)!)).toBeLessThan(
       events.findIndex((event) => event.kind === TurnEventKind.TurnEnded)
     )
+    expect(reads).toBe(2)
+    expect(transcript.reads).toHaveLength(reads)
   })
 
   /**
    * A turn whose child is still at work when it ends, on a Session someone
-   * watches: every observer of the parent's live Session sees its frames. The
-   * turn completes, or ends as a Stop ends it when `stopped`.
+   * watches: every observer of the parent's live Session sees its frames.
+   * The turn's frames name its admission. The turn completes, or ends as a
+   * Stop ends it when `stopped`.
    */
-  async function outlived({ stopped = false } = {}) {
+  async function outlived({
+    stopped = false,
+    childSessions,
+  }: { stopped?: boolean; childSessions?: HermesChildSessions } = {}) {
+    const clock = useFakeClock()
     const observers = new Map<string, Set<AttachmentObserver>>()
     let latestSeq = 0
     const publish = (event: NativeFrame) => {
       latestSeq = Math.max(latestSeq, event.seq)
-      for (const observer of observers.get("live-secret") ?? [])
+      for (const observer of observers.get("stored-session") ?? [])
         observer({ kind: "event", event })
     }
-    const delegation = delegating({
-      // A later turn attaches where the Session's frames reached.
-      cursor: async () => ({ epoch: "epoch-1", latestSeq }),
-      subscribeLive: async (liveSessionId, observer) => {
-        const live = observers.get(liveSessionId) ?? new Set()
-        observers.set(liveSessionId, live.add(observer))
-        return () => {
-          live.delete(observer)
-        }
+    const delegation = delegating(
+      {
+        submit: async () => ({
+          acknowledgement: "accepted",
+          admissionId: "admission-1",
+        }),
+        // A later turn attaches where the Session's frames reached.
+        cursor: async () => ({ epoch: "epoch-1", latestSeq }),
+        subscribe: async ({ providerSessionId }, observer) => {
+          const live = observers.get(providerSessionId) ?? new Set()
+          observers.set(providerSessionId, live.add(observer))
+          return () => {
+            live.delete(observer)
+          }
+        },
       },
-    })
+      { childSessions }
+    )
     const listener = {
       onTurn: vi.fn(),
       onError: vi.fn(),
       onChild: vi.fn<NonNullable<ServerTurnListener["onChild"]>>(),
     }
-    delegation.engine.subscribeTurns(scope, listener)
-    await vi.waitFor(() => expect(observers.get("live-secret")?.size).toBe(1))
+    const unwatch = delegation.engine.subscribeTurns(scope, listener)
+    await clock.advance(0)
+    expect(observers.get("stored-session")?.size).toBe(1)
     const turnInput = input()
     const handle = await delegation.engine.start(scope, turnInput)
-    const t = nativeTurn("live-secret", 1)
-    publish(t.messageStart("m1"))
-    publish(t.toolStart("delegate-1", "delegate_task", { goal: "Inspect" }))
-    publish(started(t))
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    publish(t.toolComplete("delegate-1", "delegate_task", { results: [] }))
+    const t = nativeTurn("stored-session", 1)
+    const admitted = (frame: NativeFrame) =>
+      publish({ ...frame, admission_id: "admission-1" } as NativeFrame)
+    admitted(t.messageStart("m1"))
+    admitted(t.toolStart("delegate-1", "delegate_task", { goal: "Inspect" }))
+    delegation.transcript.write(PROMPT)
+    admitted(started(t))
+    await clock.advance(0)
+    admitted(t.toolComplete("delegate-1", "delegate_task", { results: [] }))
     if (stopped) {
       await handle.stop()
-      publish(t.complete("m1", "", "interrupted"))
-    } else publish(t.complete("m1", "Done."))
+      admitted(t.complete("m1", "", "interrupted"))
+    } else admitted(t.complete("m1", "Done."))
     const events = await collect(handle)
     return {
       ...delegation,
+      clock,
       publish,
       listener,
+      unwatch,
       turnId: turnInput.turnId,
       t,
       events,
     }
   }
 
+  // A reload ends the watch that followed the child before the next one
+  // begins, so nothing follows it when Hermes completes it.
+  it("keeps how Hermes completed a child nothing followed any longer, for a reload", async () => {
+    const childSessions = new HermesChildSessions()
+    const { engine, publish, clock, t, unwatch } = await outlived({
+      childSessions,
+    })
+    unwatch()
+    const status = () => childSessions.childrenOf(scope).map((c) => c.status)
+    expect(status()).toEqual([ChildSessionStatus.Unknown])
+    engine.subscribeTurns(scope, { onTurn: vi.fn(), onError: vi.fn() })
+    await clock.advance(0)
+    publish(
+      t.frame("subagent.complete", {
+        ...IDENTITY,
+        status: "completed",
+        summary: "Notes read.",
+      })
+    )
+    // One it never announced stays unknown to it.
+    publish(
+      t.frame("subagent.complete", {
+        ...IDENTITY,
+        subagent_id: "sa-0-9",
+        child_session_id: GRANDCHILD,
+        status: "completed",
+      })
+    )
+    await clock.advance(0)
+
+    expect(childSessions.childrenOf(scope)).toEqual([
+      expect.objectContaining({
+        childSessionId: CHILD,
+        status: ChildSessionStatus.Idle,
+        summary: "Notes read.",
+      }),
+    ])
+    expect(childSessions.knows(scope, GRANDCHILD)).toBe(false)
+  })
+
   // A background delegation outlives the turn that ran it: while someone
-  // watches the Session, its child goes on reporting to it, the parent idle.
-  it("follows a child that outlives its turn through the Session while someone watches", async () => {
+  // watches the Session, its child goes on reporting to it, the parent idle,
+  // in frames that name no admission.
+  it("follows a child that outlives its turn through the Session to its end while someone watches", async () => {
     const {
       engine,
-      mirror,
-      mirrored,
-      watches,
+      transcript,
       interrupts,
       publish,
       listener,
+      clock,
       t,
       events,
       ...turn
@@ -5995,29 +6123,31 @@ describe("Hermes child Sessions", () => {
         status: ChildSessionStatus.Running,
       },
     ])
-    mirrored(mirror.frame("message.start"))
-    mirrored(mirror.delta("Still working."))
+    transcript.write(reply("Still working.", 152, 1_796_306_040.5))
+    await clock.advance(CHILD_TRANSCRIPT_READ_MS)
+    expect(listener.onChild).toHaveBeenLastCalledWith(turn.turnId, {
+      kind: TurnEventKind.ChildSessionEvent,
+      childSessionId: CHILD,
+      event: {
+        kind: TurnEventKind.MessageChunk,
+        messageId: "hermes-row-151-1",
+        text: "Still working.",
+      },
+    })
     await engine.stopChild(scope, CHILD)
-    expect(interrupts).toEqual([["live-secret", "sa-0-1"]])
+    expect(interrupts).toEqual([["stored-session", "sa-0-1"]])
+    publish(t.frame("subagent.thinking", IDENTITY))
     publish(
       t.frame("subagent.complete", {
-        subagent_id: "sa-0-1",
-        child_session_id: CHILD,
-        depth: 0,
+        ...IDENTITY,
         status: "interrupted",
         summary: "Still working.",
       })
     )
-    await vi.waitFor(() => expect(watches[0]?.stopped).toBe(true))
+    await clock.advance(0)
+    const reads = transcript.reads.length
+    await clock.advance(CHILD_TRANSCRIPT_READ_MS * 3)
 
-    expect(listener.onChild).toHaveBeenCalledWith(turn.turnId, {
-      kind: TurnEventKind.ChildSessionEvent,
-      childSessionId: CHILD,
-      event: expect.objectContaining({
-        kind: TurnEventKind.MessageChunk,
-        text: "Still working.",
-      }),
-    })
     expect(listener.onChild).toHaveBeenCalledWith(
       turn.turnId,
       expect.objectContaining({
@@ -6026,6 +6156,15 @@ describe("Hermes child Sessions", () => {
         status: ChildSessionStatus.Cancelled,
       })
     )
+    expect(listener.onChild).toHaveBeenLastCalledWith(turn.turnId, {
+      kind: TurnEventKind.ChildSessionEvent,
+      childSessionId: CHILD,
+      event: {
+        kind: TurnEventKind.TurnEnded,
+        stopReason: StopReason.Cancelled,
+      },
+    })
+    expect(transcript.reads).toHaveLength(reads)
     // Over, the child has nothing left to stop.
     await engine.stopChild(scope, CHILD)
     expect(interrupts).toHaveLength(1)
@@ -6054,19 +6193,18 @@ describe("Hermes child Sessions", () => {
   // Hermes reports every child on the parent's live Session, whichever turn
   // runs there now: a child an earlier turn spawned is that turn's still.
   it("reports a child that outlived its turn to the Session, not to the next turn", async () => {
-    const { engine, publish, listener, t, turnId } = await outlived()
+    const { engine, publish, listener, clock, t, turnId } = await outlived()
     publish(t.idle())
     const next = await engine.start(scope, input())
     publish(t.messageStart("m2"))
     publish(
       t.frame("subagent.complete", {
-        subagent_id: "sa-0-1",
-        child_session_id: CHILD,
-        depth: 0,
+        ...IDENTITY,
         status: "completed",
         summary: "Notes read.",
       })
     )
+    await clock.advance(0)
     publish(t.complete("m2", "Next."))
     const events = await collect(next)
 
@@ -6099,7 +6237,7 @@ describe("Hermes child Sessions", () => {
       let latestSeq = 0
       const publish = (event: NativeFrame) => {
         latestSeq = Math.max(latestSeq, event.seq)
-        for (const observer of observers.get("live-secret") ?? [])
+        for (const observer of observers.get("stored-session") ?? [])
           observer({ kind: "event", event })
       }
       const listed: HermesProcess[] = [{ processId: "proc_1", exited: false }]
@@ -6110,9 +6248,9 @@ describe("Hermes child Sessions", () => {
       const engine = new HermesTurnEngine(
         runtime({
           cursor: async () => ({ epoch: "epoch-1", latestSeq }),
-          subscribeLive: async (liveSessionId, observer) => {
-            const live = observers.get(liveSessionId) ?? new Set()
-            observers.set(liveSessionId, live.add(observer))
+          subscribe: async ({ providerSessionId }, observer) => {
+            const live = observers.get(providerSessionId) ?? new Set()
+            observers.set(providerSessionId, live.add(observer))
             return () => {
               live.delete(observer)
             }
@@ -6131,7 +6269,7 @@ describe("Hermes child Sessions", () => {
       const unsubscribe = engine.subscribeTurns(scope, listener)
       const turnInput = input()
       const handle = await engine.start(scope, turnInput)
-      const t = nativeTurn("live-secret", 1)
+      const t = nativeTurn("stored-session", 1)
       const args = { command: "npm run dev", background: true }
       publish(t.messageStart("m1"))
       publish(t.toolStart("run-1", "terminal", args))
@@ -6337,7 +6475,7 @@ describe("Hermes child Sessions", () => {
         let gone = false
         const resume = vi.fn(async () => {
           if (gone) throw new HermesSessionGoneError()
-          return { liveSessionId: "live-secret", running: false }
+          return { liveSessionId: "stored-session", running: false }
         })
         const { engine, handle, processes } = await backgroundProcess(
           undefined,
@@ -6374,36 +6512,35 @@ describe("Hermes child Sessions", () => {
         await engine.stopTerminal(scope, "run-1:terminal")
         await engine.stopTerminal(scope, "run-2:terminal")
 
-        expect(killProcess.mock.calls).toEqual([["live-secret", "proc_1"]])
+        expect(killProcess.mock.calls).toEqual([[scope, "proc_1"]])
       }
     )
   })
 
-  it("streams a child's summary as its reply where the mirror relayed none", async () => {
-    const { engine, publish, mirror, mirrored } = delegating()
+  it("replies with a child's summary where its transcript showed no reply", async () => {
+    const clock = useFakeClock()
+    const { engine, publish, transcript } = delegating()
     const handle = await engine.start(scope, input())
-    const t = nativeTurn("live-secret", 1)
+    const t = nativeTurn("stored-session", 1)
     publish(t.messageStart("m1"))
+    transcript.write(PROMPT)
     publish(started(t))
-    mirrored(mirror.frame("message.start"))
     publish(
       t.frame("subagent.complete", {
-        subagent_id: "sa-0-1",
-        child_session_id: CHILD,
+        ...IDENTITY,
         status: "failed",
         summary: "The notes are missing.",
       })
     )
+    await clock.advance(0)
     publish(t.complete("m1", ""))
     const events = await collect(handle)
 
-    expect(
-      ofKind(events, TurnEventKind.ChildSessionEvent).map(({ event }) => event)
-    ).toEqual([
+    expect(own(events)).toEqual([
       { kind: TurnEventKind.TurnStarted },
       {
         kind: TurnEventKind.MessageChunk,
-        messageId: `${CHILD}:reply`,
+        messageId: "hermes-row-151-1",
         text: "The notes are missing.",
       },
       {
@@ -6414,10 +6551,10 @@ describe("Hermes child Sessions", () => {
     ])
   })
 
-  it("announces a child's own child in that child's stream, and watches only the child", async () => {
-    const { engine, publish, watches } = delegating()
+  it("announces a child's own child in that child's stream, and reads only the child's transcript", async () => {
+    const { engine, publish, transcript } = delegating()
     const handle = await engine.start(scope, input())
-    const t = nativeTurn("live-secret", 1)
+    const t = nativeTurn("stored-session", 1)
     publish(t.messageStart("m1"))
     publish(started(t))
     publish(
@@ -6473,18 +6610,20 @@ describe("Hermes child Sessions", () => {
       },
     ])
     expect(JSON.stringify(events)).not.toContain("0ff1ce")
-    expect(watches.map(({ childSessionId }) => childSessionId)).toEqual([CHILD])
+    expect(transcript.reads.map(({ subagentId }) => subagentId)).toEqual([
+      "sa-0-1",
+    ])
   })
 
   it("stops one child alone through subagent.interrupt on the parent's live Session", async () => {
     const { engine, publish, interrupts } = delegating()
     const handle = await engine.start(scope, input())
-    const t = nativeTurn("live-secret", 1)
+    const t = nativeTurn("stored-session", 1)
     publish(t.messageStart("m1"))
     publish(started(t))
 
     await handle.stopChild!(CHILD)
-    expect(interrupts).toEqual([["live-secret", "sa-0-1"]])
+    expect(interrupts).toEqual([["stored-session", "sa-0-1"]])
     publish(
       t.frame("subagent.complete", {
         subagent_id: "sa-0-1",
@@ -6508,32 +6647,34 @@ describe("Hermes child Sessions", () => {
   })
 
   it("names no child for a subagent frame without Hermes' stored id", async () => {
-    const { engine, publish, watches } = delegating()
+    const { engine, publish, transcript } = delegating()
     const handle = await engine.start(scope, input())
-    const t = nativeTurn("live-secret", 1)
+    const t = nativeTurn("stored-session", 1)
     publish(t.messageStart("m1"))
     publish(started(t, { child_session_id: undefined }))
     publish(t.complete("m1", ""))
     const events = await collect(handle)
 
     expect(ofKind(events, TurnEventKind.ChildSessionUpdated)).toEqual([])
-    expect(watches).toEqual([])
+    expect(transcript.reads).toEqual([])
   })
 
-  it("follows a child its watch cannot reach by its announcements alone", async () => {
+  it("follows a child whose transcript it cannot read by its reports alone, and says so once", async () => {
+    const clock = useFakeClock()
     const warn = vi.fn()
     const { engine, publish } = delegating(
       {
-        watchChild: async () => {
+        childTranscript: async () => {
           throw new HermesUnavailableError()
         },
       },
       { log: { warn } }
     )
     const handle = await engine.start(scope, input())
-    const t = nativeTurn("live-secret", 1)
+    const t = nativeTurn("stored-session", 1)
     publish(t.messageStart("m1"))
     publish(started(t))
+    await clock.advance(CHILD_TRANSCRIPT_READ_MS * 3)
     publish(
       t.frame("subagent.complete", {
         subagent_id: "sa-0-1",
@@ -6541,6 +6682,7 @@ describe("Hermes child Sessions", () => {
         status: "completed",
       })
     )
+    await clock.advance(0)
     publish(t.complete("m1", ""))
     const events = await collect(handle)
 
@@ -6550,30 +6692,16 @@ describe("Hermes child Sessions", () => {
       )
     ).toEqual(["running", "idle"])
     expect(ofKind(events, TurnEventKind.ChildSessionEvent)).toEqual([])
-    expect(warn).toHaveBeenCalledWith(
-      { reason: "HermesUnavailableError" },
-      "hermes.child.watch_failed"
-    )
-  })
-
-  it("closes a child's watch once the turn ends before the child does", async () => {
-    const { engine, publish, watches } = delegating()
-    const handle = await engine.start(scope, input())
-    const t = nativeTurn("live-secret", 1)
-    publish(t.messageStart("m1"))
-    publish(started(t))
-    await vi.waitFor(() => expect(watches).toHaveLength(1))
-    publish(t.complete("m1", ""))
-    await collect(handle)
-
-    expect(watches[0]!.stopped).toBe(true)
+    expect(warn.mock.calls).toEqual([
+      [{ reason: "HermesUnavailableError" }, "hermes.child.transcript_failed"],
+    ])
   })
 
   it("keeps each child it announced, in its final state, for a reload", async () => {
     const childSessions = new HermesChildSessions()
     const { engine, publish } = delegating({}, { childSessions })
     const handle = await engine.start(scope, input())
-    const t = nativeTurn("live-secret", 1)
+    const t = nativeTurn("stored-session", 1)
     publish(t.messageStart("m1"))
     publish(t.toolStart("delegate-1", "delegate_task", { goal: "Inspect" }))
     publish(started(t))
@@ -6620,42 +6748,42 @@ describe("Hermes child Sessions", () => {
 })
 
 /**
- * The registry's fan-out: every observer of a live Session receives its frames
- * and signals, so a turn subscription and a run can follow one Session at once.
+ * The registry's fan-out: every observer of a Session receives its frames and
+ * signals, so a turn subscription and a run can follow one Session at once.
  */
 function sharedObservation() {
   const observers = new Map<string, Set<AttachmentObserver>>()
-  const of = (liveSessionId: string) => [
-    ...(observers.get(liveSessionId) ?? []),
-  ]
+  const of = (sessionId: string) => [...(observers.get(sessionId) ?? [])]
   return {
-    subscribeLive: async (
-      liveSessionId: string,
+    subscribe: async (
+      { providerSessionId }: HermesTurnScope,
       observer: AttachmentObserver
     ) => {
-      const live = observers.get(liveSessionId) ?? new Set()
-      observers.set(liveSessionId, live)
+      const live = observers.get(providerSessionId) ?? new Set()
+      observers.set(providerSessionId, live)
       live.add(observer)
       return () => {
         live.delete(observer)
       }
     },
-    observers(liveSessionId: string) {
-      return of(liveSessionId).length
+    observers(sessionId: string) {
+      return of(sessionId).length
     },
-    publish(liveSessionId: string, event: unknown) {
-      for (const observer of of(liveSessionId))
-        observer({ kind: "event", event })
+    publish(sessionId: string, event: unknown) {
+      for (const observer of of(sessionId)) observer({ kind: "event", event })
     },
-    signal(liveSessionId: string, signal: AttachmentSignal) {
-      for (const observer of of(liveSessionId)) observer(signal)
+    signal(sessionId: string, signal: AttachmentSignal) {
+      for (const observer of of(sessionId)) observer(signal)
     },
   }
 }
 
 describe("Hermes turn watch", () => {
   /** A watched Session whose status a test sets as Hermes would report it. */
-  function watched(overrides: Partial<HermesTurnNative> = {}) {
+  function watched(
+    overrides: Partial<HermesTurnNative> = {},
+    options: ConstructorParameters<typeof HermesTurnEngine>[1] = {}
+  ) {
     const attachment = sharedObservation()
     const hermes: { status: HermesNativeStatus } = { status: "idle" }
     const onTurn = vi.fn()
@@ -6663,10 +6791,11 @@ describe("Hermes turn watch", () => {
     const onNotice = vi.fn()
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
+        subscribe: attachment.subscribe,
         status: async () => hermes.status,
         ...overrides,
-      })
+      }),
+      options
     )
     return {
       engine,
@@ -6677,9 +6806,11 @@ describe("Hermes turn watch", () => {
       onNotice,
       subscribeTurns: () =>
         engine.subscribeTurns(scope, { onTurn, onError, onNotice }),
-      publish: (frame: unknown) => attachment.publish("live-secret", frame),
+      publish: (frame: unknown) => attachment.publish("stored-session", frame),
       observed: () =>
-        vi.waitFor(() => expect(attachment.observers("live-secret")).toBe(1)),
+        vi.waitFor(() =>
+          expect(attachment.observers("stored-session")).toBe(1)
+        ),
     }
   }
 
@@ -6689,7 +6820,7 @@ describe("Hermes turn watch", () => {
     await observed()
 
     const handle = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("reply"))
     publish(turn.delta("Hi"))
     publish(turn.complete("reply", "Hi"))
@@ -6704,7 +6835,7 @@ describe("Hermes turn watch", () => {
     subscribeTurns()
     await observed()
 
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(
       turn.frame("status.update", {
         kind: "heartbeat",
@@ -6727,7 +6858,7 @@ describe("Hermes turn watch", () => {
     await observed()
 
     const handle = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("reply"))
     publish(turn.frame("status.update", { kind: "compacting", text: "Wait" }))
     publish(turn.complete("reply", "Hi"))
@@ -6747,7 +6878,7 @@ describe("Hermes turn watch", () => {
     subscribeTurns()
     await observed()
 
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("delegation-result"))
     expect(onTurn).toHaveBeenCalledTimes(1)
     publish(turn.complete("delegation-result", "Done"))
@@ -6760,11 +6891,40 @@ describe("Hermes turn watch", () => {
     subscribeTurns()
     await observed()
 
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("reply"))
     publish(turn.messageStart("reply"))
     publish(turn.delta("Hi"))
 
+    expect(onTurn).toHaveBeenCalledTimes(1)
+  })
+
+  it("neither announces nor discovers a turn its Session conceals, and announces Hermes' next one", async () => {
+    // An invited Session's setup turn runs while the watch starts.
+    const concealed = { now: true }
+    const status = vi.fn(async () => "working" as const)
+    const inspectExecution = vi.fn(async () => ({
+      running: true,
+      status: "running" as const,
+    }))
+    const { engine, onTurn, subscribeTurns, publish, observed } = watched(
+      { status, inspectExecution },
+      { conceals: () => concealed.now }
+    )
+    subscribeTurns()
+    await observed()
+    await vi.waitFor(() => expect(status).toHaveBeenCalled())
+    await new Promise((resolve) => setImmediate(resolve))
+    const turn = nativeTurn("stored-session", 1)
+    publish(turn.messageStart("setup"))
+
+    expect(onTurn).not.toHaveBeenCalled()
+    await expect(engine.discover(scope, "turn-1")).resolves.toBeUndefined()
+    expect(inspectExecution).not.toHaveBeenCalled()
+
+    concealed.now = false
+    publish(turn.complete("setup", "Ready."))
+    publish(turn.messageStart("guest-turn"))
     expect(onTurn).toHaveBeenCalledTimes(1)
   })
 
@@ -6774,33 +6934,36 @@ describe("Hermes turn watch", () => {
     subscribeTurns()
     await vi.waitFor(() => expect(onTurn).toHaveBeenCalledTimes(1))
 
-    publish(nativeTurn("live-secret", 7).messageStart("reply"))
+    publish(nativeTurn("stored-session", 7).messageStart("reply"))
 
     expect(onTurn).toHaveBeenCalledTimes(1)
   })
 
-  it("observes the new live Session after Hermes restarts and announces its running turn", async () => {
+  it("resumes the Session again after Hermes restarts, observes it once, and announces its running turn", async () => {
     const clock = useFakeClock()
     // Half of each full-jitter ceiling, so no backoff is drawn as zero.
     vi.spyOn(Math, "random").mockReturnValue(0.5)
-    const live = ["live-secret", "live-restarted"]
+    let resumes = 0
     const { attachment, hermes, onTurn, subscribeTurns } = watched({
-      resume: async () => ({ liveSessionId: live.shift()!, running: false }),
+      resume: async () => {
+        resumes += 1
+        return { running: false }
+      },
     })
     subscribeTurns()
     await clock.advance(0)
-    expect(attachment.observers("live-secret")).toBe(1)
+    expect(attachment.observers("stored-session")).toBe(1)
 
     hermes.status = "working"
-    attachment.signal("live-secret", { kind: "lost", reason: "restart" })
+    attachment.signal("stored-session", { kind: "lost", reason: "restart" })
     await clock.advance(250)
 
+    expect(resumes).toBe(2)
     expect(onTurn).toHaveBeenCalledTimes(1)
-    expect(attachment.observers("live-secret")).toBe(0)
-    expect(attachment.observers("live-restarted")).toBe(1)
+    expect(attachment.observers("stored-session")).toBe(1)
     attachment.publish(
-      "live-restarted",
-      nativeTurn("live-restarted", 1).messageStart("reply")
+      "stored-session",
+      nativeTurn("stored-session", 1).messageStart("reply")
     )
     expect(onTurn).toHaveBeenCalledTimes(1)
   })
@@ -6811,7 +6974,7 @@ describe("Hermes turn watch", () => {
     await observed()
 
     hermes.status = "working"
-    attachment.signal("live-secret", { kind: "reattached" })
+    attachment.signal("stored-session", { kind: "reattached" })
 
     await vi.waitFor(() => expect(onTurn).toHaveBeenCalledTimes(1))
   })
@@ -6824,7 +6987,7 @@ describe("Hermes turn watch", () => {
       resume: async () => {
         resumes += 1
         if (resumes <= 2) throw new HermesUnavailableError()
-        return { liveSessionId: "live-secret", running: false }
+        return { liveSessionId: "stored-session", running: false }
       },
     })
     subscribeTurns()
@@ -6832,7 +6995,7 @@ describe("Hermes turn watch", () => {
 
     expect(resumes).toBe(3)
     expect(onError).toHaveBeenCalledOnce()
-    expect(attachment.observers("live-secret")).toBe(1)
+    expect(attachment.observers("stored-session")).toBe(1)
   })
 
   it("stops once and for all, however often it is stopped", async () => {
@@ -6860,9 +7023,9 @@ describe("Hermes turn watch", () => {
 
     stop()
     stop()
-    publish(nativeTurn("live-secret", 1).messageStart("reply"))
+    publish(nativeTurn("stored-session", 1).messageStart("reply"))
 
-    expect(attachment.observers("live-secret")).toBe(0)
+    expect(attachment.observers("stored-session")).toBe(0)
     expect(onTurn).not.toHaveBeenCalled()
   })
 
@@ -6872,7 +7035,7 @@ describe("Hermes turn watch", () => {
     subscribeTurns()
     await observed()
     const first = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("reply"))
     // Hermes still finishes the first turn's bookkeeping after its completion.
     hermes.status = "working"
@@ -6896,7 +7059,7 @@ describe("Hermes discovery of its own turns", () => {
     const ring: unknown[] = []
     const engine = new HermesTurnEngine(
       runtime({
-        subscribeLive: attachment.subscribeLive,
+        subscribe: attachment.subscribe,
         status: async () => hermes.status,
         inspectExecution: async () => ({ running: true, status: "running" }),
         cursor: async () => ({ epoch: "epoch-1", latestSeq: ring.length }),
@@ -6912,7 +7075,7 @@ describe("Hermes discovery of its own turns", () => {
       hermes,
       publish: (frame: unknown) => {
         ring.push(frame)
-        attachment.publish("live-secret", frame)
+        attachment.publish("stored-session", frame)
       },
     }
   }
@@ -6921,7 +7084,7 @@ describe("Hermes discovery of its own turns", () => {
     const { engine, hermes, publish } = ringed()
     await engine.start(scope, input())
     hermes.status = "working"
-    publish(nativeTurn("live-secret", 1).messageStart("reply"))
+    publish(nativeTurn("stored-session", 1).messageStart("reply"))
 
     await expect(engine.discover(scope, "adopted")).resolves.toBeUndefined()
   })
@@ -6929,7 +7092,7 @@ describe("Hermes discovery of its own turns", () => {
   it("discovers nothing while Hermes still settles its own finished turn", async () => {
     const { engine, hermes, publish } = ringed()
     const first = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("reply"))
     hermes.status = "working"
     publish(turn.complete("reply", "Done"))
@@ -6941,7 +7104,7 @@ describe("Hermes discovery of its own turns", () => {
   it("discovers from its start a turn Hermes began while its own one settled", async () => {
     const { engine, hermes, publish } = ringed()
     const first = await engine.start(scope, input())
-    const turn = nativeTurn("live-secret", 1)
+    const turn = nativeTurn("stored-session", 1)
     publish(turn.messageStart("reply"))
     hermes.status = "working"
     publish(turn.complete("reply", "Done"))

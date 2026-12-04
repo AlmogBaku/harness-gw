@@ -84,7 +84,12 @@ dials, half-open after 10 s). It stops retrying when the failure kind is
 turns ready.
 
 `Link.held()` returns `true` while the breaker holds the dials: a caller that
-wants to wait for the link to come up may check it before queuing. The adapter
+wants to wait for the link to come up may check it before queuing.
+`Link.failure()` names the kind of the failure it last met while it is lost,
+which `/api/v1/healthz` shows beside the link's state. A runtime that exposes a
+link of its own rather than a `createLink` owner implements the optional
+`ServerLink.failure()` itself: `runtime_authentication_required` while the
+runtime refuses its credential, and `undefined` once the link is ready. The adapter
 must call `link.dispose()` on every exit path — normal close, error, and
 cancellation — so the owner stops dialing and releases any open connection.
 
@@ -219,6 +224,15 @@ path a turn ends by: finish, failure, stop, and detach. A turn that ends
 unproven then rejects the receipt, and the coordinator answers the prompt at
 once with what happened instead of waiting out its deadline. Never derive an id
 the runtime does not prove, from text or position.
+
+A rewind's resent `resource_link` blocks never reach the adapter: the files of
+the message it replaces are the adapter's to re-attach from that message's
+row. A handle that re-attached any reports them in
+`ServerTurnHandle.resentAttachments`, in the order the new message stores
+them and named as its history shows them (`ServerResentAttachment`: an image
+by its Artifact id, filename and media type, a file by its name and content
+type), so the prompt's echo shows them; a handle that re-attached none leaves
+it out.
 
 ## Preserve requests
 

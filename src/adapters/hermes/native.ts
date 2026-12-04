@@ -379,6 +379,22 @@ export function sessionKey(scope: {
   return `${scope.agentId}\u0000${scope.providerSessionId}`
 }
 
+/**
+ * The params every call naming a Session carries: its stored id and its
+ * profile. One socket reaches every profile Hermes' gateway serves, and the
+ * gateway hands a frame to another profile's authority by `profile` alone
+ * (`AuthorityConnection._sibling_for`, `gateway/session_controls.py`): a call
+ * without it reaches the socket's launch profile, which answers `not_found`
+ * (`permission_denied` for a submit, `detached: false` for a detach) for a
+ * Session of any other. Spread last, so a call cannot name another Session.
+ */
+export function sessionParams(scope: {
+  agentId: string
+  providerSessionId: string
+}) {
+  return { session_id: scope.providerSessionId, profile: scope.agentId }
+}
+
 // ---------------------------------------------------------------------------
 // Log redaction
 // ---------------------------------------------------------------------------

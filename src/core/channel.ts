@@ -67,6 +67,7 @@ import {
   ServerTurnConflictError,
   ServerTurnEndedError,
   ServerTurnUncertainError,
+  type ServerResentAttachment,
   type ServerRuntime,
   type ServerTurnListener,
   type SessionScope,
@@ -1124,8 +1125,9 @@ export class CloseUnconfirmedError extends Error {
 /**
  * Stops a Session's turn with `stop`, as `session/close` asks, and settles
  * once the turn rests idle and `shown` settled: what the members it names were
- * owed of how the turn ended. A turn already idle is stopped no further and
- * owes nothing more. Each step takes what is left of the close's deadline
+ * owed of how the turn ended. A turn at rest, with no send or admission in
+ * flight, is stopped no further and owes nothing more; one in flight is
+ * stopped as it lands. Each step takes what is left of the close's deadline
  * through `signal`, and rejects with its reason once it aborts.
  */
 async function stopAndSettle(
@@ -1135,7 +1137,7 @@ async function stopAndSettle(
   shown: (signal: AbortSignal) => Promise<unknown>,
   signal: AbortSignal
 ) {
-  if (coordinator.state(scope) === "idle") return
+  if (coordinator.atRest(scope)) return
   await unlessAborted(stop(), signal)
   await coordinator.idle(scope, signal)
   await shown(signal)
@@ -3118,11 +3120,12 @@ class Membership {
    * answer is written. A turn another member won is followed instead; a
    * repeat of the turn this member follows shows it nothing again, and one of
    * a turn the channel was shown, which reached it as it joined, only the
-   * turn. `echo` reads the prompt as members are shown it, once admitted.
+   * turn. `echo` reads the prompt as members are shown it, once admitted,
+   * with what the runtime re-sent of the message a rewind replaces.
    */
   async startTurn(
     input: ClientSend,
-    echo: () => readonly PromptPart[],
+    echo: (resent: readonly ServerResentAttachment[]) => readonly PromptPart[],
     options: StartOptions = {}
   ): Promise<CommandResults["send"]> {
     // Joined before admission, so a turn that wins the race still reaches it.
@@ -3183,7 +3186,7 @@ class Membership {
         return { messageId }
       }
       const { turnId } = subscription
-      const content = echo()
+      const content = echo(subscription.resentAttachments ?? [])
       const announced = this.#channels.current(this.#scope)?.turnId === turnId
       const answered = new Promise<void>((resolve) => {
         this.afterResponse(async () => resolve())
@@ -3264,12 +3267,17 @@ class Membership {
     return this.#coordinator.stopChild(this.#scope, childSessionId)
   }
 
-  /** Requests Stop, reporting an unsettled provider as `stopping`. */
+  /**
+   * Requests Stop, reporting an unsettled provider as `stopping`. One asked
+   * of a send in flight has no turn to report yet: the turn it lands is
+   * stopped, and this member is shown it as its Stop's.
+   */
   async cancel() {
     const status = await this.#coordinator.stop(this.#scope)
     if (status !== "stopping") return
     this.#stopRequested = true
-    await this.reportExecution()
+    if (this.#coordinator.state(this.#scope) !== "idle")
+      await this.reportExecution()
   }
 
   /**
@@ -3856,8 +3864,10 @@ class Membership {
     }
     this.#subscription = subscription
     this.#interrupted = undefined
-    // A restarted stream is the same segment, whose Stop stays acknowledged.
-    if (subscription.turnId !== this.#followedTurn) this.#stopRequested = false
+    // A restarted stream is the same segment, whose Stop stays acknowledged,
+    // and so does one asked while its turn was in flight, which it landed.
+    if (subscription.turnId !== this.#followedTurn && !subscription.stopAsked)
+      this.#stopRequested = false
     this.#followedTurn = subscription.turnId
     this.#send({ type: "followed" })
     let caughtUp = () => {}

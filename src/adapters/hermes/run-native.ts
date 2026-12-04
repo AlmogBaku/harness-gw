@@ -9,7 +9,14 @@
  * Read-only pre-checks (the command catalog, the rewind history read) are not
  * part of that vocabulary: when one fails Hermes never saw the user's text, so
  * the failure is an outage and the caller must not present it as a refusal.
+ *
+ * Hermes' gateway addresses a Session by its stored id, and fences each write
+ * on the numbers the Session's binding holds: a `session.mutate` presents its
+ * revision and execution generation, Stop and steer the running execution's
+ * generation. Every receipt and every fence refusal moves those numbers.
  */
+import { randomUUID } from "node:crypto"
+
 import { outputTail } from "../../core/terminal-output"
 import type { PendingRequest, RequestReply } from "../../core/events"
 
@@ -21,10 +28,22 @@ import {
   type HermesLog,
   type HermesRpcTransport,
 } from "./gateway"
-import { isSessionGone, type AttachmentObserver } from "./attachment-registry"
-import { isRecord, nativeId, trimmedText } from "./native"
-import { projectHermesHistory } from "./history"
-import { publishedArtifact } from "./media-artifacts"
+import {
+  bindingRefused,
+  isFenceRefusal,
+  isSessionGone,
+  isUnattached,
+  type AttachmentObserver,
+  type HermesAttachmentScope,
+  type HermesSessionNumbers,
+} from "./attachment-registry"
+import { isRecord, nativeId, sessionParams, trimmedText } from "./native"
+import type { SessionMessage } from "../../../protocol"
+import { hermesAdmissionMessageId, projectHermesHistory } from "./history"
+import {
+  hermesAttachedImageArtifact,
+  publishedArtifact,
+} from "./media-artifacts"
 import {
   executeSlashCommand,
   nativeSlashInvocation,
@@ -32,7 +51,8 @@ import {
 } from "./slash-commands"
 import { HermesTurnRewindConflictError, publicDetail } from "./run-failures"
 import {
-  branchLiveSession,
+  branchSession,
+  HermesForkConflictError,
   HermesForkRefusedError,
   HermesForkUncertainError,
   type HermesBranch,
@@ -43,13 +63,13 @@ import {
   retryTransient,
   type HermesRetrySchedule,
 } from "./transient-rejections"
-import {
-  nativeEvent,
-  nativeEventSessionId,
-  type HermesRecovery,
-} from "./run-frames"
+import { stableNativeId, type HermesRecovery } from "./run-frames"
 import type { HermesTurnScope } from "./run-state"
-import { ServerTurnSteerUncertainError } from "../../core/runtime"
+import type { HermesImageAttachment, HermesRestagedImage } from "./content"
+import {
+  ServerTurnSteerUncertainError,
+  type ServerResentAttachment,
+} from "../../core/runtime"
 
 /** Hermes' own five native turn states; `absent` means Hermes does not list it. */
 export type HermesNativeStatus =
@@ -78,20 +98,28 @@ export type HermesSubmitPrompt = {
   rewindSourceId?: string
   /** The steered correction `rewindSourceId` names, when it is a steer's id. */
   rewindCorrection?: HermesCorrectionLocator
-  /** Staged attachments ride along; command routing takes plain text only. */
+  /**
+   * The turn carries a stage: the images staged for the Session ride on the
+   * send, and command routing takes plain text only.
+   */
   hasAttachments?: boolean
   /**
+   * The message is model-facing only (`display_kind: "hidden"`): an
+   * invitation's setup envelope, which no client shows as a message.
+   */
+  hidden?: true
+  /**
    * Re-send exactly the write Hermes refused, as that refusal reported it. Only
-   * the single "that live Session is gone" retry sets it, and it repeats the
-   * `prompt.submit` alone: a native command is never executed twice.
+   * the single "that binding is refused" retry sets it, and it repeats the
+   * `prompt.submit` alone: a native command or a rewind is never run twice.
    */
   refused?: HermesRefusedPrompt
 }
 
 /**
  * The `prompt.submit` params Hermes refused. The run keeps it opaque: it
- * carries the already expanded prompt text, which is the only part of a
- * rejected write that may be repeated.
+ * carries the already expanded prompt text, its attachments and its
+ * submission id, the only part of a rejected write that may be repeated.
  */
 export type HermesRefusedPrompt = {
   readonly params: Readonly<Record<string, unknown>>
@@ -101,13 +129,6 @@ export type HermesSubmitCompletion = {
   output: string
   composerPrefill?: string
 }
-
-/** Native admission status of an accepted prompt (`PromptSubmitStatus`). */
-export type HermesSubmitStatus =
-  | "streaming"
-  | "queued"
-  | "steered"
-  | "redirected"
 
 export type HermesSubmitRejection =
   | "command-with-attachments"
@@ -122,19 +143,22 @@ export type HermesSubmitRejection =
   | "unknown"
 
 /**
- * What Hermes said about a dispatched prompt. `accepted` carries its own native
- * admission status; `rejected` is an authoritative refusal with a public reason;
- * `uncertain` means the prompt was written without a known result, either
- * because the acknowledgement was lost in transport or because the reply carried
- * no admission status the gateway understands. An uncertain write is never re-sent.
+ * What Hermes said about a dispatched prompt. `accepted` carries the admission
+ * Hermes queued the prompt as, whose frames the turn is matched by, or the
+ * completion a command answered in band; `rejected` is an authoritative
+ * refusal with a public reason; `uncertain` means the prompt was written
+ * without a known result, either because the acknowledgement was lost in
+ * transport or because the reply named no admission the gateway understands.
+ * An uncertain write is never re-sent.
  */
 export type HermesSubmitOutcome =
   | {
       acknowledgement: "accepted"
-      status: HermesSubmitStatus
+      /** Hermes' id of the admission the prompt runs as. */
+      admissionId?: string
       completion?: HermesSubmitCompletion
-      /** The row Hermes saved the prompt's user message under on admission. */
-      userRowId?: number
+      /** What a rewind re-sent from the message it replaces, as history shows it. */
+      resent?: readonly ServerResentAttachment[]
     }
   | {
       acknowledgement: "rejected"
@@ -146,6 +170,25 @@ export type HermesSubmitOutcome =
     }
   | { acknowledgement: "uncertain" }
 
+/**
+ * How Hermes answered a correction (`gateway/session_busy_controls.py`
+ * `correct`): taken into the running execution (`redirected`), latched for
+ * the agent the execution is building (`queued`), or refused. `undelivered`:
+ * Hermes said nothing reached the turn, because it names another execution
+ * now (`stale_generation`) or has no agent to take it (`delivered: false`).
+ * `rejected`: a live agent refused it, which Hermes says may follow delivery.
+ */
+export type HermesRedirect = {
+  status: "redirected" | "queued" | "undelivered" | "rejected"
+}
+
+/**
+ * How a Stop went: Hermes interrupted the execution, holds no such Session,
+ * or runs another execution than the one the Stop named (`stale_generation`),
+ * so the Stop changed nothing.
+ */
+export type HermesInterrupt = "interrupted" | "gone" | "stale"
+
 export type HermesInteractionSnapshot = {
   running: boolean
   status: "waiting-for-input" | "running" | "idle" | "unknown"
@@ -153,7 +196,7 @@ export type HermesInteractionSnapshot = {
 }
 
 /**
- * One background process Hermes holds for a live Session (`process.list`),
+ * One background process Hermes holds for a Session (`process.list`),
  * running or ended; `exitCode` is known once it exited, where Hermes knows it.
  */
 export type HermesProcess = {
@@ -164,7 +207,7 @@ export type HermesProcess = {
   output?: string
 }
 
-/** Hermes' answer for a process the live Session does not hold. */
+/** Hermes' answer for a process the Session does not hold. */
 const PROCESS_NOT_FOUND = 4044
 
 /**
@@ -173,61 +216,112 @@ const PROCESS_NOT_FOUND = 4044
  */
 const PROCESS_OUTPUT_TAIL = 4_000
 
-/** A live binding, with the latest `session.info` the server retains for it. */
+/**
+ * One page of a child's transcript (`session.transcript` with its
+ * `subagent_id`): whole stored rows, oldest first, and where the next read
+ * goes on from. A page that starts the transcript again (`reset`) holds rows
+ * a reader has seen, so a reader tells rows apart by what names them.
+ */
+export type HermesChildTranscriptPage = {
+  rows: readonly Record<string, unknown>[]
+  cursor?: string
+}
+
+/** How long a transcript cursor may be (`_CURSOR_MAX_CHARS`). */
+const MAX_TRANSCRIPT_CURSOR_LENGTH = 1_024
+
+/**
+ * A transcript page holds at most 2 MiB of rows (`PAGE_BYTES`,
+ * `gateway/session_stored_reads.py`), so its reply needs room past that.
+ */
+const MAX_TRANSCRIPT_RESPONSE_BYTES = 3 * 1_048_576
+
+/** A bound Session, with the latest `session.info` the server retains for it. */
 export type HermesResumed = {
-  liveSessionId: string
   running: boolean
   info?: unknown
+  /** The admission the resume lists as running (`pending[]`, `started`). */
+  admission?: string
+  /**
+   * The identity that admission's prompt row carries where it is not the
+   * admission's own id: the input Hermes started the turn for itself under.
+   */
+  identity?: string
 }
 
 export interface HermesTurnNative {
   resume(scope: HermesTurnScope): Promise<HermesResumed>
-  subscribeLive(
-    liveSessionId: string,
+  /** Observes the bound Session's frames and connection signals. */
+  subscribe(
+    scope: HermesTurnScope,
     observer: AttachmentObserver
   ): Promise<() => void>
-  cursor(liveSessionId: string): Promise<{ epoch: string; latestSeq: number }>
-  replay(liveSessionId: string, after: number): Promise<HermesRecovery>
+  cursor(scope: HermesTurnScope): Promise<{ epoch: string; latestSeq: number }>
+  /**
+   * How many responses history holds finished of the turn whose prompt row
+   * carries `identity` (its admission, or the input Hermes started it under):
+   * where a run joining that turn midway goes on numbering them.
+   */
+  storedResponses(scope: HermesTurnScope, identity: string): Promise<number>
+  /**
+   * The frames Hermes retains past `after` in `epoch`, the Session's current
+   * one by default; another epoch is answered truncated.
+   */
+  replay(
+    scope: HermesTurnScope,
+    after: number,
+    epoch?: string
+  ): Promise<HermesRecovery>
   /** `signal` stops the native writes that have not gone out yet. */
   submit(
-    liveSessionId: string,
     prompt: HermesSubmitPrompt,
     signal?: AbortSignal
   ): Promise<HermesSubmitOutcome>
-  interrupt(liveSessionId: string): Promise<"interrupted" | "gone">
   /**
-   * Follows a child Session a turn delegated to through Hermes' watch mirror:
-   * a lazy `session.resume` of the child's stored id opens a live Session
-   * Hermes mirrors the child's relayed progress into. `observer` hears each of
-   * its frames once and in order, from its first; what the child did before
-   * the watch opened was never mirrored. The returned stop closes the watch.
+   * Stops the execution numbered `executionGeneration`, the Session's latest
+   * known one by default.
    */
-  watchChild(
+  interrupt(
     scope: HermesTurnScope,
-    childSessionId: string,
-    observer: (event: unknown) => void
-  ): Promise<() => void>
+    executionGeneration?: number
+  ): Promise<HermesInterrupt>
   /**
-   * Stops one child's work, its own children's included, on the parent's live
+   * Stops the admission `admissionId` whatever its state: retired while it
+   * waits its turn, interrupted under its own generation once it started.
+   */
+  cancel(scope: HermesTurnScope, admissionId: string): Promise<HermesInterrupt>
+  /**
+   * One page of the transcript of a child the Session delegated to, from
+   * `cursor`, or from its first row without one. Hermes reads a child only
+   * through the Session that spawned it, which is always `scope`'s.
+   */
+  childTranscript(
+    scope: HermesTurnScope,
+    subagentId: string,
+    cursor?: string
+  ): Promise<HermesChildTranscriptPage>
+  /**
+   * Stops one child's work, its own children's included, on the parent's
    * Session; the parent's turn runs on.
    */
-  interruptChild(liveSessionId: string, subagentId: string): Promise<void>
+  interruptChild(scope: HermesTurnScope, subagentId: string): Promise<void>
+  /** Steers the execution numbered `executionGeneration`, as `interrupt` names it. */
   redirect(
-    liveSessionId: string,
-    text: string
-  ): Promise<"redirected" | "queued">
-  status(liveSessionId: string): Promise<HermesNativeStatus>
+    scope: HermesTurnScope,
+    text: string,
+    executionGeneration?: number
+  ): Promise<HermesRedirect>
+  status(scope: HermesTurnScope): Promise<HermesNativeStatus>
   /**
-   * The background processes the live Session's Hermes Session holds,
-   * running and recently ended (`process.list`); one it pruned, or never
-   * held, is absent.
+   * The background processes Hermes holds for the Session, running and
+   * recently ended (`process.list`); one it pruned, or never held, is absent.
    */
-  processes(liveSessionId: string): Promise<readonly HermesProcess[]>
+  processes(scope: HermesTurnScope): Promise<readonly HermesProcess[]>
   /**
-   * Kills one background process the live Session holds (`process.kill`);
-   * one already ended, or not held, is left as it is.
+   * Kills one background process the Session holds (`process.kill`); one
+   * already ended, or not held, is left as it is.
    */
-  killProcess(liveSessionId: string, processId: string): Promise<void>
+  killProcess(scope: HermesTurnScope, processId: string): Promise<void>
   retain(scope: HermesTurnScope, reason: string): Promise<() => void>
   inspectExecution(
     scope: HermesTurnScope & { turnId: string }
@@ -246,15 +340,20 @@ export interface HermesTurnNative {
   answering(scope: HermesTurnScope): boolean
 }
 
-/** The durable-to-live binding surface `run-native.ts` depends on. */
+/** The Session binding surface `run-native.ts` depends on. */
 export type HermesNativeAttachments = {
-  ensure(scope: HermesTurnScope): Promise<HermesResumed>
-  retain(scope: HermesTurnScope, reason: string): Promise<() => void>
-  subscribeLive(
-    liveSessionId: string,
+  ensure(scope: HermesAttachmentScope): Promise<HermesResumed>
+  retain(scope: HermesAttachmentScope, reason: string): Promise<() => void>
+  subscribe(
+    scope: HermesAttachmentScope,
     observer: AttachmentObserver
   ): Promise<() => void>
-  invalidate(liveSessionId: string): void
+  /** Hermes refused the binding: the next `ensure` resumes the Session. */
+  invalidate(scope: HermesAttachmentScope): void
+  numbers(
+    scope: HermesAttachmentScope
+  ): Readonly<HermesSessionNumbers> | undefined
+  updateNumbers(scope: HermesAttachmentScope, reported: unknown): void
 }
 
 /** The interaction surface `run-native.ts` depends on (`HermesInteractions`). */
@@ -280,21 +379,86 @@ export type HermesNativeOptions = {
   interactions: HermesNativeInteractions
   /** Authoritative durable history, used only for rewind addressing. */
   history(scope: HermesTurnScope): Promise<readonly unknown[]>
+  /** The images staged for a Session, which its next send carries. */
+  images?: { take(scope: HermesTurnScope): readonly HermesImageAttachment[] }
+  /** The Session's conversation was compacted: what was measured of it is not. */
+  compacted?(scope: HermesTurnScope): void
+  /**
+   * Stages again the images a sent row names, for a resend: what Hermes
+   * staged them as now, in order.
+   */
+  restage?(
+    scope: HermesTurnScope,
+    images: readonly HermesImageAttachment[]
+  ): Promise<readonly HermesRestagedImage[]>
   log?: HermesLog
   /** When a transient `prompt.submit` refusal is tried again. */
   retry?: HermesRetrySchedule
+  /**
+   * What a replay shows of one frame: a frame no viewer may see keeps only
+   * its place in the stream. Every frame is shown as it is without one.
+   */
+  conceal?: (event: unknown) => unknown
 }
 
 /** The catalog's name for the command that forks: `/branch`, alias `/fork`. */
 const BRANCH_COMMAND = "branch"
+/** The catalog's name for the command that compacts: `/compress`, alias `/compact`. */
+const COMPRESS_COMMAND = "compress"
+/** How much of each line of a compaction's summary its answer keeps. */
+const MAX_SUMMARY_LINE_CHARS = 4_096
+
+/**
+ * Whether a `compress` receipt rewrote the conversation: one that found
+ * nothing to remove answers `status: "noop"` (`prepare_compress`), and its
+ * summary says so too, as it says of one aborted or refused for growing it.
+ */
+function compactedBy(receipt: Readonly<Record<string, unknown>>) {
+  const summary = isRecord(receipt.summary) ? receipt.summary : {}
+  return (
+    receipt.status !== "noop" &&
+    summary.noop !== true &&
+    summary.aborted !== true &&
+    summary.refused_would_grow !== true
+  )
+}
+
+/**
+ * What a `compress` receipt says happened (`summarize_manual_compression`,
+ * `gateway/session_mutation_compress.py`): its headline, then the request
+ * size it moved and its note.
+ */
+function compressionSummary(receipt: Readonly<Record<string, unknown>>) {
+  const summary = isRecord(receipt.summary) ? receipt.summary : {}
+  const lines = [summary.headline, summary.token_line, summary.note].flatMap(
+    (line) =>
+      typeof line === "string" && line.trim()
+        ? [line.trim().slice(0, MAX_SUMMARY_LINE_CHARS)]
+        : []
+  )
+  return lines.length > 0 ? lines.join("\n") : "Compressed this Session."
+}
 
 /** A replayed ring page may legitimately be large; a single reply is bounded. */
 const MAX_REPLAY_RESPONSE_BYTES = 6 * 1_048_576
 
 /**
- * Hermes' documented rejection codes for a session-scoped mutation, past the
- * ones saying its live Session is gone. Anything else is `unknown`:
- * authoritative, but without a public reason of its own.
+ * Hermes' gateway refuses every Session call with one code and names the
+ * cause in `data.reason`; past the refusals saying the binding no longer
+ * holds, these have a public reason of their own.
+ */
+const REJECTION_BY_REASON = new Map<string, HermesSubmitRejection>([
+  ["session_busy", "busy"],
+  ["invalid_params", "invalid"],
+  // `slash.exec` refuses a command only a client-local handler runs
+  // (`gateway/session_commands.py` `command_verdict`).
+  ["unsupported_command", "command-unsupported"],
+])
+
+/**
+ * Hermes' documented rejection codes for a session-scoped mutation outside
+ * the gateway's refusal code. Anything else is `unknown`: authoritative, but
+ * without a public reason of its own.
  */
 const REJECTION_BY_CODE = new Map<number, HermesSubmitRejection>([
   [4009, "busy"],
@@ -314,48 +478,33 @@ const REJECTION_BY_SLOT_REASON = new Map<string, HermesSubmitRejection>([
   ["MAX_CONCURRENT_SESSIONS", "session-limit"],
 ])
 
-/**
- * How Hermes refuses a rewind whose user row it cannot place in the Session
- * (`tui_gateway/methods_prompt.py` `_STALE_TARGET_MSG`). Hermes gives other
- * failures the same code, so it names a conflict only on a truncating submit.
- */
-const STALE_REWIND_TARGET = 4018
+const GATEWAY_REFUSAL = 4001
 
 function rejectionReason(error: HermesRpcRejectedError): HermesSubmitRejection {
-  if (isSessionGone(error)) return "session-gone"
+  if (bindingRefused(error)) return "session-gone"
   const reason =
-    error.code === 4090
-      ? REJECTION_BY_SLOT_REASON.get(error.reason ?? "")
-      : error.code === undefined
-        ? undefined
-        : REJECTION_BY_CODE.get(error.code)
+    error.code === GATEWAY_REFUSAL
+      ? REJECTION_BY_REASON.get(error.reason ?? "")
+      : error.code === 4090
+        ? REJECTION_BY_SLOT_REASON.get(error.reason ?? "")
+        : error.code === undefined
+          ? undefined
+          : REJECTION_BY_CODE.get(error.code)
   return reason ?? "unknown"
 }
 
 /**
- * Classify the reply to a write Hermes already accepted. An unusable admission
- * status says nothing about the turn: Hermes may well be running it, so the
+ * Classify the reply to a write Hermes already accepted. A reply naming no
+ * admission says nothing about the turn: Hermes may well be running it, so the
  * acknowledgement is lost rather than an outage the caller may report as one.
  */
 function submittedOutcome(result: unknown): HermesSubmitOutcome {
+  const admissionId = isRecord(result)
+    ? stableNativeId(result.admission_id)
+    : undefined
   const status = isRecord(result) ? result.status : undefined
-  if (
-    status === "streaming" ||
-    status === "queued" ||
-    status === "steered" ||
-    status === "redirected"
-  ) {
-    const userRowId = isRecord(result) ? result.user_row_id : undefined
-    return {
-      acknowledgement: "accepted",
-      status,
-      ...(typeof userRowId === "number" &&
-      Number.isSafeInteger(userRowId) &&
-      userRowId > 0
-        ? { userRowId }
-        : {}),
-    }
-  }
+  if (admissionId && (status === "queued" || status === "started"))
+    return { acknowledgement: "accepted", admissionId }
   return { acknowledgement: "uncertain" }
 }
 
@@ -364,9 +513,8 @@ function completionOutcome(
 ): HermesSubmitOutcome {
   return {
     acknowledgement: "accepted",
-    // A synchronous command answered in band, so no native turn was queued
-    // behind another; the caller finishes the run from `completion`.
-    status: "streaming",
+    // A synchronous command answered in band, so no native turn was queued;
+    // the caller finishes the run from `completion`.
     completion: {
       output: execution.output,
       ...(execution.composerPrefill === undefined
@@ -409,17 +557,33 @@ function correctionIndex(
 }
 
 /**
- * Address the authoritative durable user row a rewind must truncate before,
- * with the native paths of the images that row attached: a retry resends the
- * turn it replaces, and only history still holds those images. A missing or
- * moved row is a conflict, never a silent append.
+ * The authoritative durable user row a rewind takes back, from it on, with
+ * the images that row attached: a Retry resends the turn it replaces, and only
+ * history still holds those images. A message is found by its id, which a
+ * compaction does not move, and rewound at the live row it is read from now,
+ * which a compaction may have rewritten. A missing message, or one no live row
+ * carries, is a conflict, never a silent append.
  */
-function rewindSubmitParams(
+function rewindTarget(
   rows: readonly unknown[],
   rewindSourceId: string,
   correction?: HermesCorrectionLocator
-): { params: Record<string, unknown>; images: string[]; text: string } {
-  const history = projectHermesHistory(rows)
+): {
+  rowId: number
+  text: string
+  images: HermesImageAttachment[]
+  files: readonly string[]
+  /** The files as the replaced message's history entry names them. */
+  shownFiles: readonly { name: string; contentType?: string }[]
+} {
+  const rowIds = new Map<string, number>()
+  const fileReferences = new Map<string, readonly string[]>()
+  const history = projectHermesHistory(
+    rows,
+    undefined,
+    {},
+    { rowIds, fileReferences }
+  )
   const named = history.findIndex(
     ({ id, role }) => id === rewindSourceId && role === "user"
   )
@@ -428,37 +592,59 @@ function rewindSubmitParams(
   const target = targetIndex < 0 ? undefined : history[targetIndex]
   if (target?.role !== "user") throw new HermesTurnRewindConflictError()
 
-  const row = /^hermes-row-(\d+)$/u.exec(target.id)?.[1]
-  const rowId = row === undefined ? undefined : Number(row)
-  const address =
-    rowId !== undefined && Number.isSafeInteger(rowId) && rowId > 0
-      ? { truncate_before_row_id: rowId }
-      : !target.id.startsWith("hermes-history-")
-        ? { truncate_before_message_id: target.id }
-        : undefined
-  if (!address) throw new HermesTurnRewindConflictError()
+  const rowId = rowIds.get(target.id)
+  if (rowId === undefined) throw new HermesTurnRewindConflictError()
 
   const images = target.content.flatMap((part) => {
     const id =
       part.type === "data" && isRecord(part.data) ? part.data.id : undefined
     const image =
       typeof id === "string" ? publishedArtifact(rows, id) : undefined
-    return image ? [image.reference] : []
+    const mime =
+      image && hermesAttachedImageArtifact(image.reference)?.descriptor.mimeType
+    return image && mime ? [{ path: image.reference, mime }] : []
   })
 
+  // A Retry hands back the turn it replaces, as Hermes' own client does: the
+  // text the transcript shows, which Hermes re-expands where a skill made it.
   return {
-    // A Retry hands back the turn it replaces, as Hermes' own client does: the
-    // text the transcript shows, which Hermes re-expands where a skill made it.
+    rowId,
     text: shownText(target),
-    params: {
-      confirm_truncate: true,
-      ...address,
-      ...(history.slice(0, targetIndex).some(({ role }) => role === "user")
-        ? {}
-        : { confirm_empty_truncate: true }),
-    },
     images,
+    files: fileReferences.get(target.id) ?? [],
+    shownFiles: (target.attachments ?? []).map(({ name, contentType }) => ({
+      name,
+      ...(contentType ? { contentType } : {}),
+    })),
   }
+}
+
+/**
+ * What a resend re-sent from the message it replaces, in the order the new
+ * message stores it, named as its history will show it: each image as the
+ * Artifact its committed copy replays as (the staged one where the copy
+ * cannot be known), then each file as the message's attachment.
+ */
+function resentAttachments(
+  images: readonly HermesRestagedImage[],
+  files: readonly { name: string; contentType?: string }[]
+): ServerResentAttachment[] {
+  return [
+    ...images.flatMap(({ image, committed }): ServerResentAttachment[] => {
+      const artifact = hermesAttachedImageArtifact(committed ?? image.path)
+      if (!artifact) return []
+      const { id, filename, mimeType } = artifact.descriptor
+      return [
+        {
+          type: "image",
+          artifactId: id,
+          filename,
+          ...(mimeType ? { mimeType } : {}),
+        },
+      ]
+    }),
+    ...files.map((file): ServerResentAttachment => ({ type: "file", ...file })),
+  ]
 }
 
 export class HermesNativeRuntime implements HermesTurnNative {
@@ -466,64 +652,110 @@ export class HermesNativeRuntime implements HermesTurnNative {
   readonly #attachments: HermesNativeAttachments
   readonly #interactions: HermesNativeInteractions
   readonly #history: (scope: HermesTurnScope) => Promise<readonly unknown[]>
+  readonly #images: HermesNativeOptions["images"]
+  readonly #restage: HermesNativeOptions["restage"]
+  readonly #compacted: HermesNativeOptions["compacted"]
   readonly #log: HermesLog | undefined
   readonly #retry: HermesRetrySchedule
+  readonly #conceal: ((event: unknown) => unknown) | undefined
 
   constructor(options: HermesNativeOptions) {
     this.#transport = options.transport
     this.#attachments = options.attachments
     this.#interactions = options.interactions
     this.#history = options.history
+    this.#images = options.images
+    this.#restage = options.restage
+    this.#compacted = options.compacted
     this.#log = options.log
     this.#retry = options.retry ?? DEFAULT_RETRY_SCHEDULE
+    this.#conceal = options.conceal
   }
 
   resume(scope: HermesTurnScope) {
     return this.#attachments.ensure(scope)
   }
 
-  async subscribeLive(liveSessionId: string, observer: AttachmentObserver) {
+  /**
+   * Counts the admission's responses as history numbers them. The last one
+   * is still open while a call of it waits for its result, as a question's
+   * does: a run joining the turn there continues it rather than the next.
+   */
+  async storedResponses(scope: HermesTurnScope, identity: string) {
+    const base = `${hermesAdmissionMessageId(identity)}-`
+    const responses = projectHermesHistory(await this.#history(scope)).filter(
+      (message): message is SessionMessage =>
+        message.role === "assistant" &&
+        message.id.startsWith(base) &&
+        /^\d+$/u.test(message.id.slice(base.length))
+    )
+    const open = responses
+      .at(-1)
+      ?.content.some(
+        (part) => part.type === "tool-call" && part.result === undefined
+      )
+    return Math.max(0, responses.length - (open ? 1 : 0))
+  }
+
+  async subscribe(scope: HermesTurnScope, observer: AttachmentObserver) {
     try {
       // The registry owns the single native subscription and routes frames by
-      // live Session; a caller that never attached has nothing to observe.
-      return await this.#attachments.subscribeLive(liveSessionId, observer)
+      // Session; a Session it cannot bind has nothing to observe.
+      return await this.#attachments.subscribe(scope, observer)
     } catch (error) {
       throwUnavailable(error)
     }
   }
 
-  async cursor(liveSessionId: string) {
-    // The maximum watermark asks Hermes only where its ring is now: no retained
-    // event is returned, so this reply needs no enlarged bound.
-    const recovery = await this.#since(liveSessionId, Number.MAX_SAFE_INTEGER)
+  async cursor(scope: HermesTurnScope) {
+    // A cursor past Hermes' watermark asks only where its ring is now: Hermes
+    // answers it with no retained event (and as truncated), so this reply
+    // needs no enlarged bound.
+    const recovery = await this.#since(
+      scope,
+      Number.MAX_SAFE_INTEGER,
+      this.#attachments.numbers(scope)?.replayEpoch
+    )
     return { epoch: recovery.epoch, latestSeq: recovery.lastSeen }
   }
 
-  async replay(liveSessionId: string, after: number): Promise<HermesRecovery> {
-    // Hermes answers `session.events.since` with -32602 unless the cursor is an
-    // integer; an unusable cursor is a caller fault, never a native read.
+  async replay(
+    scope: HermesTurnScope,
+    after: number,
+    epoch?: string
+  ): Promise<HermesRecovery> {
+    // Hermes refuses `session.events.since` unless the cursor is an integer;
+    // an unusable cursor is a caller fault, never a native read.
     if (!Number.isSafeInteger(after) || after < 0)
       throw new HermesUnavailableError()
-    return this.#since(liveSessionId, after, MAX_REPLAY_RESPONSE_BYTES)
+    const recovery = await this.#since(
+      scope,
+      after,
+      epoch ?? this.#attachments.numbers(scope)?.replayEpoch,
+      MAX_REPLAY_RESPONSE_BYTES
+    )
+    const conceal = this.#conceal
+    return conceal
+      ? { ...recovery, events: recovery.events.map((event) => conceal(event)) }
+      : recovery
   }
 
   async submit(
-    liveSessionId: string,
     prompt: HermesSubmitPrompt,
     signal?: AbortSignal
   ): Promise<HermesSubmitOutcome> {
+    const { scope } = prompt
     // A re-send repeats the refused write and nothing else: the command that
-    // produced this text, if any, already ran, and its params — including a
-    // rewind the history read validated moments earlier — are re-sent unchanged
-    // rather than derived again against the rebound Session.
+    // produced this text, if any, already ran, and so did the rewind before
+    // it; its params are re-sent unchanged rather than derived again.
     if (prompt.refused)
-      return this.#submitPrompt(liveSessionId, prompt.refused.params, signal)
+      return this.#submitPrompt(scope, prompt.refused.params, signal)
     let invocation: Awaited<ReturnType<typeof nativeSlashInvocation>>
     if (prompt.text.startsWith("/")) {
       try {
         invocation = await nativeSlashInvocation(
           this.#transport,
-          { session_id: liveSessionId },
+          sessionParams(scope),
           prompt.text
         )
       } catch (error) {
@@ -537,43 +769,16 @@ export class HermesNativeRuntime implements HermesTurnNative {
         }
     }
 
-    let rewind: Record<string, unknown> = {}
-    let images: readonly string[] = []
-    let replaced = ""
-    if (!invocation && prompt.rewindSourceId !== undefined) {
-      try {
-        ;({
-          params: rewind,
-          images,
-          text: replaced,
-        } = rewindSubmitParams(
-          await this.#history(prompt.scope),
-          prompt.rewindSourceId,
-          prompt.rewindCorrection
-        ))
-      } catch (error) {
-        if (error instanceof HermesTurnRewindConflictError) throw error
-        throwUnavailable(error)
-      }
-      // A rewind is the one submit that destroys durable rows, so the address it
-      // truncates before is reported exactly as Hermes receives it. The prompt
-      // replacing those rows is never logged.
-      this.#log?.warn(
-        {
-          sessionId: prompt.scope.providerSessionId,
-          rewindSourceId: prompt.rewindSourceId,
-          ...rewind,
-        },
-        "hermes.rewind.submit"
-      )
-    }
-
     // Hermes' own `/branch` (alias `/fork`) runs in the slash worker, whose
     // handler ends this Session and switches only the worker to the branch;
     // the fork runs here instead, as the fork action runs it. Only an alias
     // the catalog resolves is caught, not a user's own quick command.
     if (invocation?.name.toLowerCase() === BRANCH_COMMAND)
-      return this.#branch(liveSessionId, invocation.args)
+      return this.#branch(scope, invocation.args)
+    // `slash.exec` refuses `/compress` (alias `/compact`): Hermes' own clients
+    // compact through the fenced write, its argument as the focus.
+    if (invocation?.name.toLowerCase() === COMPRESS_COMMAND)
+      return this.#compress(scope, invocation.args)
 
     // A command whose surface Hermes puts elsewhere, such as the terminal,
     // never runs from here.
@@ -585,7 +790,7 @@ export class HermesNativeRuntime implements HermesTurnNative {
       try {
         execution = await executeSlashCommand(
           this.#transport,
-          liveSessionId,
+          scope,
           invocation.name,
           invocation.args,
           signal
@@ -593,62 +798,236 @@ export class HermesNativeRuntime implements HermesTurnNative {
       } catch (error) {
         // One label for the command itself: `slash.exec` and its
         // `command.dispatch` fallback. Its expansion is an ordinary submit.
-        return this.#writeOutcome("slash.command", liveSessionId, error)
+        return this.#writeOutcome("slash.command", scope, error)
       }
       return execution.kind === "expanded"
-        ? this.#submitPrompt(liveSessionId, { text: execution.text }, signal)
+        ? this.#submitPrompt(scope, { text: execution.text }, signal)
         : completionOutcome(execution)
     }
 
-    // A rewind that stages attachments of its own replaces the source row's.
-    const reattached = prompt.hasAttachments ? [] : images
-    await this.#attachImages(liveSessionId, reattached)
-    // A Retry names no text of its own and sends again the turn it replaces.
+    let text = prompt.text
+    let images = prompt.hasAttachments ? (this.#images?.take(scope) ?? []) : []
+    let resent: readonly ServerResentAttachment[] = []
+    if (prompt.rewindSourceId !== undefined) {
+      let target: ReturnType<typeof rewindTarget>
+      try {
+        target = rewindTarget(
+          await this.#history(scope),
+          prompt.rewindSourceId,
+          prompt.rewindCorrection
+        )
+      } catch (error) {
+        if (error instanceof HermesTurnRewindConflictError) throw error
+        throwUnavailable(error)
+      }
+      // A Retry names no text of its own and sends again the turn it
+      // replaces, with its images and files, unless it stages its own.
+      text ||= target.text
+      if (!prompt.hasAttachments) {
+        // Everything the resend carries is ready before the rewind takes the
+        // turn back, so a resend that cannot carry it destroys nothing.
+        // Hermes takes a prompt's images only from its image cache, while
+        // the row names the copy it committed at admission
+        // (`gateway/session_ingress_media.py` `admit_attachments`): each is
+        // staged again. A file's `@file:` line is Hermes' own reference to
+        // the copy `file.attach` keeps, appended as a first send appends it.
+        const restaged = await this.#restaged(scope, target.images)
+        images = restaged.map(({ image }) => image)
+        text = [text.trim(), ...target.files].filter(Boolean).join("\n")
+        resent = resentAttachments(restaged, target.shownFiles)
+      }
+      const refused = await this.#rewind(scope, prompt.rewindSourceId, target)
+      if (refused) return refused
+    }
     const outcome = await this.#submitPrompt(
-      liveSessionId,
-      { text: prompt.text || replaced, ...rewind },
+      scope,
+      {
+        text,
+        ...(images.length > 0 ? { attachments: images } : {}),
+        ...(prompt.hidden ? { display_kind: "hidden" } : {}),
+      },
       signal
     )
-    // A refused write consumed nothing, so the images it would have carried
-    // must not ride along with the Session's next prompt.
-    if (outcome.acknowledgement === "rejected")
-      await this.#detachImages(liveSessionId, reattached).catch(
-        (err: unknown) =>
-          this.#log?.warn({ err }, "hermes.native.detach_failed")
-      )
-    return outcome
+    return outcome.acknowledgement === "accepted" && resent.length > 0
+      ? { ...outcome, resent }
+      : outcome
+  }
+
+  /** `images` staged again for a resend, or nothing written at all. */
+  async #restaged(
+    scope: HermesTurnScope,
+    images: readonly HermesImageAttachment[]
+  ): Promise<readonly HermesRestagedImage[]> {
+    if (images.length === 0) return []
+    if (!this.#restage) throw new HermesUnavailableError()
+    try {
+      return await this.#restage(scope, images)
+    } catch (error) {
+      throwUnavailable(error)
+    }
   }
 
   /**
-   * A typed `/branch`: the Session forked through `session.branch`, answered
-   * in band like any command that completes, naming the new Session. A fork
-   * Hermes may have stored without saying so is uncertain, and a live Session
-   * it no longer holds is gone, so the run rebinds and sends it once more.
+   * Takes the Session back to before `target`, fenced on its numbers: the
+   * first of an Edit's or a Retry's two writes. Answers the outcome that ends
+   * the submit when Hermes did not take it, sending nothing after it; a row
+   * Hermes no longer holds where history placed it, or a Session that moved
+   * since, is the rewind conflict.
+   */
+  async #rewind(
+    scope: HermesTurnScope,
+    rewindSourceId: string,
+    target: { rowId: number }
+  ): Promise<HermesSubmitOutcome | undefined> {
+    // A rewind is the one write that destroys durable rows, so the row it
+    // takes back from is reported exactly as Hermes receives it. The prompt
+    // replacing those rows is never logged.
+    this.#log?.warn(
+      {
+        sessionId: scope.providerSessionId,
+        rewindSourceId,
+        target_message_id: target.rowId,
+      },
+      "hermes.rewind"
+    )
+    try {
+      await this.mutate(scope, "rewind", { target_message_id: target.rowId })
+      return undefined
+    } catch (error) {
+      if (
+        error instanceof HermesRpcRejectedError &&
+        (isFenceRefusal(error) ||
+          (error.code === GATEWAY_REFUSAL && error.reason === "invalid_params"))
+      ) {
+        this.#logRejection("session.mutate", error)
+        const detail = publicDetail(error.nativeMessage)
+        return {
+          acknowledgement: "rejected",
+          reason: "rewind-conflict",
+          ...(detail === undefined ? {} : { detail }),
+        }
+      }
+      // A refused rewind ran nothing, so it carries no `refused` write: a
+      // rebound Session runs the whole Edit again.
+      return this.#writeOutcome("session.mutate", scope, error)
+    }
+  }
+
+  /**
+   * One fenced `session.mutate` of the Session, presenting the revision and
+   * execution generation its binding holds, which Hermes' receipt or refusal
+   * then moves. `retry` sends a write Hermes refused for a stale fence once
+   * more, on the numbers the refusal carried; only a write whose repeat
+   * re-applies the same value may set it. A binding Hermes refused is dropped,
+   * so the caller's next call resumes the Session first.
+   */
+  async mutate(
+    scope: HermesAttachmentScope,
+    operation: string,
+    payload: Readonly<Record<string, unknown>>,
+    options: { retry?: boolean } = {}
+  ): Promise<Readonly<Record<string, unknown>>> {
+    for (let attempt = 0; ; attempt += 1) {
+      await this.#attachments.ensure(scope)
+      const numbers = this.#attachments.numbers(scope)
+      // Nothing to fence on, so nothing is written.
+      if (!numbers) throw new HermesUnavailableError()
+      let receipt: unknown
+      try {
+        receipt = await this.#transport.request("session.mutate", {
+          request_id: randomUUID(),
+          expected_revision: numbers.revision,
+          expected_generation: numbers.executionGeneration,
+          operation,
+          payload,
+          ...sessionParams(scope),
+        })
+      } catch (error) {
+        if (error instanceof HermesRpcRejectedError && isFenceRefusal(error)) {
+          this.#attachments.updateNumbers(scope, error.data)
+          if (options.retry && attempt === 0) continue
+        }
+        // A turn Hermes lost pauses the Session's writes until it is
+        // acknowledged, which the fresh resume this asks for does; nothing
+        // was written, so the write goes once more.
+        if (
+          error instanceof HermesRpcRejectedError &&
+          error.reason === "unknown_execution"
+        ) {
+          this.#attachments.invalidate(scope)
+          if (attempt === 0) continue
+        }
+        if (bindingRefused(error)) this.#attachments.invalidate(scope)
+        throw error
+      }
+      // Hermes answered for a write it took: an answer it could not have
+      // meant leaves the write's result unknown.
+      if (!isRecord(receipt)) throw new HermesRpcUncertainError()
+      this.#attachments.updateNumbers(scope, receipt)
+      return receipt
+    }
+  }
+
+  /**
+   * A typed `/compress`: the Session's conversation compacted by its fenced
+   * write, answered in band with what the receipt says it did. A stale fence
+   * applied nothing, so the write is sent once more on the numbers Hermes
+   * named; the compaction's rows come with the next history read.
+   */
+  async #compress(
+    scope: HermesTurnScope,
+    focus: string
+  ): Promise<HermesSubmitOutcome> {
+    let receipt: Readonly<Record<string, unknown>>
+    try {
+      receipt = await this.mutate(scope, "compress", focus ? { focus } : {}, {
+        retry: true,
+      })
+    } catch (error) {
+      return this.#writeOutcome("session.mutate", scope, error)
+    }
+    if (compactedBy(receipt)) this.#compacted?.(scope)
+    return {
+      acknowledgement: "accepted",
+      completion: { output: compressionSummary(receipt) },
+    }
+  }
+
+  /**
+   * A typed `/branch`: the Session forked, answered in band like any command
+   * that completes, naming the new Session. A fork Hermes may have stored
+   * without saying so is uncertain, a binding it refused makes the run rebind
+   * and send it once more, and a fork it refused for a stale fence is not
+   * sent again.
    */
   async #branch(
-    liveSessionId: string,
+    scope: HermesTurnScope,
     name: string
   ): Promise<HermesSubmitOutcome> {
     let branch: HermesBranch
     try {
-      branch = await branchLiveSession(this.#transport, liveSessionId, {
-        ...(name ? { name } : {}),
-        retry: this.#retry,
-        ...(this.#log ? { log: this.#log } : {}),
-      })
+      branch = await branchSession(
+        this.#transport,
+        (operation, payload) => this.mutate(scope, operation, payload),
+        scope.agentId,
+        {
+          ...(name ? { name } : {}),
+          ...(this.#log ? { log: this.#log } : {}),
+        }
+      )
     } catch (error) {
       if (error instanceof HermesForkUncertainError)
         return { acknowledgement: "uncertain" }
+      if (error instanceof HermesForkConflictError)
+        return { acknowledgement: "rejected", reason: "unknown" }
       if (error instanceof HermesForkRefusedError)
         return {
           acknowledgement: "rejected",
           reason: "invalid",
           ...(error.detail === undefined ? {} : { detail: error.detail }),
         }
-      if (isSessionGone(error)) {
-        this.#attachments.invalidate(liveSessionId)
+      if (bindingRefused(error))
         return { acknowledgement: "rejected", reason: "session-gone" }
-      }
       throwUnavailable(error)
     }
     const named = branch.title
@@ -656,96 +1035,84 @@ export class HermesNativeRuntime implements HermesTurnNative {
       : branch.storedSessionId
     return {
       acknowledgement: "accepted",
-      status: "streaming",
       completion: { output: `Forked this Session into ${named}.` },
     }
   }
 
   /**
-   * Queue already-stored images for the next `prompt.submit`, the way the TUI
-   * attaches a path. A failed attach detaches the rest before the submit.
-   */
-  async #attachImages(liveSessionId: string, paths: readonly string[]) {
-    const attached: string[] = []
-    try {
-      for (const path of paths) {
-        const result = await this.#transport.request("image.attach", {
-          session_id: liveSessionId,
-          path,
-        })
-        if (!isRecord(result) || result.attached !== true)
-          throw new HermesUnavailableError()
-        attached.push(path)
-      }
-    } catch (error) {
-      await this.#detachImages(liveSessionId, attached).catch((err: unknown) =>
-        this.#log?.warn({ err }, "hermes.native.detach_failed")
-      )
-      // Unavailable even if the attach landed: the prompt was never sent.
-      throwUnavailable(error)
-    }
-  }
-
-  async #detachImages(liveSessionId: string, paths: readonly string[]) {
-    for (const path of paths)
-      await this.#transport.request("image.detach", {
-        session_id: liveSessionId,
-        path,
-      })
-  }
-
-  /**
-   * The one `prompt.submit` write. A transient refusal changed nothing, so the
-   * same write is repeated until Hermes settles. A refusal reports the params it
-   * carried, so the single session-gone re-send repeats that write against the
-   * rebound live Session instead of running the command path a second time.
+   * The one `prompt.submit` write, under a fresh submission id. A transient
+   * refusal changed nothing, so the same write is repeated until Hermes
+   * settles. A refusal reports the params it carried, its submission id
+   * included, so the single re-send after a refused binding repeats that
+   * write against the rebound Session instead of running the command path or
+   * the rewind a second time.
    */
   async #submitPrompt(
-    liveSessionId: string,
+    scope: HermesTurnScope,
     params: Readonly<Record<string, unknown>>,
     signal?: AbortSignal
   ): Promise<HermesSubmitOutcome> {
+    const write = { submission_id: randomUUID(), ...params }
     let result: unknown
     try {
       result = await retryTransient(
         () =>
           this.#transport.request(
             "prompt.submit",
-            { session_id: liveSessionId, ...params },
+            { ...write, ...sessionParams(scope) },
             { signal }
           ),
         this.#retry
       )
     } catch (error) {
-      const outcome = this.#writeOutcome("prompt.submit", liveSessionId, error)
+      const outcome = this.#writeOutcome("prompt.submit", scope, error)
       if (outcome.acknowledgement !== "rejected") return outcome
-      const stale =
-        params.confirm_truncate === true &&
-        error instanceof HermesRpcRejectedError &&
-        error.code === STALE_REWIND_TARGET
-      return {
-        ...outcome,
-        ...(stale && { reason: "rewind-conflict" as const }),
-        refused: { params },
-      }
+      return { ...outcome, refused: { params: write } }
     }
+    this.#attachments.updateNumbers(scope, result)
     return submittedOutcome(result)
   }
 
-  async interrupt(liveSessionId: string): Promise<"interrupted" | "gone"> {
+  /**
+   * The Session's execution generation a Stop or a steer presents: the one
+   * the run saw its turn run in, else the latest its binding knows. Nothing
+   * is written without one.
+   */
+  #generation(scope: HermesTurnScope, executionGeneration?: number) {
+    const generation =
+      executionGeneration ??
+      this.#attachments.numbers(scope)?.executionGeneration
+    if (generation === undefined) throw new HermesUnavailableError()
+    return generation
+  }
+
+  async interrupt(
+    scope: HermesTurnScope,
+    executionGeneration?: number
+  ): Promise<HermesInterrupt> {
+    const generation = this.#generation(scope, executionGeneration)
     try {
-      await this.#transport.request("session.interrupt", {
-        session_id: liveSessionId,
+      const receipt = await this.#transport.request("session.interrupt", {
+        execution_generation: generation,
+        ...sessionParams(scope),
       })
+      this.#attachments.updateNumbers(scope, receipt)
     } catch (error) {
       if (error instanceof HermesRpcRejectedError) {
         this.#logRejection("session.interrupt", error)
-        // Hermes stating there is no live Session left is an authoritative
-        // answer that nothing remains to stop, not an uncertain mutation.
+        // Hermes stating it holds no such Session is an authoritative answer
+        // that nothing remains to stop, not an uncertain mutation.
         if (isSessionGone(error)) {
-          this.#attachments.invalidate(liveSessionId)
+          this.#attachments.invalidate(scope)
           return "gone"
         }
+        // Hermes runs another execution than the one named: this Stop
+        // changed nothing, and the caller reads how the Session stands.
+        if (isFenceRefusal(error)) {
+          this.#attachments.updateNumbers(scope, error.data)
+          return "stale"
+        }
+        if (isUnattached(error)) this.#attachments.invalidate(scope)
         throw new HermesUnavailableError()
       }
       if (error instanceof HermesRpcUncertainError) throw error
@@ -754,83 +1121,86 @@ export class HermesNativeRuntime implements HermesTurnNative {
     return "interrupted"
   }
 
-  async watchChild(
+  /**
+   * Hermes' own Stop of one prompt (`prompt.cancel`,
+   * `gateway/session_controls.py` `cancel`): a queued admission is retired,
+   * and its completion published as `cancelled`; one the drain claimed, or
+   * one running, is interrupted in the same call under the generation it runs
+   * in, so a Stop sent before the turn's first frame never names an older
+   * execution. An admission already over answers its own outcome: a Stop
+   * that changed nothing is stale.
+   */
+  async cancel(
     scope: HermesTurnScope,
-    childSessionId: string,
-    observer: (event: unknown) => void
-  ) {
-    const subscribe = this.#transport.subscribeEvents
-    if (!subscribe) throw new HermesUnavailableError()
-    const watch: { liveSessionId?: string; held?: unknown[] } = { held: [] }
-    let lastSeen = 0
-    const deliver = (event: unknown) => {
-      const seq = nativeEvent(event)?.seq
-      if (seq !== undefined) {
-        if (seq <= lastSeen) return
-        lastSeen = seq
-      }
-      observer(event)
-    }
-    // Subscribed before the watch opens, and read from its first frame once
-    // it has, so a frame between the resume's answer and the catch-up is kept.
-    const unsubscribe = subscribe.call(this.#transport, (event: unknown) => {
-      if (
-        watch.liveSessionId === undefined ||
-        nativeEventSessionId(event) !== watch.liveSessionId
-      )
-        return
-      if (watch.held) watch.held.push(event)
-      else deliver(event)
-    })
+    admissionId: string
+  ): Promise<HermesInterrupt> {
+    let receipt: unknown
     try {
-      const payload = await this.#transport.request("session.resume", {
-        session_id: childSessionId,
-        profile: scope.agentId,
-        lazy: true,
+      receipt = await this.#transport.request("prompt.cancel", {
+        admission_id: admissionId,
+        ...sessionParams(scope),
       })
-      watch.liveSessionId = isRecord(payload)
-        ? nativeId(payload.session_id, 256)
-        : undefined
-      if (!watch.liveSessionId) throw new HermesUnavailableError()
-      const { events } = await this.#since(
-        watch.liveSessionId,
-        0,
-        MAX_REPLAY_RESPONSE_BYTES
-      )
-      for (const event of events) deliver(event)
-      for (const event of watch.held ?? []) deliver(event)
-      watch.held = undefined
     } catch (error) {
-      unsubscribe()
-      if (watch.liveSessionId) this.#closeWatch(watch.liveSessionId)
+      if (error instanceof HermesRpcRejectedError) {
+        this.#logRejection("prompt.cancel", error)
+        if (isSessionGone(error)) {
+          this.#attachments.invalidate(scope)
+          return "gone"
+        }
+        if (isFenceRefusal(error)) return "stale"
+        if (isUnattached(error)) this.#attachments.invalidate(scope)
+        throw new HermesUnavailableError()
+      }
+      if (error instanceof HermesRpcUncertainError) throw error
       throwUnavailable(error)
     }
-    const liveSessionId = watch.liveSessionId
-    let stopped = false
-    return () => {
-      if (stopped) return
-      stopped = true
-      unsubscribe()
-      this.#closeWatch(liveSessionId)
+    const status = isRecord(receipt) ? receipt.status : undefined
+    const outcome = isRecord(receipt) ? receipt.outcome : undefined
+    return status === "terminal" &&
+      outcome !== "cancelled" &&
+      outcome !== "interrupted"
+      ? "stale"
+      : "interrupted"
+  }
+
+  async childTranscript(
+    scope: HermesTurnScope,
+    subagentId: string,
+    cursor?: string
+  ): Promise<HermesChildTranscriptPage> {
+    let payload: unknown
+    try {
+      // Hermes reads a child through its parent, which this socket must hold.
+      await this.#attachments.ensure(scope)
+      payload = await this.#transport.request(
+        "session.transcript",
+        {
+          subagent_id: subagentId,
+          ...(cursor === undefined ? {} : { cursor }),
+          ...sessionParams(scope),
+        },
+        { maxResponseBytes: MAX_TRANSCRIPT_RESPONSE_BYTES }
+      )
+    } catch (error) {
+      throwUnavailable(error)
+    }
+    if (!isRecord(payload) || !Array.isArray(payload.rows))
+      throw new HermesUnavailableError()
+    // A child Hermes does not find answers no rows and no cursor.
+    const next = nativeId(payload.next_cursor, MAX_TRANSCRIPT_CURSOR_LENGTH)
+    return {
+      rows: payload.rows.filter(isRecord),
+      ...(next === undefined ? {} : { cursor: next }),
     }
   }
 
-  /** A watch is Hermes' live Session alone: closing it leaves the child stored. */
-  #closeWatch(liveSessionId: string) {
-    this.#transport
-      .request("session.close", { session_id: liveSessionId })
-      .catch((err: unknown) =>
-        this.#log?.warn({ err }, "hermes.child.watch_close_failed")
-      )
-  }
-
-  async interruptChild(liveSessionId: string, subagentId: string) {
+  async interruptChild(scope: HermesTurnScope, subagentId: string) {
     try {
       // Hermes answers `found: false` for a child already gone: nothing is
       // left to stop.
       await this.#transport.request("subagent.interrupt", {
-        session_id: liveSessionId,
         subagent_id: subagentId,
+        ...sessionParams(scope),
       })
     } catch (error) {
       if (error instanceof HermesRpcRejectedError) {
@@ -842,60 +1212,65 @@ export class HermesNativeRuntime implements HermesTurnNative {
     }
   }
 
-  async redirect(liveSessionId: string, text: string) {
+  async redirect(
+    scope: HermesTurnScope,
+    text: string,
+    executionGeneration?: number
+  ): Promise<HermesRedirect> {
+    const generation = this.#generation(scope, executionGeneration)
     let payload: unknown
     try {
       payload = await this.#transport.request("session.redirect", {
-        session_id: liveSessionId,
+        execution_generation: generation,
         text,
+        ...sessionParams(scope),
       })
     } catch (error) {
       if (error instanceof HermesRpcUncertainError)
         throw new ServerTurnSteerUncertainError()
       if (error instanceof HermesRpcRejectedError) {
         this.#logRejection("session.redirect", error)
-        if (isSessionGone(error)) this.#attachments.invalidate(liveSessionId)
+        if (bindingRefused(error)) this.#attachments.invalidate(scope)
+        if (isFenceRefusal(error)) {
+          this.#attachments.updateNumbers(scope, error.data)
+          return { status: "undelivered" }
+        }
         throw new HermesUnavailableError()
       }
       throwUnavailable(error)
     }
-    // Hermes declines a correction outside a model request or tool batch, as
-    // while it compacts, and leaves the surface to queue it for the next turn.
-    // `queued` keeps the submit from interrupting the turn still running.
-    if (isRecord(payload) && payload.status === "rejected") {
-      this.#log?.warn({}, "hermes.native.redirect_rejected")
-      const outcome = await this.#submitPrompt(liveSessionId, {
-        text,
-        queued: true,
-      })
-      if (outcome.acknowledgement === "accepted") return "queued" as const
-      if (outcome.acknowledgement === "uncertain")
-        throw new ServerTurnSteerUncertainError()
+    this.#attachments.updateNumbers(scope, payload)
+    const status = isRecord(payload) ? payload.status : undefined
+    if (status === "rejected")
+      return {
+        status:
+          isRecord(payload) && payload.delivered === false
+            ? "undelivered"
+            : "rejected",
+      }
+    if (status !== "redirected" && status !== "queued")
       throw new HermesUnavailableError()
-    }
-    if (
-      !isRecord(payload) ||
-      (payload.status !== "redirected" && payload.status !== "queued") ||
-      typeof payload.text !== "string"
-    )
-      throw new HermesUnavailableError()
-    return payload.status
+    return { status }
   }
 
-  async status(liveSessionId: string): Promise<HermesNativeStatus> {
+  async status(scope: HermesTurnScope): Promise<HermesNativeStatus> {
     let payload: unknown
     try {
-      payload = await this.#transport.request("session.active_list", {})
+      // Hermes lists the Sessions of the profile a call names.
+      payload = await this.#transport.request("session.active_list", {
+        profile: scope.agentId,
+      })
     } catch (error) {
       throwUnavailable(error)
     }
     if (!isRecord(payload) || !Array.isArray(payload.sessions))
       throw new HermesUnavailableError()
     const session = payload.sessions.find(
-      (value) => isRecord(value) && trimmedText(value.id) === liveSessionId
+      (value) =>
+        isRecord(value) && trimmedText(value.id) === scope.providerSessionId
     )
-    // Hermes lists every live Session it owns. An absent row is its own state:
-    // it is never evidence that the Session is idle and submit-ready.
+    // Hermes lists every Session it runs. An absent row is its own state: it
+    // is never evidence that the Session is idle and submit-ready.
     if (!isRecord(session)) return "absent"
     const status = session.status
     if (
@@ -908,12 +1283,13 @@ export class HermesNativeRuntime implements HermesTurnNative {
     throw new HermesUnavailableError()
   }
 
-  async processes(liveSessionId: string): Promise<readonly HermesProcess[]> {
+  async processes(scope: HermesTurnScope): Promise<readonly HermesProcess[]> {
     let payload: unknown
     try {
-      payload = await this.#transport.request("process.list", {
-        session_id: liveSessionId,
-      })
+      payload = await this.#transport.request(
+        "process.list",
+        sessionParams(scope)
+      )
     } catch (error) {
       throwUnavailable(error)
     }
@@ -944,12 +1320,12 @@ export class HermesNativeRuntime implements HermesTurnNative {
     })
   }
 
-  async killProcess(liveSessionId: string, processId: string) {
+  async killProcess(scope: HermesTurnScope, processId: string) {
     let payload: unknown
     try {
       payload = await this.#transport.request("process.kill", {
-        session_id: liveSessionId,
         process_id: processId,
+        ...sessionParams(scope),
       })
     } catch (error) {
       // A process the Session no longer holds has nothing left to stop.
@@ -979,8 +1355,8 @@ export class HermesNativeRuntime implements HermesTurnNative {
   }
 
   /**
-   * Interactions own the native request stream and the retainer that keeps a
-   * Session with a pending request addressable, so a run only asks to be told
+   * Interactions own the native prompts and the retainer that keeps a
+   * Session with a pending prompt addressable, so a run only asks to be told
    * when one is raised on its Session.
    */
   subscribePendingRequests(
@@ -1006,13 +1382,13 @@ export class HermesNativeRuntime implements HermesTurnNative {
    * Classify a failure of a dispatched write. A JSON-RPC error frame is an
    * authoritative rejection with a public reason and Hermes' own words; a
    * transient refusal that outlasted its retries ran nothing, so it is an
-   * outage; a lost acknowledgement is uncertain, exactly like a reply whose
-   * admission status is unusable (`submittedOutcome`); anything else means
-   * nothing usable came back.
+   * outage; a lost acknowledgement is uncertain, exactly like a reply that
+   * names no admission (`submittedOutcome`); anything else means nothing
+   * usable came back.
    */
   #writeOutcome(
     method: string,
-    liveSessionId: string,
+    scope: HermesTurnScope,
     error: unknown
   ): HermesSubmitOutcome {
     if (error instanceof HermesRpcRejectedError) {
@@ -1020,7 +1396,7 @@ export class HermesNativeRuntime implements HermesTurnNative {
       if (isTransientRejection(error))
         throw new HermesUnavailableError({ cause: error })
       const reason = rejectionReason(error)
-      if (reason === "session-gone") this.#attachments.invalidate(liveSessionId)
+      if (reason === "session-gone") this.#attachments.invalidate(scope)
       const detail = publicDetail(error.nativeMessage)
       return {
         acknowledgement: "rejected",
@@ -1048,16 +1424,27 @@ export class HermesNativeRuntime implements HermesTurnNative {
     )
   }
 
+  /**
+   * One `session.events.since` page of the Session: the frames past
+   * `lastSequence` in `epoch`. Hermes answers a cursor it cannot continue, in
+   * another epoch, past its watermark or behind what its ring still holds,
+   * with no frame and as truncated.
+   */
   async #since(
-    liveSessionId: string,
-    lastSeen: number,
+    scope: HermesAttachmentScope,
+    lastSequence: number,
+    epoch: string | undefined,
     maxResponseBytes?: number
   ): Promise<HermesRecovery> {
     let payload: unknown
     try {
       payload = await this.#transport.request(
         "session.events.since",
-        { session_id: liveSessionId, last_seen: lastSeen },
+        {
+          last_sequence: lastSequence,
+          ...(epoch === undefined ? {} : { replay_epoch: epoch }),
+          ...sessionParams(scope),
+        },
         maxResponseBytes === undefined ? undefined : { maxResponseBytes }
       )
     } catch (error) {
@@ -1065,10 +1452,10 @@ export class HermesNativeRuntime implements HermesTurnNative {
     }
     if (!isRecord(payload) || !Array.isArray(payload.events))
       throw new HermesUnavailableError()
-    const epoch = trimmedText(payload.epoch)
-    const latestSeq = payload.latest_seq ?? payload.last_seen
+    const replayEpoch = trimmedText(payload.replay_epoch ?? payload.epoch)
+    const latestSeq = payload.latest_seq ?? payload.last_sequence
     if (
-      !epoch ||
+      !replayEpoch ||
       typeof latestSeq !== "number" ||
       !Number.isSafeInteger(latestSeq) ||
       latestSeq < 0 ||
@@ -1077,7 +1464,7 @@ export class HermesNativeRuntime implements HermesTurnNative {
     )
       throw new HermesUnavailableError()
     return {
-      epoch,
+      epoch: replayEpoch,
       lastSeen: latestSeq,
       truncated: payload.truncated === true,
       events: payload.events,

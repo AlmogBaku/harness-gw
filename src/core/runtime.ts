@@ -77,6 +77,14 @@ export type ServerTurnHandle = {
    */
   stored?: Promise<string>
   /**
+   * The attachments a rewind re-sent to the runtime from the message it
+   * replaces, which no block of the prompt carries, in the order the new
+   * message stores them: the prompt's echo shows them after its own blocks.
+   * Known when the start answers. Absent, as empty, for a turn that re-sent
+   * none.
+   */
+  resentAttachments?: readonly ServerResentAttachment[]
+  /**
    * Present when the provider's turn runs on through its waits, as a turn
    * blocked on its own question does: once it pauses on a request, `events`
    * read again continue it. An answer continues it through `start`; a wait
@@ -89,6 +97,16 @@ export type ServerTurnHandle = {
     onResumed(listener: () => void): void
   }
 }
+
+/**
+ * One attachment a rewind re-sent, named as the new message's history shows
+ * it: an image as the Artifact it replays as (`ArtifactDescriptor`'s `id`,
+ * `filename` and `mimeType`), a file by its stored name and content type
+ * (`SessionMessage.attachments`).
+ */
+export type ServerResentAttachment =
+  | { type: "image"; artifactId: string; filename: string; mimeType?: string }
+  | { type: "file"; name: string; contentType?: string }
 
 export type RecoveryRequest = {
   sessionId: string

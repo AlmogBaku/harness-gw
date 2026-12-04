@@ -482,16 +482,19 @@ const ROWS: Row[] = [
     stage: "joined",
     async meet(t) {
       t.test.faults.failOnce("runtimeInfo", unavailable())
-      const refused = client({ name: "aos-browser" }).connect(t.test.agentApp())
-      await expect(
-        refused.agent.request(methods.agent.initialize, {
-          protocolVersion: ACP_PROTOCOL_VERSION,
-          info: { name: "aos-browser", version: "1" },
-        })
-      ).rejects.toMatchObject({
-        code: HGW_JSONRPC_ERRORS.temporarilyUnavailable,
+      const reached = client({ name: "aos-browser" }).connect(t.test.agentApp())
+      // The operator listener has no ACP authentication, so the handshake
+      // answers whatever state the runtime is in, without the title it could
+      // not read; REST reports the runtime's state.
+      const answered = await reached.agent.request(methods.agent.initialize, {
+        protocolVersion: ACP_PROTOCOL_VERSION,
+        info: { name: "aos-browser", version: "1" },
       })
-      t.browsers.push(refused)
+      expect(answered.info).toEqual({
+        name: "harness-gw",
+        version: expect.any(String),
+      })
+      t.browsers.push(reached)
     },
     bound: 0,
     async recovered(t) {

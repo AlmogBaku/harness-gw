@@ -8,7 +8,7 @@ import {
   HermesUnavailableError,
   type HermesRpcTransport,
 } from "./gateway"
-import { isRecord } from "./native"
+import { isRecord, sessionParams } from "./native"
 
 const MAX_CATALOG_RESPONSE_BYTES = 2_097_152
 const MAX_COMMAND_RESPONSE_BYTES = 1_048_576
@@ -28,6 +28,13 @@ const ADVANCED_SURFACE = "advanced"
  * but is not listed.
  */
 const LISTED_ALIASES: readonly string[] = ["compact"]
+
+/**
+ * The registry commands AOS runs itself, through the canonical verbs Hermes'
+ * own clients run them by (`website/docs/developer-guide/
+ * gateway-command-parity.md`): `slash.exec` refuses every one of them.
+ */
+export const OWN_COMMANDS: ReadonlySet<string> = new Set(["branch", "compress"])
 
 /** Where AOS takes a native command: listed, typed only, or not at all. */
 type SlashDisposition = "offered" | "hidden" | "dropped"
@@ -84,8 +91,12 @@ function tuiCommands(categories: unknown): ReadonlySet<string> {
  * Where AOS takes the command `name`, by Hermes' own `desktop` disposition: a
  * command whose surface is elsewhere (`terminal`, `messaging`, `settings`,
  * `composer-voice`) or that the TUI adds of its own is dropped; a `hidden` one
- * runs when typed but is not listed. An `advanced` command, and a name the
- * catalog says nothing about, such as a skill, is offered.
+ * runs when typed but is not listed. A registry command the gateway's
+ * `slash.exec` refuses (`slash_exec: false`, `tui_gateway/command_discovery.py`
+ * `_catalog_registry`, from `gateway/session_commands.py` `command_verdict`) is
+ * dropped too, unless AOS runs it itself: a client offers one only then. An
+ * `advanced` command, and a name the catalog says nothing about, such as a
+ * skill, is offered.
  */
 function disposition(catalog: NativeCatalog, name: string): SlashDisposition {
   const key = `/${name}`
@@ -93,11 +104,29 @@ function disposition(catalog: NativeCatalog, name: string): SlashDisposition {
   const entry = Object.hasOwn(catalog.commands, key)
     ? catalog.commands[key]
     : undefined
+  if (
+    isRecord(entry) &&
+    entry.slash_exec === false &&
+    !OWN_COMMANDS.has(canonicalName(catalog, name))
+  )
+    return "dropped"
   const desktop = isRecord(entry) ? entry.desktop : undefined
   if (desktop === "hidden") return "hidden"
   return typeof desktop === "string" && desktop !== ADVANCED_SURFACE
     ? "dropped"
     : "offered"
+}
+
+/** The registry name an alias runs, or `name` itself. */
+function canonicalName(catalog: NativeCatalog, name: string) {
+  const key = `/${name}`.toLowerCase()
+  const target =
+    catalog.canon && Object.hasOwn(catalog.canon, key)
+      ? catalog.canon[key]
+      : undefined
+  return typeof target === "string"
+    ? target.replace(/^\//u, "").toLowerCase()
+    : name.toLowerCase()
 }
 
 /** The listed aliases AOS takes, by the name of the command each one runs. */
@@ -231,7 +260,7 @@ export type HermesSlashExecution =
  */
 export async function executeSlashCommand(
   transport: HermesRpcTransport,
-  liveSessionId: string,
+  session: { agentId: string; providerSessionId: string },
   name: string,
   args: string,
   signal?: AbortSignal,
@@ -245,7 +274,7 @@ export async function executeSlashCommand(
       "slash.exec",
       {
         command: `${name}${args ? ` ${args}` : ""}`,
-        session_id: liveSessionId,
+        ...sessionParams(session),
       },
       options
     )
@@ -257,7 +286,7 @@ export async function executeSlashCommand(
       throw error
     result = await transport.request(
       "command.dispatch",
-      { session_id: liveSessionId, name, arg: args },
+      { name, arg: args, ...sessionParams(session) },
       options
     )
   }
@@ -270,7 +299,7 @@ export async function executeSlashCommand(
     if (!target) throw new HermesUnavailableError()
     return executeSlashCommand(
       transport,
-      liveSessionId,
+      session,
       target[1]!,
       [target[2], args].filter(Boolean).join(" "),
       signal,

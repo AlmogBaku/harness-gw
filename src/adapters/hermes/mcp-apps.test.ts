@@ -18,7 +18,11 @@ import {
   fakeHermesGateway,
   PROJECT_FOLDER,
 } from "./test-utils/fake-hermes"
-import { rpcRouter, type RpcHandler } from "./test-utils/rpc-router"
+import {
+  gatewayRefusal,
+  rpcRouter,
+  type RpcHandler,
+} from "./test-utils/rpc-router"
 
 const HANDLER_JSON = JSON.stringify({
   result: "demo opened: first-card",
@@ -203,22 +207,22 @@ const OLDER: Record<string, RpcHandler> = Object.fromEntries(
 
 /**
  * Hermes' MCP Apps over a fake socket answering `answers`, its Session bound
- * live as `live` names it, `live-1` by default, or `bound` already; the
- * gateway's own client reaches the weather server over HTTP and serves a view
- * of its own, unless `oauth` has the server sign in, which the gateway cannot.
- * The Session's raw rows are `pages`, newest page first, as the adapter pages
+ * to this socket as `attached` says, bound by default; the gateway's own
+ * client reaches the weather server over HTTP and serves a view of its own,
+ * unless `oauth` has the server sign in, which the gateway cannot. The
+ * Session's raw rows are `pages`, newest page first, as the adapter pages
  * back through them.
  */
 function hermesApps(
   answers: Record<string, RpcHandler>,
   {
-    live = async () => "live-1",
-    bound = () => "live-1",
+    attach = async () => undefined,
+    attached = () => true,
     oauth = false,
     pages = [ROWS],
   }: {
-    live?: () => Promise<string>
-    bound?: () => string | undefined
+    attach?: () => Promise<void>
+    attached?: () => boolean
     oauth?: boolean
     pages?: readonly (readonly unknown[])[]
   } = {}
@@ -263,7 +267,7 @@ function hermesApps(
     },
     client,
     logger: logs.logger,
-    host: { transport: router, live, bound, invalidate },
+    host: { transport: router, attach, attached, invalidate },
   })
   /** The params of every `method` Hermes received. */
   const asked = (method: string) =>
@@ -282,7 +286,11 @@ describe("the Hermes MCP App host", () => {
       toolInput: { city: "Paris" },
       toolResult: { content: [{ type: "text", text: "Sunny" }] },
     })
-    const call = { session_id: "live-1", tool_call_id: "call-1" }
+    const call = {
+      session_id: "stored-1",
+      profile: "researcher",
+      tool_call_id: "call-1",
+    }
     expect(asked("mcp.app.view")).toEqual([call])
     expect(asked("mcp.app.read_resource")).toEqual([{ ...call, uri: VIEW_URI }])
     expect(client.appResource).not.toHaveBeenCalled()
@@ -325,7 +333,7 @@ describe("the Hermes MCP App host", () => {
 
     await expect(mcpApps.describe(scope, completed)).resolves.toBe(true)
     expect(asked("mcp.app.view")).toEqual([
-      { session_id: "live-1", tool_call_id: "call-1" },
+      { session_id: "stored-1", profile: "researcher", tool_call_id: "call-1" },
     ])
   })
 
@@ -348,29 +356,29 @@ describe("the Hermes MCP App host", () => {
   })
 
   it("asks no Hermes about a Session nobody holds live, and never binds it", async () => {
-    const live = vi.fn(async () => "live-1")
+    const attach = vi.fn(async () => undefined)
     const { mcpApps, asked } = hermesApps(HOSTING, {
-      live,
-      bound: () => undefined,
+      attach,
+      attached: () => false,
     })
 
     // The gateway's own answer: its weather server's tool declares a view.
     await expect(mcpApps.describe(scope, completed)).resolves.toBe(true)
     expect(asked("mcp.app.view")).toEqual([])
-    expect(live).not.toHaveBeenCalled()
+    expect(attach).not.toHaveBeenCalled()
   })
 
-  it("lets go of a live Session Hermes no longer holds, and answers as the gateway", async () => {
+  it("lets go of a binding Hermes no longer honours, and answers as the gateway", async () => {
     const { mcpApps, logs, invalidate } = hermesApps({
       ...HOSTING,
       "mcp.app.view": async () => {
-        throw new HermesRpcRejectedError(4001, "session not found")
+        throw gatewayRefusal("permission_denied")
       },
     })
 
     // The gateway's own answer: its weather server's tool declares a view.
     await expect(mcpApps.describe(scope, completed)).resolves.toBe(true)
-    expect(invalidate).toHaveBeenCalledWith("live-1")
+    expect(invalidate).toHaveBeenCalledWith(scope)
     expect(logs.records().filter(({ level }) => level === "warn")).toEqual([])
   })
 
@@ -475,7 +483,8 @@ describe("the Hermes MCP App host", () => {
       mcpApps.callTool(scope, "call-1", "delete_station", {})
     ).rejects.toBeInstanceOf(McpAppRefusedError)
     expect(asked("mcp.app.call_tool")[0]).toEqual({
-      session_id: "live-1",
+      session_id: "stored-1",
+      profile: "researcher",
       tool_call_id: "call-1",
       name: "refresh",
       arguments: { city: "Oslo" },
@@ -492,7 +501,8 @@ describe("the Hermes MCP App host", () => {
 
     expect(asked("mcp.app.update_model_context")).toEqual([
       {
-        session_id: "live-1",
+        session_id: "stored-1",
+        profile: "researcher",
         tool_call_id: "call-1",
         content: [{ type: "text", text: "Paris is selected" }],
         structured_content: { city: "Paris" },
@@ -500,28 +510,28 @@ describe("the Hermes MCP App host", () => {
     ])
   })
 
-  it("binds a Session Hermes no longer holds live again, and asks once more", async () => {
-    let gone = true
+  it("binds a Session whose binding Hermes refused again, and asks once more", async () => {
+    let refused = true
+    const attach = vi.fn(async () => undefined)
     const { mcpApps, asked, invalidate } = hermesApps(
       {
         ...HOSTING,
         "mcp.app.update_model_context": async () => {
-          if (!gone) return {}
-          gone = false
-          throw new HermesRpcRejectedError(4001, "session not found")
+          if (!refused) return {}
+          refused = false
+          throw gatewayRefusal("permission_denied")
         },
       },
-      { live: async () => (gone ? "live-1" : "live-2") }
+      { attach }
     )
 
     await mcpApps.updateModelContext!(scope, "call-1", {
       structuredContent: {},
     })
 
-    expect(invalidate).toHaveBeenCalledWith("live-1")
-    expect(
-      asked("mcp.app.update_model_context").map(({ session_id }) => session_id)
-    ).toEqual(["live-1", "live-2"])
+    expect(invalidate).toHaveBeenCalledWith(scope)
+    expect(attach).toHaveBeenCalledTimes(2)
+    expect(asked("mcp.app.update_model_context")).toHaveLength(2)
   })
 
   it("hosts the views of a Hermes without a host itself, asking once per connection", async () => {

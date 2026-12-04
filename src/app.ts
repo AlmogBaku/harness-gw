@@ -38,10 +38,15 @@ const FAILURE_RESPONSES: Readonly<
 
 /**
  * What liveness reports, read afresh on every request: each native link's
- * state, and the gauges a leak would show in.
+ * state, with the kind of failure that holds a lost one where its runtime
+ * knows it, and the gauges a leak would show in.
  */
 export type HealthReading = {
-  links: readonly { name: string; state: LinkState }[]
+  links: readonly {
+    name: string
+    state: LinkState
+    failure?: PublicFailure["kind"]
+  }[]
   gauges: { sockets: number; memberships: number } & ReturnType<
     SessionCoordinator["gauges"]
   >

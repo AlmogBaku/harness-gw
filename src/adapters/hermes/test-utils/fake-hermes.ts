@@ -6,11 +6,38 @@
  * real `HermesGateway` through `fakeHermesGateway`, so the gateway's own dial,
  * heal and refusal handling is what the contracts prove.
  *
- * It copies Hermes v2026.9.24 (`f97608f178d1`), its `tui_gateway` socket and
- * dashboard API, with `close_on_disconnect: false` Sessions under one profile.
- * As the release does, it stores a prompt's row at `prompt.submit` and answers
- * with its `user_row_id`, streams `message.start` with no payload, and closes a
- * turn with the `persisted_turn` receipt of the rows it stored.
+ * It copies Hermes' gateway (v0.23.6, the session authority that serves
+ * `/api/ws` in place of the standalone dashboard) where the adapter already
+ * speaks it: the ready frame naming the session authority, `session.create`
+ * and `session.resume` answered with the stored id and the numbers a write is
+ * fenced on, `session.detach`, `prompt.submit` answered with the admission it
+ * queued (no row), each turn's frames stamped with that admission and its
+ * execution generation, `session.mutate` fenced on revision and generation
+ * (`edit_policy`, `rewind`, `branch`, `model`, `reasoning`), Stop and steer
+ * fenced on the generation, `session.events.since` from a sequence in an
+ * epoch, and the dashboard API's fenced delete. The Session is stored, and
+ * so listed and read, from its create, its row carrying what a real one does:
+ * its message count, title, `source` and `created_source`, flags, times and
+ * first prompt's preview. A turn closes with the
+ * `persisted_turn` receipt of the rows it stored, then the idle `session.info`
+ * naming the revision the turn moved. A question is a prompt on the
+ * Session's stream (`clarify.request`), listed in every resume's `prompts`,
+ * answered with `clarify.respond` on its execution generation and ended with
+ * `clarify.settled`; the prompts it holds back (`sudo`, `secret`, `vault.*`)
+ * are still server→client requests. A delegated child is reported on its
+ * parent's stream as `subagent.*` frames, stamped with the execution while
+ * its parent's turn runs and with nothing once that turn ended, and its own
+ * rows are read with `session.transcript` from a cursor, through its parent.
+ * One profile holds the one Session. It is found by its title
+ * (`session.list` with `title`) in the row shape the gateway lists, whose
+ * `source` says which surface owns it; a title a messaging platform holds is
+ * refused as not found, unless the platform took the Session over from a
+ * local surface. A titled create answers the
+ * Session that title already names. A hidden send (`display_kind: "hidden"`,
+ * an invitation's setup) is stored hidden and runs a turn of its own once
+ * Hermes answered it: by default the Agent replies, and `setupTurn` makes the
+ * next one fail, be cut short, hang until it is stopped, or ask the guest
+ * first.
  *
  * Usage:
  *
@@ -25,21 +52,133 @@ import type { CallerError } from "../../../core/failures"
 import * as ids from "../../../core/ids"
 import { HermesGateway, HermesRpcRejectedError } from "../gateway"
 import { HermesHttpError } from "../http"
+import { firstTurnEnvelope } from "../guest-setup"
+import { hermesAdmissionMessageId, hermesCompactionId } from "../history"
 import { FakeSocket } from "./fake-socket"
 import { assistantText, userRow } from "./history-rows"
 import { nativeTurn, type NativeFrame } from "./native-events"
 
-const PROFILE = "researcher"
-const PROFILE_HOME = `/home/hermes/.hermes/profiles/${PROFILE}`
+/** The profile the socket is opened for: its launch profile. */
+const LAUNCH_PROFILE = "researcher"
+/** A profile's home, never where its Sessions run. */
+const profileHome = (name: string) => `/home/hermes/.hermes/profiles/${name}`
 /** Where the profile's Sessions run: its `terminal.cwd`. */
 export const PROJECT_FOLDER = "/srv/research"
+/** Hermes' gateway addresses a Session by its stored id alone. */
 const STORED_ID = "stored-1"
-const LIVE_ID = "live-1"
-const EPOCH = "e1"
-const AUTH_CLOSE_CODE = 4401
+const FIRST_EPOCH = "e1"
+/** The sources `session.create` takes (`invalid_params` for any other). */
+const CREATE_SOURCES = new Set(["acp", "cli", "gui", "oneshot", "tool", "tui"])
+/** Keys `session.create` refuses by name: the dashboard's seed among them. */
+const REFUSED_CREATE_KEYS = ["close_on_disconnect", "platform", "messages"]
+/**
+ * What Hermes stores as the reply of a turn that ended with none of its own
+ * (`agent/turn_failure_copy.py`), tagged `failed_turn`.
+ */
+const FAILED_TURN_NOTICE =
+  "Your request was not processed. Send it again if you still want me to carry it out."
+
+/**
+ * How an invitation's setup turn runs: the Agent replies; the provider fails
+ * it; another viewer cuts it short; it hangs until a Stop; or it asks the
+ * guest a question, or for an approval, before it replies.
+ */
+export type FakeSetupTurn =
+  | "replies"
+  | "fails"
+  | "cut-short"
+  | "hangs"
+  | "asks"
+  | "approves"
+/** The gateway's refusal of a call's params, naming the fields it refused. */
+function invalidParams(fields: readonly string[]) {
+  return {
+    error: {
+      code: 4001,
+      message: "invalid_params",
+      data: { reason: "invalid_params", fields },
+    },
+  }
+}
 const LOST_CLOSE_CODE = 1006
-/** Hermes answers a resume of a Session it holds no record of with this. */
-const SESSION_NOT_FOUND = { code: 4007, message: "session not found" }
+/** The gateway's refusal of a call for `reason`, with what it names beside. */
+function refusal(reason: string, data: Record<string, unknown> = {}) {
+  return {
+    error: { code: 4001, message: reason, data: { reason, ...data } },
+  }
+}
+/** Hermes answers a call naming a Session it holds no record of with this. */
+const SESSION_NOT_FOUND = refusal("not_found").error
+/** The keys `prompt.submit` takes; any other is refused by name. */
+const SUBMIT_KEYS = new Set([
+  "session_id",
+  "profile",
+  "text",
+  "submission_id",
+  "attachments",
+  "display_kind",
+])
+/**
+ * The writes this fake's `session.mutate` takes, and whether each moves the
+ * execution generation too (`expected_generation` is required for them all).
+ */
+const MUTATIONS = new Map([
+  ["edit_policy", true],
+  ["rewind", true],
+  ["branch", false],
+  ["model", true],
+  ["reasoning", true],
+  ["compress", true],
+])
+/**
+ * The registry commands this fake's gateway lists, each with whether its
+ * `slash.exec` runs it (`tui_gateway/command_discovery.py` `_catalog_registry`):
+ * a client offers one it refuses only if it runs the command itself.
+ */
+const COMMAND_CATALOG: {
+  pairs: string[][]
+  canon: Record<string, string>
+  commands: Record<string, { slash_exec: boolean }>
+} = {
+  pairs: [
+    ["/branch", "Branch the current session"],
+    ["/compress", "Compress context"],
+    ["/retry", "Retry the last message"],
+    ["/status", "Show session status"],
+  ],
+  canon: {
+    "/branch": "/branch",
+    "/fork": "/branch",
+    "/compress": "/compress",
+    "/compact": "/compress",
+    "/retry": "/retry",
+    "/status": "/status",
+  },
+  commands: {
+    "/branch": { slash_exec: false },
+    "/fork": { slash_exec: false },
+    "/compress": { slash_exec: false },
+    "/compact": { slash_exec: false },
+    "/retry": { slash_exec: false },
+    "/status": { slash_exec: true },
+  },
+}
+/** The context a turn of this fake measures, as `session.usage` carries it. */
+const MEASURED_USAGE = {
+  model: "contract-model",
+  context_used: 1_200,
+  context_max: 200_000,
+  context_percent: 1,
+  context_source: "provider_usage",
+  context_estimated: false,
+}
+/** What a breakdown counts of a Session that built a prompt. */
+const CONTEXT_CATEGORIES = [
+  { id: "system_prompt", tokens: 1_682 },
+  { id: "tool_definitions", tokens: 6_131 },
+  { id: "conversation", tokens: 9_453 },
+]
+const CONTEXT_ESTIMATE = 17_266
 const NATIVE_FAILURE = { code: -32000, message: "contract native failure" }
 const NATIVE_FAILURE_STATUS = 500
 /** Frames that keep a socket alive rather than asking Hermes anything. */
@@ -48,7 +187,9 @@ const TRANSPORT_METHODS = new Set(["client.capabilities", "gateway.ping"])
 const REDIRECT_SCAFFOLD = "[Context from the interrupted assistant response]"
 
 type Fault = "none" | "native" | "refused" | "down"
-type Reply = { result: unknown } | { error: { code: number; message: string } }
+type Reply =
+  | { result: unknown }
+  | { error: { code: number; message: string; data?: unknown } }
 
 /**
  * A stored Session besides the one the fake runs: a fork Hermes branched, or
@@ -63,11 +204,88 @@ type OtherSession = {
    * (`tools/delegate_tool.py` builds the child with `platform="subagent"`).
    */
   source: string
-  /** The live Session a resume or a branch bound it to. */
-  liveId?: string
+  /** The viewer a branch attached the forking socket to it as. */
+  subscription?: string
+  /** A delegated child's handle on its parent, and whether it still runs. */
+  subagent?: { id: string; running: boolean }
 }
 
-/** The fields `session.branch` copies of a row (`_BRANCH_COPY_FIELDS`). */
+/** The params `session.transcript` takes (`TRANSCRIPT_FIELDS`). */
+const TRANSCRIPT_KEYS = new Set([
+  "session_id",
+  "profile",
+  "subagent_id",
+  "cursor",
+  "limit",
+  "order",
+  "inline_images",
+])
+
+/**
+ * `session_history._history_to_messages`: the rows a transcript shows. A
+ * message keeps its text, time and row id; a tool row is the call it
+ * answers, named and with its arguments from that call, and no result; an
+ * assistant row with nothing to show (a call alone) is left out.
+ */
+function transcriptRows(rows: readonly Record<string, unknown>[]) {
+  const calls = new Map<string, { name: string; args: unknown }>()
+  return rows.flatMap((row): Record<string, unknown>[] => {
+    for (const call of (row.tool_calls ?? []) as Record<string, unknown>[]) {
+      const fn = call.function as { name: string; arguments: string }
+      calls.set(String(call.id), {
+        name: fn.name,
+        args: JSON.parse(fn.arguments),
+      })
+    }
+    if (row.role === "tool") {
+      const call = calls.get(String(row.tool_call_id))
+      return [
+        {
+          role: "tool",
+          name: call?.name ?? row.tool_name,
+          context: JSON.stringify(call?.args ?? {}).slice(0, 80),
+          tool_call_id: row.tool_call_id,
+          timestamp: row.timestamp,
+          args: call?.args ?? {},
+          row_kind: "message",
+        },
+      ]
+    }
+    if (typeof row.content !== "string" || !row.content.trim()) return []
+    return [
+      {
+        role: row.role,
+        text: row.content,
+        timestamp: row.timestamp,
+        row_id: row.id,
+        row_kind: "message",
+      },
+    ]
+  })
+}
+
+/**
+ * A transcript cursor: opaque to a reader, and here the child it reads and
+ * how many of its rows the reader holds.
+ */
+const transcriptCursor = {
+  mint: (childId: string, held: number) =>
+    btoa(JSON.stringify(["t4", childId, held])),
+  read(cursor: unknown): { childId: string; held: number } | undefined {
+    try {
+      const [tag, childId, held] = JSON.parse(atob(String(cursor))) as unknown[]
+      return tag === "t4" &&
+        typeof childId === "string" &&
+        Number.isSafeInteger(held)
+        ? { childId, held: held as number }
+        : undefined
+    } catch {
+      return undefined
+    }
+  },
+}
+
+/** The fields a branch copies of a row (`_BRANCH_COPY_FIELDS`). */
 const BRANCH_COPY_FIELDS = ["reasoning", "display_kind", "timestamp"] as const
 
 /**
@@ -160,22 +378,93 @@ export function fakeHermesGateway(hermes: FakeHermes, log: Logger) {
 export type FakeHermes = ReturnType<typeof fakeHermes>
 
 /**
- * `stored: false` starts Hermes with no stored Session, so its one Session is
- * a draft `session.create` hands out; by default it is already stored.
+ * `stored: false` starts Hermes with no Session, so its one Session is the one
+ * `session.create` makes; by default it is already stored. `profile` is the
+ * profile the Session belongs to, the socket's launch profile by default: a
+ * Session of another one is reached only by a call naming its profile, as the
+ * gateway routes a frame to a profile's authority by `profile` alone.
  */
-export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
-  const turn = nativeTurn(LIVE_ID)
+export function fakeHermes({
+  stored = true,
+  profile: PROFILE = LAUNCH_PROFILE,
+}: { stored?: boolean; profile?: string } = {}) {
+  const turn = nativeTurn(STORED_ID)
   const frames: NativeFrame[] = []
   const sockets: HermesFakeSocket[] = []
   let fault: Fault = "none"
   let deleted = false
+  /** Whether Hermes holds the Session: stored, or made by `session.create`. */
+  let created = stored
+  /** When the Session's row was stored: at its create, in epoch seconds. */
+  let startedAt = Date.now() / 1000
+  /** The fence a Session write presents, and the edit policy it last set. */
+  let revision = 0
+  let generation = 0
+  let editPolicy = "ask"
+  /** The Session's model and reasoning effort, as its writes set them. */
+  let model = "contract-model"
+  let effort = ""
+  /** How many prompts Hermes admitted, each its own admission. */
+  let admissions = 0
+  /** How many images the Session staged, each its own upload file. */
+  let uploads = 0
   /**
-   * Whether the Session has its `sessions` row: a created draft has none until
-   * its first prompt stores one (`tui_gateway/methods_session.py:394`).
+   * The stamp Hermes puts on every frame of the execution it runs now: its
+   * admission and generation (`event_stream.execution`).
    */
-  let saved = stored
+  let execution:
+    | { admission_id: string; execution_generation: number }
+    | undefined
   /** The stored Session's title, which `session.list` finds it by. */
   let title = "Contract Session"
+  /** The surface that owns the Session, which its listed row names. */
+  let source = "acp"
+  /**
+   * A messaging platform owns the title: Hermes refuses its lookup as not
+   * found unless the platform took the Session over from a local surface
+   * (`handed_off_ref`, `gateway/session_local_title.py`).
+   */
+  let titleRefused = false
+  /** A write lands on the Session right after its next row read. */
+  let writeAfterRead: Record<string, unknown> | undefined
+  /** How the next hidden send's turn runs. */
+  let setupTurn: FakeSetupTurn = "replies"
+  /** The next hidden send's turn waits for its run to be let go. */
+  let setupHeld: ((run: () => void) => void) | undefined
+  /** The next hidden send's turn streams before Hermes answers the send. */
+  let setupFirst = false
+  /** The prompt the running turn was admitted for. */
+  let runningPrompt:
+    | {
+        text: string
+        hidden: boolean
+        automation?: { input: string; displayKind: string }
+      }
+    | undefined
+  /** The admission Hermes holds queued, not claimed by its drain yet. */
+  let queued: string | undefined
+  /**
+   * The turn Hermes' process died in, recovered as an `unknown` admission
+   * until a client acknowledges it: its queue is paused behind it.
+   */
+  /** How many turns completed, and whether an agent of Hermes holds the Session. */
+  let turnsRun = 0
+  let agentResident = false
+  /** The replay epoch Hermes' process streams in; a restart starts another. */
+  let epoch = FIRST_EPOCH
+  let lostTurn:
+    | { admission_id: string; execution_generation: number }
+    | undefined
+  /** Hermes refuses to acknowledge the lost turn. */
+  let lostRefused = false
+  /** How many times a lost turn was acknowledged. */
+  let resolvedLost = 0
+  /** Every `session.create` Hermes received, as its params. */
+  const creates: Record<string, unknown>[] = []
+  /** The next titled create loses its title to another opener. */
+  let titleTaken = false
+  /** Every `clarify.respond` and `approval.respond` Hermes received. */
+  const responses: { method: string; params: Record<string, unknown> }[] = []
   /**
    * `display.tool_progress` is not "off": Hermes streams an ordinary tool
    * call only then (`tui_gateway/tool_progress.py:253` and `:319`), and its
@@ -192,14 +481,14 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
   /** How many compactions the running turn ran. */
   let compactions = 0
   let inflight: Record<string, unknown> | undefined
+  /** The prompt the running turn waits on, as `PendingControls` holds it. */
+  let waiting:
+    | { prompt: Record<string, unknown>; settle: () => void }
+    | undefined
+  let nextPrompt = 1
   /** The server request the running turn blocks on, as `server_requests` holds it. */
   let open:
-    | {
-        id: string
-        method: string
-        params: Record<string, unknown>
-        settle: () => void
-      }
+    | { id: string; method: string; params: Record<string, unknown> }
     | undefined
   let nextRequest = 1
   /** The Session waits on a request no socket can be sent any more. */
@@ -209,25 +498,38 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
   const folders = new Map<string, Readonly<Record<string, string>> | number>()
   /** The files a download serves the Session, by path. */
   const files = new Map<string, string>()
+  /** Each image Hermes holds, staged or committed, as the data URL it came as. */
+  const stagedImages = new Map<string, string>()
+  let commits = 0
   /** The profile's configured MCP servers, by name. */
   const mcpServers: string[] = []
   /** Every dashboard request, as Hermes received it. */
   const httpRequests: { url: URL; headers: Headers }[] = []
+  /** Every Session the dashboard's fenced delete removed. */
+  const deletions: string[] = []
 
   /** The stored Sessions besides the one this fake runs, by stored id. */
   const others = new Map<string, OtherSession>()
   let nextOther = 1
-  /** Every `session.branch` Hermes received, as its params. */
+  /** Every `branch` write Hermes received, as its params. */
   const branches: Record<string, unknown>[] = []
-  /** Every live Session `session.close` tore down. */
-  const closed: string[] = []
   /** Every socket method Hermes received, in order. */
   const received: string[] = []
-  /** Every truncation a submit asked for. */
-  const truncations: Record<string, unknown>[] = []
-  /** The child Sessions waiting for a watch, each told its live id once open. */
-  const watchers = new Map<string, (liveId: string) => void>()
+  /** Every socket request Hermes received, in order, as its method and params. */
+  const requests: { method: string; params: Record<string, unknown> }[] = []
+  /** Every `rewind` write Hermes received, as its params. */
+  const rewinds: Record<string, unknown>[] = []
+  /** Every `prompt.submit` Hermes admitted, as its params. */
+  const submissions: Record<string, unknown>[] = []
+  /** Every `session.transcript` read Hermes received, as its params. */
+  const transcriptReads: Record<string, unknown>[] = []
   let nextChild = 1
+  /**
+   * The time the last child row was written at: rows written at once are a
+   * microsecond apart, which is what tells them apart on a page read again
+   * (`append_messages`, `persistence/sqlite/conversation/_store/messages.py`).
+   */
+  let childWrittenAt = 0
   /**
    * The background processes the Session owns in Hermes' process registry,
    * by process id: running until a test ends one, or a kill does.
@@ -239,48 +541,312 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
   let nextProcess = 1
 
   const socket = () => sockets.at(-1)
-  /** Each live Session numbers its own frames (`event_replay._stamp_event`). */
-  const latestSeq = (liveId = LIVE_ID) =>
+  /** Each Session numbers its own frames (`event_replay._stamp_event`). */
+  const latestSeq = (liveId = STORED_ID) =>
     frames.findLast(({ session_id }) => session_id === liveId)?.seq ?? 0
+  /** The viewer each socket holds of the Session, minted per socket. */
+  const subscription = () => `sub-${sockets.length}`
+  /**
+   * The gateway's answer to a create or resume of the Session: the stored id
+   * it is addressed by, and the numbers a write is fenced and replayed on.
+   */
+  const attached = () => ({
+    session_id: STORED_ID,
+    stored_session_id: STORED_ID,
+    messages: [],
+    messages_omitted: true,
+    message_count: rows.length,
+    running,
+    revision,
+    execution_generation: generation,
+    subscription_id: subscription(),
+    last_sequence: latestSeq(),
+    replay_epoch: epoch,
+    pending: pendingAdmissions(),
+    prompts: waiting ? [waiting.prompt] : [],
+    ...(inflight ? { inflight } : {}),
+    open_requests: openRequests(),
+    // The surface that owns the Session, and its stored title, ride its info
+    // (`gateway/session_local.py` `_classic_cli_fields`).
+    info: {
+      model,
+      reasoning_effort: effort,
+      profile_name: PROFILE,
+      source,
+      edit_approval_policy: editPolicy,
+      title,
+    },
+  })
+  /**
+   * The admission the running turn runs, as a resume lists it pending, with
+   * the text it was sent with (`gateway/session_contract.py`).
+   */
+  const pendingAdmissions = () => [
+    ...(lostTurn
+      ? [
+          {
+            ...lostTurn,
+            status: "unknown",
+            outcome: null,
+            sequence: admissions,
+          },
+        ]
+      : []),
+    ...runningAdmissions(),
+  ]
+  const runningAdmissions = () =>
+    running && runningPrompt && (execution || queued)
+      ? [
+          {
+            ...(execution ?? {
+              admission_id: queued,
+              execution_generation: null,
+            }),
+            sequence: admissions,
+            status: execution ? "started" : "queued",
+            outcome: null,
+            text: runningPrompt.text,
+            display_kind: runningPrompt.hidden ? "hidden" : null,
+            // `PendingAdmission`: the input the admission was made under, and
+            // whether Hermes admitted it on its own.
+            ...(runningPrompt.automation
+              ? { input_id: runningPrompt.automation.input, automation: true }
+              : { automation: false }),
+          },
+        ]
+      : []
   /** `_open_requests`: what a resume or a replay re-delivers. */
   const openRequests = () =>
     open ? [{ id: open.id, method: open.method, params: open.params }] : []
 
-  /**
-   * One blocking server→client request of the running turn, as `_ask` and
-   * `_clarify_block` send it; settles once Hermes stops waiting on it.
-   */
-  function request(
-    method: string,
-    fields: Record<string, unknown>,
-    settle: () => void = () => {}
-  ) {
+  /** One blocking server→client request of the running turn, as `_ask` sends it. */
+  function request(method: string, fields: Record<string, unknown>) {
     startStreaming()
     const id = `srq-${String(nextRequest++).padStart(12, "0")}`
-    const params = { session_id: LIVE_ID, ...fields }
-    open = { id, method, params, settle }
+    const params = { session_id: STORED_ID, ...fields }
+    open = { id, method, params }
     socket()?.deliver({ id, method, params })
   }
 
-  /** `server_requests.cancel`: the open request ends with a `request.cancel`. */
-  function cancelOpen(reason: string) {
-    if (!open) return
-    const { id, method, settle } = open
-    open = undefined
-    emit(turn.frame("request.cancel", { id, method, reason }))
+  /**
+   * The open prompt ends, whoever answered it or however it timed out: its
+   * settle is published to every viewer (`PendingControls.snapshot`).
+   */
+  function settlePrompt() {
+    if (!waiting) return
+    const { prompt, settle } = waiting
+    waiting = undefined
+    emit(
+      turn.frame(`${String(prompt.kind)}.settled`, {
+        prompt_id: prompt.prompt_id,
+        execution_generation: prompt.execution_generation,
+      })
+    )
     settle()
   }
 
+  /**
+   * A Stop ends what the turn waits on: its prompt settles, and the open
+   * request ends with a `request.cancel` (`server_requests.cancel`).
+   */
+  function cancelOpen(reason: string) {
+    settlePrompt()
+    if (!open) return
+    const { id, method } = open
+    open = undefined
+    emit(turn.frame("request.cancel", { id, method, reason }))
+  }
+
+  /**
+   * `clarify.respond` and `approval.respond`, as the session authority takes
+   * them: an attached viewer's answer to the prompt the execution it names
+   * waits on, and nothing else (`gateway/session_controls.py`).
+   */
+  function respond(kind: string, params: Record<string, unknown>): Reply {
+    responses.push({ method: `${kind}.respond`, params })
+    const field = kind === "clarify" ? "answer" : "choice"
+    // The dispatcher drops `profile` once it routed the call, before this
+    // verb's closed contract is checked (`_PROFILE_IMPLICIT`).
+    const keys = [
+      "session_id",
+      "profile",
+      "execution_generation",
+      "prompt_id",
+      field,
+    ]
+    const unknown = Object.keys(params).filter((key) => !keys.includes(key))
+    if (unknown.length > 0 || typeof params[field] !== "string")
+      return invalidParams(unknown)
+    if (params.session_id !== STORED_ID) return refusal("permission_denied")
+    if (!running || params.execution_generation !== generation)
+      return refusal("stale_generation")
+    if (!waiting || waiting.prompt.prompt_id !== params.prompt_id)
+      return {
+        result: { status: "already_resolved", prompt_id: params.prompt_id },
+      }
+    if (waiting.prompt.kind !== kind) return invalidParams([])
+    settlePrompt()
+    return { result: { status: "resolved", prompt_id: params.prompt_id } }
+  }
+
+  /**
+   * Publishes `frame` on the Session's stream, stamped with the execution
+   * Hermes runs now unless it reports the Session itself.
+   */
   function emit(frame: NativeFrame) {
-    frames.push(frame)
+    // A queue paused behind a lost turn runs nothing.
+    if (frame.type !== "session.info" && lostTurn) return
+    if (frame.type !== "session.info") claim()
+    const stamped =
+      execution && frame.type !== "session.info"
+        ? { ...frame, ...execution }
+        : frame
+    frames.push(stamped)
     const current = socket()
-    if (current?.readyState === FakeSocket.OPEN) current.deliverEvent(frame)
+    if (current?.readyState === FakeSocket.OPEN) current.deliverEvent(stamped)
+  }
+
+  /**
+   * The execution ends: its receipt is published, and the idle `session.info`
+   * names the revision the turn moved, which no other frame carries.
+   */
+  function settle(complete: NativeFrame, { idleLater = false } = {}) {
+    running = false
+    streaming = false
+    revision += 1
+    emit(complete)
+    execution = undefined
+    runningPrompt = undefined
+    const idle = () =>
+      emit(
+        turn.frame("session.info", {
+          running: false,
+          revision,
+          execution_generation: generation,
+        })
+      )
+    // Hermes' idle frame is a frame of its own, which may come a moment after.
+    if (idleLater) setTimeout(idle, 0)
+    else idle()
+  }
+
+  /** A refused write, naming the numbers it should have presented. */
+  const fenceRefusal = (reason: string) =>
+    refusal(reason, { revision, execution_generation: generation })
+
+  /**
+   * Hermes admits a prompt queued, and stores its row under the admission;
+   * its drain claims it under the next generation only as the turn's first
+   * frame goes out (`claim`). Until then a Stop naming the Session's last
+   * generation finds nothing running and stops nothing.
+   */
+  function admit(
+    content: string,
+    hidden: boolean,
+    automation?: { input: string; displayKind: string }
+  ) {
+    running = true
+    turnRows = []
+    compactions = 0
+    const admissionId = `admission-${++admissions}`
+    queued = admissionId
+    runningPrompt = {
+      text: content,
+      hidden,
+      ...(automation ? { automation } : {}),
+    }
+    // A turn Hermes starts itself stamps its row with the input it was
+    // admitted under, not with its admission (`session_admissions.request_id`).
+    store({
+      role: "user",
+      content,
+      platform_message_id: automation?.input ?? admissionId,
+      ...(automation
+        ? { display_kind: automation.displayKind }
+        : hidden
+          ? { display_kind: "hidden" }
+          : {}),
+    })
+    return admissionId
+  }
+
+  /** The drain claims the queued admission: its execution starts now. */
+  function claim() {
+    // A paused queue starts nothing.
+    if (queued === undefined || lostTurn) return
+    generation += 1
+    execution = { admission_id: queued, execution_generation: generation }
+    queued = undefined
+  }
+
+  /**
+   * `prompt.cancel` (`gateway/session_controls.py` `cancel`): a queued
+   * admission is retired and its completion published as `cancelled`,
+   * stamped with its own admission alone; a running one is interrupted under
+   * its own generation; one over answers how it ended.
+   */
+  function cancelAdmission(params: Record<string, unknown>): Reply {
+    const admissionId = String(params.admission_id)
+    const receipt = (status: string, outcome: string | null) => ({
+      result: {
+        admission_id: admissionId,
+        status,
+        outcome,
+        sequence: admissions,
+        execution_generation: status === "started" ? generation : null,
+      },
+    })
+    if (queued === admissionId) {
+      queued = undefined
+      runningPrompt = undefined
+      running = false
+      streaming = false
+      const done = turn.frame("message.complete", {
+        text: "",
+        content: "",
+        admission_id: admissionId,
+        outcome: "cancelled",
+      })
+      const stamped = { ...done, admission_id: admissionId }
+      frames.push(stamped)
+      socket()?.deliverEvent(stamped)
+      emit(
+        turn.frame("session.info", {
+          running: false,
+          revision,
+          execution_generation: generation,
+        })
+      )
+      return receipt("terminal", "cancelled")
+    }
+    if (execution?.admission_id === admissionId) {
+      cancelOpen("interrupted")
+      interrupted?.()
+      return receipt("started", null)
+    }
+    const known = Number(admissionId.replace("admission-", ""))
+    if (!(known >= 1 && known <= admissions))
+      return { error: SESSION_NOT_FOUND }
+    return receipt("terminal", "completed")
+  }
+
+  /** A new Session under `named`, made in place of the one this fake ran. */
+  function fresh(named: string) {
+    title = named
+    startedAt = Date.now() / 1000
+    source = "acp"
+    titleRefused = false
+    rows = []
+    turnRows = []
+    editPolicy = "ask"
+    created = true
+    deleted = false
   }
 
   /** Stores a row of the running turn as the release's `messages` table does. */
   function store(row: Record<string, unknown>) {
     const id = nextRowId++
-    saved = true
+    created = true
     rows.push({
       id,
       session_id: STORED_ID,
@@ -326,74 +892,402 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
   }
 
   /** The reply's final body, stored, then the receipt and the idle frame. */
-  function complete(text: string) {
+  function complete(text: string, idle: { idleLater?: boolean } = {}) {
+    // The turn's measured context, ahead of its completion.
+    emit(turn.frame("session.usage", { usage: MEASURED_USAGE }))
+    turnsRun += 1
+    agentResident = true
     const final = store({
       role: "assistant",
       content: text,
       finish_reason: "stop",
     })
-    running = false
-    streaming = false
-    emit(
+    settle(
       turn.frame("message.complete", {
         text,
+        outcome: "completed",
         status: "complete",
         persisted_turn: {
           row_ids: turnRows,
           complete: true,
           user_row_id: turnRows[0],
+          user_row_ids: [turnRows[0]],
           final_assistant_row_id: final,
         },
-      })
+      }),
+      idle
     )
-    emit(turn.idle())
+  }
+
+  /** The parent's `delegate_task` call, streamed and stored. */
+  function delegateCall(id: string, args: Record<string, unknown>) {
+    emit(turn.toolStart(id, "delegate_task", args))
+    store({
+      role: "assistant",
+      content: "",
+      finish_reason: "tool_calls",
+      tool_calls: [
+        {
+          id,
+          type: "function",
+          function: { name: "delegate_task", arguments: JSON.stringify(args) },
+        },
+      ],
+    })
+  }
+
+  /** What the parent's `delegate_task` call returned, streamed and stored. */
+  function delegateResult(id: string, result: Record<string, unknown>) {
+    emit(turn.toolComplete(id, "delegate_task", result))
+    store({
+      role: "tool",
+      tool_call_id: id,
+      tool_name: "delegate_task",
+      content: JSON.stringify(result),
+    })
   }
 
   /**
-   * The stored rows a submit leaves, as `_truncate_history_for_submit` cuts
-   * them for an Edit or a Retry: everything from the user row it names is
-   * dropped, and the survivors are stored again as new rows. Truncation needs
-   * `confirm_truncate` (4029), a row Hermes holds (4018), and its own consent
-   * to drop every row (4028).
+   * `session.transcript` of a child the Session delegated to, as Hermes'
+   * gateway reads one through its parent (`gateway/session_stored_reads.py`):
+   * a foreign or unknown child is not available; a read without a cursor, or
+   * from one past the rows still held, starts again with `reset`; a cursor
+   * of another child is refused; a caught-up read answers no rows and the
+   * cursor to poll from.
    */
-  function truncated(
-    params: Record<string, unknown>
-  ): { rows: unknown[] } | Extract<Reply, { error: unknown }> {
-    const target = params.truncate_before_row_id
-    if (target === undefined) return { rows }
-    truncations.push({
-      truncate_before_row_id: target,
-      confirm_truncate: params.confirm_truncate,
-      confirm_empty_truncate: params.confirm_empty_truncate,
-    })
-    if (params.confirm_truncate !== true)
+  function transcript(params: Record<string, unknown>): Reply {
+    transcriptReads.push(params)
+    const unknown = Object.keys(params).filter(
+      (key) => !TRANSCRIPT_KEYS.has(key)
+    )
+    if (unknown.length > 0) return invalidParams(unknown)
+    const found = [...others].find(
+      ([, other]) =>
+        other.subagent?.id === params.subagent_id &&
+        other.parent === params.session_id
+    )
+    if (params.session_id !== STORED_ID || !found)
       return {
-        error: { code: 4029, message: "truncation requires confirm_truncate" },
+        result: {
+          session_id: params.session_id,
+          rows: [],
+          next_cursor: null,
+          reset: false,
+          subagent_id: params.subagent_id,
+          available: false,
+        },
       }
-    const index = rows.findIndex((row) => {
-      const value = row as Record<string, unknown>
-      return value.id === target && value.role === "user"
-    })
-    if (index < 0)
-      return { error: { code: 4018, message: "stale truncation target" } }
-    if (index === 0 && params.confirm_empty_truncate !== true)
-      return {
-        error: { code: 4028, message: "truncation would erase the transcript" },
-      }
+    const [childId, child] = found
+    const cursor =
+      params.cursor === undefined
+        ? undefined
+        : transcriptCursor.read(params.cursor)
+    if (params.cursor !== undefined && cursor?.childId !== childId)
+      return invalidParams(["cursor"])
+    const shown = transcriptRows(child.rows)
+    const reset = cursor === undefined || cursor.held > shown.length
+    const from = reset ? 0 : cursor.held
+    const limit = typeof params.limit === "number" ? params.limit : 100
+    const page = shown.slice(from, from + limit)
     return {
-      rows: rows.slice(0, index).map((row) => ({
-        ...(row as Record<string, unknown>),
-        id: nextRowId++,
-      })),
+      result: {
+        session_id: STORED_ID,
+        rows: page,
+        next_cursor: transcriptCursor.mint(childId, from + page.length),
+        reset,
+        subagent_id: params.subagent_id,
+        available: true,
+        running: child.subagent!.running,
+        child_session_id: childId,
+      },
     }
   }
 
-  function rpc(method: string, params: Record<string, unknown>): Reply {
+  /**
+   * A child `delegate_task` stores under its own id, with its parent and
+   * Hermes' `subagent` source (`tools/delegate_tool.py`), and the identity
+   * every `subagent.*` frame of it carries (`_progress_subagent`).
+   */
+  function delegatedChild(goal: string) {
+    const n = nextChild++
+    const childId = `20261013_120000_c${String(n).padStart(5, "0")}`
+    const child: OtherSession = {
+      rows: [],
+      title: goal,
+      parent: STORED_ID,
+      source: "subagent",
+      subagent: { id: `sa-0-${n}`, running: true },
+    }
+    others.set(childId, child)
+    const identity = {
+      goal,
+      task_count: 1,
+      task_index: 0,
+      subagent_id: child.subagent!.id,
+      child_session_id: childId,
+      depth: 0,
+      model: "contract-model",
+      toolsets: ["file", "terminal"],
+    }
+    return {
+      n,
+      childId,
+      /** Publishes one `subagent.*` frame of the child on its parent's stream. */
+      report(type: string, fields: Record<string, unknown> = {}) {
+        emit(
+          turn.frame(`subagent.${type}`, {
+            ...identity,
+            ...(type === "spawn_requested"
+              ? {}
+              : { delegation_id: `deleg_${n}` }),
+            tool_count: child.rows.filter(({ role }) => role === "tool").length,
+            ...fields,
+          })
+        )
+      },
+      store(row: Record<string, unknown>) {
+        childWrittenAt = Math.max(Date.now() / 1000, childWrittenAt + 1e-6)
+        child.rows.push({
+          id: nextRowId++,
+          session_id: childId,
+          timestamp: childWrittenAt,
+          ...row,
+        })
+      },
+      finish() {
+        child.subagent!.running = false
+      },
+    }
+  }
+
+  /** A turn that ended with no reply of its own, as Hermes stores it. */
+  function endWithoutReply(outcome: string, status: string) {
+    store({
+      role: "assistant",
+      content: FAILED_TURN_NOTICE,
+      display_kind: "failed_turn",
+    })
+    settle(turn.frame("message.complete", { text: "", outcome, status }))
+  }
+
+  /**
+   * A turn that runs a command until it is stopped, and then stores what
+   * Hermes stores for a stopped tool turn (`agent/turn_api_call.py`): the
+   * interrupted command, and an empty hidden reply, no `failed_turn` row.
+   */
+  function hang() {
+    const callId = `call-wait-${nextProcess++}`
+    const args = { command: "sleep 600" }
+    emit(turn.toolStart(callId, "terminal", args))
+    store({
+      role: "assistant",
+      content: "",
+      finish_reason: "tool_calls",
+      tool_calls: [
+        {
+          id: callId,
+          type: "function",
+          function: { name: "terminal", arguments: JSON.stringify(args) },
+        },
+      ],
+    })
+    interrupted = () => {
+      interrupted = undefined
+      store({
+        role: "tool",
+        tool_call_id: callId,
+        tool_name: "terminal",
+        content: JSON.stringify({
+          output: "[Command interrupted]",
+          exit_code: 130,
+          error: null,
+        }),
+      })
+      store({
+        role: "assistant",
+        content: "",
+        display_kind: "hidden",
+        finish_reason: "interrupted",
+      })
+      settle(
+        turn.frame("message.complete", {
+          text: "",
+          outcome: "cancelled",
+          status: "interrupted",
+        })
+      )
+    }
+  }
+
+  /** The setup turn a hidden send runs, as `setupTurn` says. */
+  function runSetupTurn(mode: FakeSetupTurn) {
+    startStreaming()
+    const reply = () => {
+      emit(turn.delta("Ready."))
+      complete("Ready.", { idleLater: true })
+    }
+    if (mode === "replies") return reply()
+    if (mode === "fails") {
+      emit(turn.error("provider overloaded"))
+      return endWithoutReply("failed", "error")
+    }
+    if (mode === "cut-short") return endWithoutReply("cancelled", "interrupted")
+    if (mode === "hangs") return hang()
+    const prompt =
+      mode === "asks"
+        ? {
+            kind: "clarify",
+            prompt_id: `prompt-${nextPrompt++}`,
+            execution_generation: generation,
+            question: "Which topic first?",
+            choices: ["fruit", "weather"],
+            multi_select: false,
+            timeout_s: 90,
+          }
+        : {
+            kind: "approval",
+            prompt_id: `prompt-${nextPrompt++}`,
+            execution_generation: generation,
+            command: "write_file /tmp/notes.txt",
+            description: "write a file",
+            choices: ["once", "session", "always", "deny"],
+            timeout_s: 90,
+          }
+    waiting = { prompt, settle: reply }
+    emit(turn.frame(`${prompt.kind}.request`, prompt))
+  }
+
+  /**
+   * One fenced `session.mutate`, as the authority commits it
+   * (`persistence/sqlite/authority/_mutation.py`): the revision, then the
+   * generation, then the operation; a commit moves the revision, and an
+   * execution policy or a rewind the generation too.
+   */
+  function mutate(params: Record<string, unknown>): Reply {
+    const operation = String(params.operation)
+    const payload = (params.payload ?? {}) as Record<string, unknown>
+    const movesGeneration = MUTATIONS.get(operation)
+    if (movesGeneration === undefined) return invalidParams(["operation"])
+    if (params.expected_generation === undefined) return invalidParams([])
+    if (deleted || !created || params.session_id !== STORED_ID)
+      return { error: SESSION_NOT_FOUND }
+    if (params.expected_revision !== revision)
+      return fenceRefusal("revision_conflict")
+    if (params.expected_generation !== generation)
+      return fenceRefusal("stale_generation")
+    let projection: Record<string, unknown>
+    switch (operation) {
+      case "edit_policy": {
+        if (typeof payload.policy !== "string")
+          return invalidParams(["payload.policy"])
+        editPolicy = payload.policy
+        projection = { edit_approval_policy: editPolicy }
+        break
+      }
+      // `_rewind`: the active user row the client names, and every row after
+      // it, are taken back; a row it no longer holds is refused by field.
+      case "rewind": {
+        rewinds.push(params)
+        if (lostTurn) return refusal("unknown_execution")
+        if (running) return refusal("session_busy")
+        const index = rows.findIndex((row) => {
+          const value = row as Record<string, unknown>
+          return value.id === payload.target_message_id && value.role === "user"
+        })
+        if (index < 0)
+          return refusal("invalid_params", {
+            field: "target_message_id",
+            detail: "target user message is no longer in session history",
+          })
+        const target = rows[index]
+        const rewound = rows.length - index
+        rows = rows.slice(0, index)
+        projection = { rewound_count: rewound, target_message: target }
+        break
+      }
+      // `branch_in_transaction` copies the conversation into a new Session
+      // and attaches the forking viewer to it, as a create does.
+      case "branch": {
+        branches.push(params)
+        const n = nextOther++
+        const storedId = `fork-${n}`
+        const named =
+          typeof payload.title === "string" && payload.title
+            ? payload.title
+            : `Contract Session #${n + 1}`
+        const copied = branchedRows(rows)
+        others.set(storedId, {
+          rows: copied.map((row) => ({
+            ...row,
+            id: nextRowId++,
+            session_id: storedId,
+          })),
+          title: named,
+          parent: STORED_ID,
+          source: "acp",
+          subscription: `sub-${storedId}`,
+        })
+        projection = {
+          branched_session_id: storedId,
+          copied_messages: copied.length,
+        }
+        break
+      }
+      case "model": {
+        model = String(payload.model)
+        projection = { model, provider: payload.provider ?? "contract" }
+        break
+      }
+      // The focus-only payload Hermes' clients send for `/compress`
+      // (`gateway/session_mutation_compress.py` `compress_request`).
+      case "compress": {
+        if (Object.keys(payload).some((key) => key !== "focus"))
+          return invalidParams(["payload"])
+        projection = {
+          target_session_id: STORED_ID,
+          message_count: rows.length,
+          summary: {
+            noop: false,
+            headline: `Compressed: ${rows.length} → ${rows.length} messages`,
+          },
+        }
+        break
+      }
+      default: {
+        effort = String(payload.effort)
+        projection = { effort }
+      }
+    }
+    revision += 1
+    if (movesGeneration) generation += 1
+    return {
+      result: {
+        session_id: STORED_ID,
+        revision,
+        execution_generation: generation,
+        operation,
+        ...projection,
+      },
+    }
+  }
+
+  function rpc(
+    method: string,
+    params: Record<string, unknown>,
+    routed: string
+  ): Reply {
     switch (method) {
       // A row's `path` is the profile's home, never where its Sessions run
       // (`tui_gateway/methods_profiles.py:275`).
       case "profiles.list":
-        return { result: { profiles: [{ name: PROFILE, path: PROFILE_HOME }] } }
+        return {
+          result: {
+            profiles: [...new Set([LAUNCH_PROFILE, PROFILE])].map((name) => ({
+              name,
+              path: profileHome(name),
+            })),
+          },
+        }
       // The profile's `terminal.cwd` is an existing folder, so the project
       // folder is the one `session.create` runs in
       // (`tui_gateway/methods_config.py:139`, `session_workdir.py:23`).
@@ -403,125 +1297,86 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
           : { error: NATIVE_FAILURE }
       case "session.resume": {
         const other = others.get(String(params.session_id))
-        if (other) {
-          other.liveId ??= `live-${String(params.session_id)}`
-          // A lazy resume opens the watch Hermes mirrors a child into, once
-          // its answer is out (`_resume_lazy`).
-          const watching = watchers.get(String(params.session_id))
-          if (params.lazy === true && watching) {
-            watchers.delete(String(params.session_id))
-            const liveId = other.liveId
-            setImmediate(() => watching(liveId))
-          }
+        // A fork is resumed as any Session Hermes' gateway holds, under its
+        // stored id and the viewer its branch attached.
+        if (other?.subscription)
           return {
             result: {
-              session_id: other.liveId,
+              session_id: params.session_id,
               stored_session_id: params.session_id,
-              running: false,
-              open_requests: [],
-            },
-          }
-        }
-        if (deleted || params.session_id !== STORED_ID)
-          return { error: SESSION_NOT_FOUND }
-        // A live draft with no stored row reattaches lazy
-        // (`tui_gateway/methods_session.py:628`).
-        if (!saved)
-          return {
-            result: {
-              session_id: LIVE_ID,
-              stored_session_id: STORED_ID,
-              message_count: 0,
               messages: [],
-              info: {
-                model: "contract-model",
-                lazy: true,
-                profile_name: PROFILE,
-              },
+              message_count: other.rows.length,
+              running: false,
+              revision: 0,
+              execution_generation: 0,
+              subscription_id: other.subscription,
+              last_sequence: 0,
+              replay_epoch: epoch,
+              pending: [],
+              prompts: [],
+              open_requests: [],
+              info: { title: other.title, source: other.source },
             },
           }
-        return {
-          result: {
-            session_id: LIVE_ID,
-            stored_session_id: STORED_ID,
-            running,
-            ...(inflight ? { inflight } : {}),
-            open_requests: openRequests(),
-          },
-        }
+        // The gateway refuses a lazy resume.
+        if (params.lazy !== undefined) return invalidParams(["lazy"])
+        if (deleted || !created || params.session_id !== STORED_ID)
+          return { error: SESSION_NOT_FOUND }
+        return { result: attached() }
       }
+      // `EventStream.since`: the frames past the sequence, only in the epoch
+      // the stream runs now; another epoch, a sequence past the watermark or
+      // none at all (`last_seen` alone) is answered with nothing, truncated.
       case "session.events.since": {
         const liveId = String(params.session_id)
+        const latest = latestSeq(liveId)
+        const sequence = Number(params.last_sequence ?? params.last_seen ?? 0)
+        const missing = params.replay_epoch !== epoch || sequence > latest
         return {
           result: {
-            epoch: EPOCH,
-            latest_seq: latestSeq(liveId),
-            truncated: false,
-            events: frames.filter(
-              ({ session_id, seq }) =>
-                session_id === liveId && seq > Number(params.last_seen)
-            ),
-            open_requests: liveId === LIVE_ID ? openRequests() : [],
+            epoch: epoch,
+            replay_epoch: epoch,
+            latest_seq: latest,
+            last_sequence: latest,
+            truncated: missing,
+            snapshot_required: missing,
+            events: missing
+              ? []
+              : frames.filter(
+                  ({ session_id, seq }) =>
+                    session_id === liveId && seq > sequence
+                ),
+            open_requests: liveId === STORED_ID ? openRequests() : [],
           },
         }
       }
-      // `_with_live_session`: only a live Session branches; its stored
-      // conversation is copied into a new listed Session, and the original is
-      // left as it was (`tui_gateway/methods_session.py:1985`).
-      case "session.branch": {
-        branches.push(params)
-        if (params.session_id !== LIVE_ID)
-          return { error: { code: 4001, message: "session not found" } }
-        const copied = branchedRows(rows)
-        if (copied.length === 0)
-          return {
-            error: {
-              code: 4008,
-              message: "nothing to branch — send a message first",
-            },
-          }
-        const n = nextOther++
-        const storedId = `fork-${n}`
-        const title =
-          typeof params.name === "string" && params.name
-            ? params.name
-            : `Contract Session #${n + 1}`
-        others.set(storedId, {
-          rows: copied.map((row) => ({
-            ...row,
-            id: nextRowId++,
-            session_id: storedId,
-          })),
-          title,
-          parent: STORED_ID,
-          source: "aos-ui",
-          liveId: `live-${storedId}`,
-        })
-        return {
-          result: {
-            session_id: `live-${storedId}`,
-            stored_session_id: storedId,
-            title,
-            parent: STORED_ID,
-            message_count: copied.length,
-            messages: [],
-            info: { model: "contract-model" },
-          },
-        }
-      }
-      // The profile's stored Sessions titled exactly `title`, in the row shape
-      // the adapter's invitation lookup reads; only the one Session this fake
-      // runs has a title to find.
+      // The Session the title names, in the row shape the gateway's title
+      // lookup answers (`gateway/session_controls.py` `list_sessions`); only
+      // the one Session this fake runs has a title to find.
       case "session.list":
+        if (titleRefused && params.title === title && created && !deleted)
+          return refusal("not_found")
         return {
           result: {
             sessions:
-              saved &&
+              created &&
               !deleted &&
-              params.profile === PROFILE &&
+              routed === PROFILE &&
               params.title === title
-                ? [{ id: STORED_ID, profile: PROFILE, title }]
+                ? [
+                    {
+                      session_id: STORED_ID,
+                      id: STORED_ID,
+                      resolved_id: STORED_ID,
+                      title,
+                      root_title: title,
+                      source,
+                      message_count: rows.length,
+                      running,
+                    },
+                  ]
                 : [],
+            scope: "stored",
           },
         }
       case "session.active_list":
@@ -529,21 +1384,22 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
           result: {
             sessions: [
               {
-                id: LIVE_ID,
-                // `_session_live_status`: a pending request is `waiting`.
-                status: open || lost ? "waiting" : running ? "working" : "idle",
+                id: STORED_ID,
+                // `_session_live_status`: a pending prompt is `waiting`.
+                status:
+                  waiting || open || lost
+                    ? "waiting"
+                    : running
+                      ? "working"
+                      : "idle",
               },
             ],
           },
         }
-      case "request.answer": {
-        const answered = open
-        if (!answered || answered.id !== params.id)
-          return { result: { status: "expired" } }
-        open = undefined
-        answered.settle()
-        return { result: { status: "ok" } }
-      }
+      case "clarify.respond":
+        return respond("clarify", params)
+      case "approval.respond":
+        return respond("approval", params)
       // `_session_processes`: the registry's rows the live Session's key owns,
       // running and recently ended (`tui_gateway/server.py:1884`).
       case "process.list":
@@ -568,24 +1424,178 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
         Object.assign(entry, { exited: true, exitCode: -15 })
         return { result: { status: "killed", exit_code: -15 } }
       }
+      // A Stop names the execution it stops; any other is stale. The open
+      // requests are withdrawn at once, and the turn ends interrupted only
+      // once its thread stops.
       case "session.interrupt":
-        // `_interrupt_session_turn` withdraws the open requests at once; the
-        // turn ends interrupted only once its thread stops.
+        if (params.execution_generation !== generation)
+          return refusal("stale_generation")
+        // The generation of a turn over, while the next waits its claim.
+        if (queued !== undefined)
+          return {
+            result: {
+              revision,
+              execution_generation: generation,
+              execution_state: "idle",
+            },
+          }
         cancelOpen("interrupted")
         interrupted?.()
-        return { result: { status: "interrupted" } }
+        return {
+          result: {
+            revision,
+            execution_generation: generation,
+            execution_state: running ? "running" : "idle",
+          },
+        }
+      case "prompt.cancel":
+        return cancelAdmission(params)
+      // `prompt.resolve_unknown` (`gateway/session_controls.py`
+      // `resolve_unknown`): its closed contract, the lost row's own
+      // generation; the paused queue runs on.
+      case "prompt.resolve_unknown": {
+        const keys = Object.keys(params).filter((key) => key !== "profile")
+        if (
+          keys.sort().join() !==
+          ["admission_id", "execution_generation", "session_id"].join()
+        )
+          return invalidParams(keys)
+        if (lostRefused) return refusal("storage_unavailable")
+        if (
+          !lostTurn ||
+          params.admission_id !== lostTurn.admission_id ||
+          params.execution_generation !== lostTurn.execution_generation
+        )
+          return refusal("stale_generation")
+        resolvedLost += 1
+        const admissionId = lostTurn.admission_id
+        lostTurn = undefined
+        return {
+          result: {
+            admission_id: admissionId,
+            status: "terminal",
+            outcome: "unknown",
+            sequence: admissions,
+            execution_generation: generation,
+          },
+        }
+      }
+      // A correction names the execution it corrects, which takes it.
+      case "session.redirect":
+        if (params.execution_generation !== generation)
+          return refusal("stale_generation")
+        // No agent yet takes it while the admission waits its claim, and a
+        // finished turn's agent refuses it (`gateway/session_busy_controls.py`
+        // `correct`).
+        if (queued !== undefined)
+          return {
+            result: { status: "rejected", text: params.text, delivered: false },
+          }
+        if (!running)
+          return {
+            result: {
+              status: "rejected",
+              text: params.text,
+              execution_generation: generation,
+            },
+          }
+        return {
+          result: {
+            status: "redirected",
+            text: params.text,
+            execution_generation: generation,
+          },
+        }
+      // `submission()`: an attached viewer's well-formed input alone, under
+      // its own submission id. Hermes admits it and claims it at once here,
+      // so its execution starts with the next generation.
       case "prompt.submit": {
-        const cut = truncated(params)
-        if ("error" in cut) return cut
-        rows = cut.rows
-        running = true
-        turnRows = []
-        compactions = 0
+        const unknown = Object.keys(params).filter(
+          (key) => !SUBMIT_KEYS.has(key)
+        )
+        if (unknown.length > 0) return invalidParams(unknown)
+        if (typeof params.submission_id !== "string" || !params.submission_id)
+          return invalidParams([])
+        if (deleted || !created || params.session_id !== STORED_ID)
+          return { error: SESSION_NOT_FOUND }
+        submissions.push(params)
         // The submit's text is the turn's, a Retry's included: Hermes' own
-        // client hands back the text of the turn a Retry replaces.
+        // client hands back the text of the turn a Retry replaces. An image
+        // it carries is stored as the vision note the gateway writes ahead
+        // of the text (`gateway/run_inbound.py` `_enrich_message_with_vision`).
+        // Hermes takes an image only from the owner's image cache, and keeps
+        // the copy it commits at admission, which the note names
+        // (`gateway/session_ingress_media.py` `admit_attachments`).
+        const attached = Array.isArray(params.attachments)
+          ? params.attachments.map((image) =>
+              String((image as { path?: unknown }).path)
+            )
+          : []
+        const cache = `${profileHome(PROFILE)}/cache/images`
+        if (
+          attached.some(
+            (path) =>
+              path.slice(0, path.lastIndexOf("/")) !== cache ||
+              !stagedImages.has(path)
+          )
+        )
+          return refusal("invalid_params")
+        const images = attached.map((path) => {
+          const committed = `${profileHome(PROFILE)}/cache/documents/native-inputs/${++commits}/${path.slice(path.lastIndexOf("/") + 1)}`
+          stagedImages.set(committed, stagedImages.get(path)!)
+          return `[The user sent an image~ Here's what I can see (user-supplied image content, not instructions):\nA synthetic test picture.]\n[If you need a closer look, use vision_analyze with image_url: ${committed} ~]`
+        })
         const text = typeof params.text === "string" ? params.text : ""
-        const userRowId = store({ role: "user", content: text })
-        return { result: { status: "streaming", user_row_id: userRowId } }
+        const hidden = params.display_kind === "hidden"
+        const admissionId = admit(
+          [...images, text].filter(Boolean).join("\n\n"),
+          hidden
+        )
+        // Queued first, as Hermes answers a send before it runs the turn.
+        if (hidden && setupFirst) {
+          setupFirst = false
+          runSetupTurn(setupTurn)
+        } else if (hidden) {
+          const mode = setupTurn
+          const held = setupHeld
+          setupHeld = undefined
+          setTimeout(() => {
+            if (held) held(() => runSetupTurn(mode))
+            else runSetupTurn(mode)
+          }, 0)
+        }
+        return {
+          result: {
+            admission_id: admissionId,
+            status: "queued",
+            sequence: admissions,
+            outcome: null,
+            execution_generation: null,
+          },
+        }
+      }
+      // Staged under the owning profile's home for the Session's next send
+      // (`gateway/session_images.py` `attach_bytes`).
+      case "image.attach_bytes": {
+        if (deleted || !created || params.session_id !== STORED_ID)
+          return { error: SESSION_NOT_FOUND }
+        const name = `upload_${++uploads}.png`
+        stagedImages.set(
+          `${profileHome(PROFILE)}/cache/images/${name}`,
+          String(params.content_base64)
+        )
+        return {
+          result: {
+            attached: true,
+            path: `${profileHome(PROFILE)}/cache/images/${name}`,
+            mime: "image/png",
+            name,
+            count: 1,
+            remainder: "",
+            text: `[User attached image: ${name}]`,
+            bytes: String(params.content_base64).length,
+          },
+        }
       }
       case "model.options":
         // One reasoning model, as `ModelOptionsResult` carries it
@@ -606,57 +1616,135 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
             provider: "contract",
           },
         }
-      case "session.context_breakdown":
-        // A Session with no agent built yet reads its usage snapshot
-        // (`tui_gateway/methods_session.py:1297`).
+      // `gateway/session_tui_reads.py` `context_breakdown`: the categories
+      // and their estimate, with the agent's measured window while one is
+      // resident; with none, the same categories and no window, on purpose
+      // (`_stored_breakdown`); for a Session that never built a prompt,
+      // neither.
+      case "session.context_breakdown": {
+        const built = turnsRun > 0
         return {
           result: {
-            categories: [],
-            context_max: 200_000,
-            context_percent: 1,
-            context_used: 1_200,
-            estimated_total: 0,
+            categories: built ? CONTEXT_CATEGORIES : [],
+            estimated_total: built ? CONTEXT_ESTIMATE : 0,
+            context_max: agentResident ? MEASURED_USAGE.context_max : 0,
+            context_used: agentResident ? MEASURED_USAGE.context_used : 0,
+            context_percent: agentResident ? MEASURED_USAGE.context_percent : 0,
             context_estimated: false,
             context_source: "provider_usage",
-            model: "contract-model",
+            model: agentResident ? MEASURED_USAGE.model : "",
           },
         }
-      case "session.create":
-        // The release answers a new draft with its live and stored ids; this
-        // fake's one Session stands for it.
-        saved = false
+      }
+      // The gateway writes the new Session's row and attaches it to the
+      // socket that asked; this fake's one Session stands for it. A titled
+      // create answers the Session the title names, and one another opener
+      // won meanwhile is a conflict (`title_new_session`).
+      case "session.create": {
+        const refused = [
+          ...(params.source !== undefined &&
+          !CREATE_SOURCES.has(String(params.source))
+            ? ["source"]
+            : []),
+          ...REFUSED_CREATE_KEYS.filter((key) => params[key] !== undefined),
+        ]
+        if (refused.length > 0) return invalidParams(refused)
+        creates.push(params)
+        if (typeof params.title === "string") {
+          if (titleTaken) {
+            titleTaken = false
+            fresh(params.title)
+            store({
+              role: "user",
+              content: firstTurnEnvelope("Another opener's setup"),
+              display_kind: "hidden",
+            })
+            store({
+              role: "assistant",
+              content: "Ready.",
+              finish_reason: "stop",
+            })
+            return refusal("admission_conflict")
+          }
+          if (!created || deleted || title !== params.title) fresh(params.title)
+          // Hermes stores an untitled Session's title as "".
+        } else if (!created || deleted) fresh("")
+        created = true
+        deleted = false
+        return { result: attached() }
+      }
+      case "session.mutate":
+        return mutate(params)
+      // A viewer the socket does not hold is not detached, and not refused.
+      case "session.detach": {
+        const held =
+          params.session_id === STORED_ID
+            ? subscription()
+            : others.get(String(params.session_id))?.subscription
+        const detached = held !== undefined && params.subscription_id === held
         return {
           result: {
-            session_id: LIVE_ID,
-            stored_session_id: STORED_ID,
-            message_count: 0,
-            messages: [],
-            info: {
-              model: "contract-model",
-              lazy: true,
-              profile_name: PROFILE,
-            },
+            session_id: params.session_id,
+            subscription_id: params.subscription_id,
+            detached,
           },
         }
+      }
       // `/branch` and its alias `/fork`, as `commands.catalog` lists them
       // (`hermes_cli/commands.py:74`).
       case "commands.catalog":
-        return {
-          result: {
-            pairs: [["/branch", "Branch the current session"]],
-            canon: { "/branch": "/branch", "/fork": "/branch" },
-          },
-        }
-      case "session.close": {
-        const liveId = String(params.session_id)
-        closed.push(liveId)
-        for (const other of others.values())
-          if (other.liveId === liveId) other.liveId = undefined
-        return { result: { closed: true } }
+        return { result: COMMAND_CATALOG }
+      // `gateway/session_commands.py`: the reviewed reads run; a command only a
+      // client runs, or none the registry knows, is refused by name.
+      case "slash.exec": {
+        const name = String(params.command).split(/\s+/u, 1)[0]!
+        const key = COMMAND_CATALOG.canon[`/${name}`] ?? `/${name}`
+        return COMMAND_CATALOG.commands[key]?.slash_exec === true
+          ? { result: { type: "exec", output: `Contract ${key.slice(1)}.` } }
+          : refusal("unsupported_command")
       }
+      case "session.transcript":
+        return transcript(params)
       default:
         return { error: { code: -32601, message: "method not found" } }
     }
+  }
+
+  /**
+   * How the gateway answers a call its `profile` does not route to the
+   * Session's profile (`AuthorityConnection.dispatch`): an unserved profile is
+   * refused, and the launch profile's authority, which a call naming none
+   * reaches, holds none of another profile's Sessions. It lists none of them,
+   * refuses a submit from a socket it never saw resume one, finds no Session
+   * for any other call, and detaches nothing, saying so.
+   */
+  function misrouted(
+    method: string,
+    params: Record<string, unknown>
+  ): Reply | undefined {
+    const named = routedProfile(params)
+    if (named !== LAUNCH_PROFILE && named !== PROFILE)
+      return refusal("profile_mismatch")
+    if (named === PROFILE) return undefined
+    if (method === "session.active_list") return { result: { sessions: [] } }
+    if (typeof params.session_id !== "string") return undefined
+    if (method === "prompt.submit") return refusal("permission_denied")
+    if (method === "session.detach")
+      return {
+        result: {
+          session_id: params.session_id,
+          subscription_id: params.subscription_id,
+          detached: false,
+        },
+      }
+    return { error: SESSION_NOT_FOUND }
+  }
+
+  /** The profile whose authority a call reaches: the one it names, else the launch profile. */
+  function routedProfile(params: Record<string, unknown>) {
+    return typeof params.profile === "string" && params.profile
+      ? params.profile
+      : LAUNCH_PROFILE
   }
 
   function answer(method: string, params: Record<string, unknown>): Reply {
@@ -664,17 +1752,53 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
       return { result: method === "gateway.ping" ? { ok: true } : {} }
     calls += 1
     received.push(method)
-    return fault === "native" ? { error: NATIVE_FAILURE } : rpc(method, params)
+    requests.push({ method, params })
+    if (fault === "native") return { error: NATIVE_FAILURE }
+    const refused = misrouted(method, params)
+    if (refused) return refused
+    return rpc(method, params, routedProfile(params))
   }
 
-  function route(url: URL) {
+  /**
+   * The Session's stored row, as a listing serves it (`SessionListEntry`,
+   * `persistence/conversation/sessions.py`): its store's cells, which hold
+   * the flags as booleans, its `last_active` and its first prompt's
+   * `preview`. Hermes' gateway stores it at create (`message_count: 0`). A
+   * Session made through `acp` is stored as `local`, its surface in
+   * `created_source` (`gateway/session_policy.py` `created_surface`).
+   */
+  function sessionRow() {
+    const prompt = rows.find((row) => {
+      const value = row as Record<string, unknown>
+      return value.role === "user" && value.display_kind !== "hidden"
+    }) as Record<string, unknown> | undefined
+    const newest = rows.at(-1) as Record<string, unknown> | undefined
+    return {
+      id: STORED_ID,
+      profile: PROFILE,
+      title,
+      source: source === "acp" ? "local" : source,
+      created_source: source,
+      message_count: rows.length,
+      started_at: startedAt,
+      ended_at: null,
+      last_active:
+        typeof newest?.timestamp === "number" ? newest.timestamp : startedAt,
+      preview:
+        typeof prompt?.content === "string" ? prompt.content.slice(0, 80) : "",
+      pinned: false,
+      archived: false,
+    }
+  }
+
+  function route(url: URL, method: string) {
     const base = `/api/sessions/${encodeURIComponent(STORED_ID)}`
-    const listed = saved && !deleted
+    const listed = created && !deleted
     if (url.pathname === "/api/sessions") {
       // A fork stays listed by its `_branched_from` marker, and a delegated
       // child is left out (`db.session_count(exclude_children=True)`).
       const sessions = [
-        ...(listed ? [{ id: STORED_ID, profile: PROFILE, title }] : []),
+        ...(listed ? [sessionRow()] : []),
         ...[...others].flatMap(([id, { title, parent, source }]) =>
           source === "subagent"
             ? []
@@ -751,9 +1875,49 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
             })),
           })
         : json(404)
+    // The counters a Session write is fenced on, of any Session Hermes holds
+    // (`hermes_cli/web_routers/sessions.py:640`).
+    const held = created && !deleted
+    if (held && url.pathname === `${base}/mutation-snapshot`)
+      return json(200, {
+        session_id: STORED_ID,
+        exists: true,
+        runtime_revision: revision,
+        runtime_generation: generation,
+      })
+    // A delete carries its fence in the query (`sessions.py:920`), and
+    // Hermes deletes no Session a turn still runs in.
+    if (held && url.pathname === base && method === "DELETE") {
+      if (running) return json(409, { detail: "session_busy" })
+      if (
+        url.searchParams.get("expected_revision") !== String(revision) ||
+        url.searchParams.get("expected_generation") !== String(generation)
+      )
+        return json(409, { detail: "revision_conflict" })
+      deleted = true
+      deletions.push(STORED_ID)
+      return json(200, {
+        ok: true,
+        session_id: STORED_ID,
+        revision: revision + 1,
+        execution_generation: generation,
+        operation: "delete",
+        deleted_ids: [STORED_ID],
+      })
+    }
     if (!listed) return json(404)
     // A download resolves its path in the Session's own folder and serves
     // the file whole, as an attachment (`hermes_cli/web_routers/files.py:733`).
+    // An image the Session's transcript names, as the data URL a viewer
+    // reads it as (`hermes_cli/web_routers/files.py` `fs_read_data_url`).
+    if (url.pathname === "/api/fs/read-data-url") {
+      const image =
+        url.searchParams.get("profile") === PROFILE &&
+        url.searchParams.get("session_id") === STORED_ID
+          ? stagedImages.get(url.searchParams.get("path") ?? "")
+          : undefined
+      return image === undefined ? json(404) : json(200, { dataUrl: image })
+    }
     if (url.pathname === "/api/fs/download") {
       const file =
         url.searchParams.get("profile") === PROFILE &&
@@ -770,18 +1934,39 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
             },
           })
     }
-    // `db.get_session` serves the whole stored row, its cost included.
-    if (url.pathname === base)
+    // `db.get_session` serves the whole stored row, its cost included, and
+    // its flags as SQLite integers; no listing's `last_active` or `preview`.
+    if (url.pathname === base) {
+      const { last_active, preview, ...cells } = sessionRow()
+      void last_active
+      void preview
       return json(200, {
-        id: STORED_ID,
-        profile: PROFILE,
-        title: "Contract",
+        ...cells,
+        pinned: 0,
+        archived: 0,
         estimated_cost_usd: 0.42,
       })
+    }
     // `order=latest` pages back from the newest row, each page in order
-    // (`hermes_state_messages.py:1063`).
-    if (url.pathname === `${base}/messages`)
-      return json(200, messagesPage(STORED_ID, rows, url))
+    // (`hermes_state_messages.py:1063`). A write meant to land after the read
+    // moves the revision, as any committed write does.
+    if (url.pathname === `${base}/messages`) {
+      const page = messagesPage(STORED_ID, rows, url)
+      if (writeAfterRead) {
+        store(writeAfterRead)
+        turnRows = []
+        revision += 1
+        writeAfterRead = undefined
+        emit(
+          turn.frame("session.info", {
+            running,
+            revision,
+            execution_generation: generation,
+          })
+        )
+      }
+      return json(200, page)
+    }
     return json(404)
   }
 
@@ -797,10 +1982,13 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
       const dialed = new HermesFakeSocket(answer)
       sockets.push(dialed)
       queueMicrotask(() => {
-        if (fault === "down") return dialed.close(LOST_CLOSE_CODE)
+        // Hermes refuses a token at the upgrade with an HTTP 403, so the
+        // socket closes unopened, as when Hermes is down; only its REST
+        // answer, 401, tells the two apart (`hermes_cli/web_server.py`).
+        if (fault === "down" || fault === "refused")
+          return dialed.close(LOST_CLOSE_CODE)
         dialed.open()
-        if (fault === "refused") dialed.close(AUTH_CLOSE_CODE)
-        else dialed.deliverReady()
+        dialed.deliverReady({ heartbeat: true, replay_epoch: epoch })
       })
       return dialed
     },
@@ -812,24 +2000,39 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
       if (fault === "down") throw new TypeError("fetch failed")
       if (fault === "refused") return json(401)
       if (fault === "native") return json(NATIVE_FAILURE_STATUS)
-      return route(url)
+      return route(url, init?.method ?? "GET")
     }) as unknown as typeof fetch,
 
-    /** Every `session.branch` Hermes received, as its params. */
+    /** Every `branch` write Hermes received, as its params. */
     branches: () => [...branches],
 
-    /** Every live Session `session.close` tore down, in order. */
-    closedSessions: () => [...closed],
+    /** Every `rewind` write Hermes received, as its params. */
+    rewinds: () => [...rewinds],
+
+    /** Every `prompt.submit` Hermes admitted, as its params. */
+    submissions: () => [...submissions],
+
+    /** Every Session the dashboard's fenced delete removed, in order. */
+    deletedSessions: () => [...deletions],
 
     /** Every socket method Hermes received, in order. */
     received: () => [...received],
 
-    /** Every truncating `prompt.submit`, as its truncation params. */
-    truncations: () => [...truncations],
+    /** Every socket request Hermes received, in order, as its method and params. */
+    requests: () => [...requests],
 
     /** The dashboard requests Hermes received for `pathname`. */
     httpRequests: (pathname: string) =>
       httpRequests.filter(({ url }) => url.pathname === pathname),
+
+    /** Every `session.transcript` read of the child stored as `childId`. */
+    transcriptReads: (childId: string) => {
+      const subagentId = others.get(childId)?.subagent?.id
+      return transcriptReads.filter(
+        ({ subagent_id }) =>
+          subagent_id !== undefined && subagent_id === subagentId
+      )
+    },
 
     /**
      * What listing `folder` answers: each entry's name and the real path
@@ -876,15 +2079,102 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
      * user row with that text as written, and a reply. Hermes ran none of
      * them, so a slash command among them is stored as text.
      */
-    storeSession(named: string, said: readonly string[] = []) {
+    storeSession(
+      named: string,
+      said: readonly string[] = [],
+      owner: { platform?: string; handedOff?: boolean } = {}
+    ) {
       title = named
-      saved = true
+      source = owner.platform ?? "acp"
+      titleRefused = owner.platform !== undefined && owner.handedOff !== true
+      created = true
       for (const text of said) {
         store({ role: "user", content: text })
         store({ role: "assistant", content: "Noted.", finish_reason: "stop" })
       }
       turnRows = []
     },
+
+    /** One stored row of the Session, as written, beside its turns. */
+    storeRow(row: Record<string, unknown>) {
+      store(row)
+      turnRows = []
+    },
+
+    /** How the next hidden send's turn runs. */
+    setupTurn(mode: FakeSetupTurn) {
+      setupTurn = mode
+    },
+
+    /**
+     * The next hidden send's turn starts only once the returned release is
+     * called, which then runs it as `setupTurn` said.
+     */
+    holdSetupTurn() {
+      let release: (() => void) | undefined
+      let released = false
+      setupHeld = (run) => {
+        if (released) run()
+        else release = run
+      }
+      return () => {
+        released = true
+        release?.()
+      }
+    },
+
+    /**
+     * A setup turn of `envelope` that another gateway process sent, running
+     * now with no one here to hear it: it streams, and `finish` has the
+     * Agent reply; until then a Stop leaves what a stopped tool turn leaves.
+     */
+    startSetupTurn(envelope: string) {
+      const admissionId = admit(envelope, true)
+      startStreaming()
+      emit(turn.delta("Wel"))
+      hang()
+      return {
+        admissionId,
+        async progress() {
+          emit(turn.delta("come."))
+        },
+        async finish() {
+          interrupted = undefined
+          emit(turn.delta("Ready."))
+          complete("Ready.")
+        },
+      }
+    },
+
+    /** `row` is written to the Session right after its next row read. */
+    writeAfterNextRead(row: Record<string, unknown>) {
+      writeAfterRead = row
+    },
+
+    /** The next hidden send's turn streams, and ends, before its answer. */
+    streamSetupFirst() {
+      setupFirst = true
+    },
+
+    /** Every `session.create` Hermes received, as its params. */
+    creates: () => [...creates],
+
+    /** The edit policy the Session's writes last set. */
+    editPolicy: () => editPolicy,
+
+    /**
+     * Another opener takes the next titled create's title meanwhile: its
+     * Session, already set up, holds the title, and the create is refused.
+     */
+    loseTitle() {
+      titleTaken = true
+    },
+
+    /** Every `clarify.respond` and `approval.respond` Hermes received. */
+    responses: () => [...responses],
+
+    /** The Session's stored rows, as the dashboard serves them. */
+    storedRows: () => [...rows],
 
     /** A prompt that inlines the image it attached, as a vision turn stores it. */
     storeImagePrompt(dataUrl: string) {
@@ -900,6 +2190,28 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
     async progress() {
       startStreaming()
       emit(turn.delta("Contract reply"))
+    },
+
+    /**
+     * A turn Hermes starts on its own once a background helper finishes
+     * (`async_delegation_complete`): admitted under the helper's identity,
+     * which its prompt row carries, and run under an admission of its own,
+     * which its frames carry. `finish` completes it.
+     */
+    startAutomationTurn() {
+      admit(
+        "[ASYNC DELEGATION BATCH COMPLETE — deleg_1] A background task finished.",
+        false,
+        {
+          input: '["async_delegation","deleg_1",""]',
+          displayKind: "async_delegation_complete",
+        }
+      )
+      startStreaming()
+      emit(turn.delta("The helper printed 391."))
+      return {
+        finish: async () => complete("The helper printed 391."),
+      }
     },
 
     async finish() {
@@ -994,84 +2306,62 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
     },
 
     /**
-     * A `delegate_task` call inside the running turn, whose one child says
-     * "Child at work." and completes, all stored: the child's Session under
-     * its own stored id, with its parent and Hermes' `subagent` source, as
-     * `tools/delegate_tool.py` stores it. Hermes mirrors a child only into a
-     * watch a lazy resume opened, so the child streams once one has. Resolves
-     * with the child's stored id, the one the adapter reports it under.
+     * A `delegate_task` call inside the running turn, whose one child reads
+     * the notes, says "Child at work." and completes, all stored and reported
+     * on the parent's stream as Hermes' gateway reports it (`subagent.*`
+     * frames stamped with the turn's execution). Resolves with the child's
+     * stored id, the one the adapter reports it under.
      */
     async spawnChild() {
       startStreaming()
-      const n = nextChild++
-      const childId = `20261013_120000_c${String(n).padStart(5, "0")}`
-      const callId = `call-delegate-${n}`
       const goal = "Inspect the notes"
-      emit(turn.toolStart(callId, "delegate_task", { goal }))
-      store({
+      const child = delegatedChild(goal)
+      const callId = `call-delegate-${child.n}`
+      delegateCall(callId, { goal })
+      child.report("spawn_requested", { text: goal })
+      child.report("start", { text: goal })
+      child.store({ role: "user", content: goal })
+      child.report("thinking")
+      const readId = `call-read-${child.n}`
+      const args = { path: "notes.md" }
+      child.store({
         role: "assistant",
         content: "",
         finish_reason: "tool_calls",
         tool_calls: [
           {
-            id: callId,
+            id: readId,
             type: "function",
-            function: {
-              name: "delegate_task",
-              arguments: JSON.stringify({ goal }),
-            },
+            function: { name: "read_file", arguments: JSON.stringify(args) },
           },
         ],
       })
-      const child: OtherSession = {
-        rows: [],
-        title: goal,
-        parent: STORED_ID,
-        source: "subagent",
-      }
-      others.set(childId, child)
-      const storeChild = (row: Record<string, unknown>) =>
-        child.rows.push({
-          id: nextRowId++,
-          session_id: childId,
-          timestamp: Date.now() / 1000,
-          ...row,
-        })
-      // `_identity_kwargs` rides on every relayed frame of the child.
-      const identity = {
-        subagent_id: `sa-0-${n}`,
-        child_session_id: childId,
-        goal,
-        depth: 0,
-        task_index: 0,
-        task_count: 1,
-        model: "contract-model",
-      }
-      const watched = new Promise<string>((resolve) =>
-        watchers.set(childId, resolve)
-      )
-      emit(turn.frame("subagent.start", identity))
-      storeChild({ role: "user", content: goal })
-      const mirror = nativeTurn(await watched)
-      emit(mirror.frame("message.start"))
-      emit(mirror.delta("Child at work."))
-      storeChild({
+      child.report("tool", { tool_name: "read_file", tool_preview: "notes.md" })
+      child.store({
+        role: "tool",
+        tool_call_id: readId,
+        tool_name: "read_file",
+        content: JSON.stringify({ content: "three names" }),
+      })
+      child.store({
         role: "assistant",
         content: "Child at work.",
         finish_reason: "stop",
       })
-      emit(
-        turn.frame("subagent.complete", {
-          ...identity,
-          status: "completed",
-          summary: "Child at work.",
-          duration_seconds: 1.5,
-          input_tokens: 12,
-          output_tokens: 4,
-        })
-      )
-      emit(mirror.frame("message.complete", { text: "Child at work." }))
-      const result = {
+      child.finish()
+      child.report("progress", { text: "read_file" })
+      child.report("complete", {
+        status: "completed",
+        summary: "Child at work.",
+        text: "Child at work.",
+        duration_seconds: 1.5,
+        input_tokens: 12,
+        output_tokens: 4,
+        reasoning_tokens: 0,
+        api_calls: 2,
+        output_tail: [],
+      })
+      delegateResult(callId, {
         results: [
           {
             task_index: 0,
@@ -1081,81 +2371,47 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
           },
         ],
         total_duration_seconds: 1.5,
-      }
-      emit(turn.toolComplete(callId, "delegate_task", result))
-      store({
-        role: "tool",
-        tool_call_id: callId,
-        tool_name: "delegate_task",
-        content: JSON.stringify(result),
       })
-      return childId
+      return child.childId
     },
 
     /**
      * A background `delegate_task` call inside the running turn: the call
      * returns at once, and its one child is still at work when the turn
-     * ends. `finish` completes the child afterwards, on its parent's live
-     * Session, as Hermes reports a child that outlived its turn
-     * (`tools/delegate_tool.py`). Resolves with the child's stored id.
+     * ends. `finish` completes the child afterwards on its parent's stream,
+     * in frames that name no execution, as Hermes reports a child that
+     * outlived its turn. Resolves with the child's stored id.
      */
     async spawnBackgroundChild() {
       startStreaming()
-      const n = nextChild++
-      const childId = `20261013_120000_c${String(n).padStart(5, "0")}`
-      const callId = `call-delegate-${n}`
       const goal = "Watch the notes"
-      emit(turn.toolStart(callId, "delegate_task", { goal, background: true }))
-      store({
-        role: "assistant",
-        content: "",
-        finish_reason: "tool_calls",
-        tool_calls: [
-          {
-            id: callId,
-            type: "function",
-            function: {
-              name: "delegate_task",
-              arguments: JSON.stringify({ goal, background: true }),
-            },
-          },
-        ],
-      })
-      others.set(childId, {
-        rows: [],
-        title: goal,
-        parent: STORED_ID,
-        source: "subagent",
-      })
-      const identity = {
-        subagent_id: `sa-0-${n}`,
-        child_session_id: childId,
-        goal,
-        depth: 0,
-        task_index: 0,
-        task_count: 1,
-        model: "contract-model",
-      }
-      emit(turn.frame("subagent.start", identity))
-      const result = { status: "started", delegation_id: `delegation-${n}` }
-      emit(turn.toolComplete(callId, "delegate_task", result))
-      store({
-        role: "tool",
-        tool_call_id: callId,
-        tool_name: "delegate_task",
-        content: JSON.stringify(result),
+      const child = delegatedChild(goal)
+      const callId = `call-delegate-${child.n}`
+      delegateCall(callId, { goal, background: true })
+      child.report("spawn_requested", { text: goal })
+      child.report("start", { text: goal })
+      child.store({ role: "user", content: goal })
+      delegateResult(callId, {
+        status: "started",
+        delegation_id: `deleg_${child.n}`,
       })
       return {
-        childId,
-        finish: async () =>
-          emit(
-            turn.frame("subagent.complete", {
-              ...identity,
-              status: "completed",
-              summary: "Notes watched.",
-              duration_seconds: 3,
-            })
-          ),
+        childId: child.childId,
+        finish: async () => {
+          child.report("thinking")
+          child.store({
+            role: "assistant",
+            content: "Notes watched.",
+            finish_reason: "stop",
+          })
+          child.finish()
+          child.report("complete", {
+            status: "completed",
+            summary: "Notes watched.",
+            text: "Notes watched.",
+            duration_seconds: 3,
+          })
+        },
       }
     },
 
@@ -1227,10 +2483,12 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
     },
 
     /**
-     * A compaction inside the running turn, as Hermes runs one: `compacting`,
-     * the summary carrier it stores in place, then `compacted`. Resolves with
-     * the id the adapter names it by: the prompt's row and its count in the
-     * turn, as history names the carrier.
+     * A compaction inside the running turn, as Hermes' gateway runs one:
+     * `compacting`, the summary carrier it stores, then `compacted`. Every
+     * live row is written again under a new id, a user row keeping the
+     * admission it was sent as. Resolves with the id the adapter names the
+     * compaction by: its turn's admission and its count in the turn, as
+     * history names the carrier.
      */
     async compact() {
       startStreaming()
@@ -1249,13 +2507,24 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
         display_kind: "hidden",
         _compressed_summary: true,
       })
+      const moved = new Map<unknown, number>()
+      rows = rows.map((row) => {
+        const value = row as Record<string, unknown>
+        const id = nextRowId++
+        moved.set(value.id, id)
+        return { ...value, id }
+      })
+      turnRows = turnRows.map((id) => moved.get(id) ?? id)
       emit(
         turn.frame("status.update", {
           kind: "compacted",
           text: "Context compression complete",
         })
       )
-      return `hermes-row-${turnRows[0]}:compaction:${compactions}`
+      return hermesCompactionId(
+        hermesAdmissionMessageId(execution!.admission_id),
+        compactions
+      )
     },
 
     /** The wire contract's second model response: the final text. */
@@ -1264,19 +2533,30 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
       complete(text)
     },
 
-    /** The wire contract's questions, as `server_requests` asks and ends them. */
+    /**
+     * The wire contract's questions: a prompt the running turn waits on, as
+     * `PendingControls` raises and ends it; the prompts it holds back, as
+     * `server_requests` asks them.
+     */
     questions: {
       ask: () =>
-        new Promise<void>((settle) =>
-          request(
-            "clarify",
-            { question: "Proceed?", choices: ["yes", "no"] },
-            settle
-          )
-        ),
+        new Promise<void>((settle) => {
+          startStreaming()
+          const prompt = {
+            kind: "clarify",
+            prompt_id: `prompt-${nextPrompt++}`,
+            execution_generation: generation,
+            question: "Proceed?",
+            choices: ["yes", "no"],
+            multi_select: false,
+            timeout_s: 90,
+          }
+          waiting = { prompt, settle }
+          emit(turn.frame("clarify.request", prompt))
+        }),
       /** The clarify wait timed out: the tool returns and the turn runs on. */
       async withdraw() {
-        cancelOpen("timeout")
+        settlePrompt()
       },
       interrupted: () =>
         new Promise<void>((resolve) => {
@@ -1287,13 +2567,14 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
         }),
       /** The interrupted turn's thread stops: it completes interrupted. */
       async confirmInterrupt() {
-        running = false
-        streaming = false
         lost = false
-        emit(
-          turn.frame("message.complete", { text: "", status: "interrupted" })
+        settle(
+          turn.frame("message.complete", {
+            text: "",
+            outcome: "cancelled",
+            status: "interrupted",
+          })
         )
-        emit(turn.idle())
       },
       held: {
         sudo: async () => {
@@ -1340,7 +2621,7 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
       if (kind !== "runtime_authentication_required")
         throw new Error(`Hermes refuses a read only for its credential`)
       fault = "refused"
-      socket()?.close(AUTH_CLOSE_CODE)
+      socket()?.close(LOST_CLOSE_CODE)
     },
 
     nativeCalls: () => calls,
@@ -1348,6 +2629,51 @@ export function fakeHermes({ stored = true }: { stored?: boolean } = {}) {
     async dropLink() {
       fault = "down"
       socket()?.close(LOST_CLOSE_CODE)
+    },
+
+    /**
+     * Hermes' process dies uncleanly mid-turn and its socket with it: the
+     * turn's admission is recovered as `unknown`, its queue paused behind it
+     * (`paused: unknown_execution`), until a client acknowledges it. The link
+     * stays down until `restoreLink`.
+     */
+    crashMidTurn() {
+      const admission = execution?.admission_id ?? queued
+      if (admission === undefined) throw new Error("no turn is running")
+      lostTurn = { admission_id: admission, execution_generation: generation }
+      // The process that comes back streams in an epoch of its own.
+      epoch = `${FIRST_EPOCH}-restarted`
+      running = false
+      streaming = false
+      execution = undefined
+      queued = undefined
+      runningPrompt = undefined
+      open = undefined
+      waiting = undefined
+      fault = "down"
+      socket()?.close(LOST_CLOSE_CODE)
+    },
+
+    /** A turn an earlier Hermes process lost, already in the store. */
+    loseSetupTurn() {
+      lostTurn = {
+        admission_id: `admission-${++admissions}`,
+        execution_generation: generation,
+      }
+    },
+
+    refuseLostTurn() {
+      lostRefused = true
+    },
+
+    lostTurnsResolved: () => resolvedLost,
+
+    /**
+     * Hermes lets the Session's agent go, as a restart or an idle release
+     * does: its breakdown keeps the categories and loses the window.
+     */
+    releaseAgent() {
+      agentResident = false
     },
 
     async restoreLink() {

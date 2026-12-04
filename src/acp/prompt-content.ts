@@ -5,6 +5,7 @@ import {
   formatArtifactUri,
 } from "../../protocol/acp"
 import type { PromptPart } from "../core/member"
+import type { ServerResentAttachment } from "../core/runtime"
 
 /**
  * An inline image, audio clip or embedded file, each of which a client may send
@@ -29,16 +30,32 @@ function isStagedLink(uri: string) {
 /**
  * A rewind's blocks without the links it resent. A rewind resends the blocks
  * of the message it replaces, whose files the turn re-attaches from the row it
- * replaces, so the only links it takes are those into a stage it names.
+ * replaces, so the only links it takes are those into the stage it names,
+ * `hgw-attachment:<stageId>/…`: a stored file's own link, which history
+ * shows, is one it resent.
  */
 export function withoutResentLinks(
   prompt: readonly ContentBlock[],
-  staged: boolean
+  stageId: string | undefined
 ) {
+  const staged =
+    stageId === undefined
+      ? undefined
+      : `${HGW_ATTACHMENT_URI_SCHEME}${stageId}/`
   return prompt.filter(
     (block) =>
-      !ContentBlock.isResourceLink(block) || (staged && isStagedLink(block.uri))
+      !ContentBlock.isResourceLink(block) ||
+      (staged !== undefined && block.uri.startsWith(staged))
   )
+}
+
+/**
+ * A stored attachment's link, as history shows the message it belongs to:
+ * `hgw-attachment:` and its encoded id, which names no stage, as the gateway
+ * holds none of its bytes.
+ */
+export function storedAttachmentUri(attachmentId: string) {
+  return `${HGW_ATTACHMENT_URI_SCHEME}${encodeURIComponent(attachmentId)}`
 }
 
 /**
@@ -118,5 +135,35 @@ export function echoedParts(
     return artifactId === undefined
       ? part
       : { ...part, uri: formatArtifactUri(artifactId) }
+  })
+}
+
+/**
+ * The attachments a rewind's runtime re-sent, as the parts its echo shows
+ * after the prompt's own: an image as the Artifact its history replays as,
+ * and a file by its name under an `hgw-attachment:` link no stage names, as
+ * the gateway holds none of its bytes.
+ */
+export function resentParts(
+  resent: readonly ServerResentAttachment[]
+): PromptPart[] {
+  return resent.map((attachment, index): PromptPart => {
+    if (attachment.type === "image")
+      return {
+        kind: "attachment",
+        uri: formatArtifactUri(attachment.artifactId),
+        name: attachment.filename,
+        ...(attachment.mimeType === undefined
+          ? {}
+          : { mimeType: attachment.mimeType }),
+      }
+    return {
+      kind: "attachment",
+      uri: `${HGW_ATTACHMENT_URI_SCHEME}resent-${index}`,
+      name: attachment.name,
+      ...(attachment.contentType === undefined
+        ? {}
+        : { mimeType: attachment.contentType }),
+    }
   })
 }

@@ -39,6 +39,47 @@ function safeImage(url: string) {
     : undefined
 }
 
+/** The media type a `data:` URL names, where it is one a stored file may carry. */
+function dataUrlType(url: string) {
+  return url.match(
+    /^data:([A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*)[;,]/u
+  )?.[1]
+}
+
+type NativeFile = NonNullable<
+  Extract<NativeMessage, { type: "user" }>["files"]
+>[number]
+
+/**
+ * A prompt's files as a client reads them: an image inline, and any other
+ * file as the attachment its name and media type name, never its bytes or
+ * where OpenCode keeps it. A file without a name a client may show is left
+ * out.
+ */
+function projectFiles(messageId: string, files: readonly NativeFile[]) {
+  const images: SessionMessage["content"] = []
+  const attachments: NonNullable<SessionMessage["attachments"]> = []
+  files.forEach((file, index) => {
+    const filename = safeFilename(file.name)
+    const image = safeImage(file.uri)
+    if (image) {
+      images.push({ type: "image", image, ...(filename ? { filename } : {}) })
+      return
+    }
+    if (!filename) return
+    const contentType = dataUrlType(file.uri)
+    attachments.push({
+      id: `${messageId}:attachment:${index}`,
+      type: "file",
+      name: filename,
+      ...(contentType ? { contentType } : {}),
+      status: { type: "complete" },
+      content: [],
+    })
+  })
+  return { images, attachments }
+}
+
 /**
  * A native message as the messages a client reads: a response's reasoning is
  * its own thought, ahead of the response, as it streamed live.
@@ -82,21 +123,17 @@ function projectMessage(
 ): OpenCodeHistoryRow | undefined {
   const createdAt = openCodeTimestamp(message.time.created)
   if (message.type === "user") {
-    const content: SessionMessage["content"] = [
-      { type: "text", text: message.text },
-    ]
-    for (const file of message.files ?? []) {
-      const image = safeImage(file.uri)
-      if (image)
-        content.push({
-          type: "image",
-          image,
-          ...(safeFilename(file.name)
-            ? { filename: safeFilename(file.name) }
-            : {}),
-        })
+    const { images, attachments } = projectFiles(
+      message.id,
+      message.files ?? []
+    )
+    return {
+      id: message.id,
+      role: "user",
+      createdAt,
+      content: [{ type: "text", text: message.text }, ...images],
+      ...(attachments.length ? { attachments } : {}),
     }
-    return { id: message.id, role: "user", createdAt, content }
   }
   if (message.type === "assistant") {
     const content: SessionMessage["content"] = []

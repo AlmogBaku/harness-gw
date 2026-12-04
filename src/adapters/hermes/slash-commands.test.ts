@@ -10,7 +10,7 @@ import {
   HermesUnavailableError,
   type HermesRpcTransport,
 } from "./gateway"
-import { rpcRouter } from "./test-utils/rpc-router"
+import { gatewayRefusal, rpcRouter } from "./test-utils/rpc-router"
 
 const scope: SessionScope = {
   agentId: "writer",
@@ -22,14 +22,26 @@ const scope: SessionScope = {
  * The native run boundary over one transport: command routing is a submit-time
  * decision, so these cases drive it exactly as `run.ts` does.
  */
-function nativeFor(request: HermesRpcTransport["request"]) {
+function nativeFor(
+  request: HermesRpcTransport["request"],
+  compacted?: (scope: unknown) => void
+) {
   return new HermesNativeRuntime({
+    ...(compacted ? { compacted } : {}),
     transport: { request },
     attachments: {
-      ensure: async () => ({ liveSessionId: "live", running: false }),
+      ensure: async () => ({ running: false }),
       retain: async () => () => {},
-      subscribeLive: async () => () => {},
+      subscribe: async () => () => {},
       invalidate: () => {},
+      numbers: () => ({
+        revision: 2,
+        executionGeneration: 2,
+        subscriptionId: "sub",
+        lastSequence: 0,
+        replayEpoch: "epoch",
+      }),
+      updateNumbers: () => {},
     },
     interactions: {
       subscribePendingRequests: () => () => undefined,
@@ -43,7 +55,6 @@ function nativeFor(request: HermesRpcTransport["request"]) {
 
 it("projects native slash catalog names in order without duplicate or malformed entries", async () => {
   const router = rpcRouter({
-    "session.resume": async () => ({ session_id: "live", running: false }),
     "commands.catalog": async () => ({
       pairs: [
         ["/help", "Help"],
@@ -62,7 +73,10 @@ it("projects native slash catalog names in order without duplicate or malformed 
     { name: "skill", description: "Skill" },
   ])
   const catalogCall = router.calls("commands.catalog")[0]
-  expect(catalogCall?.params).toEqual({ session_id: "live", profile: "writer" })
+  expect(catalogCall?.params).toEqual({
+    session_id: "stored",
+    profile: "writer",
+  })
   expect(catalogCall?.maxResponseBytes).toEqual(expect.any(Number))
 })
 
@@ -100,6 +114,8 @@ const PAIRS = [
   ["/quit", "Quit"],
   ["/density", "Toggle compact display"],
   ["/writing-plans", "Write an implementation plan"],
+  ["/retry", "Retry the last message"],
+  ["/branch", "Branch the session"],
   ["/compress", "Compress context"],
 ]
 const CANON = {
@@ -113,15 +129,22 @@ const CANON = {
   "/exit": "/quit",
   "/density": "/density",
 }
-const surface = (desktop: string | null) => ({ argument_mode: null, desktop })
+const surface = (desktop: string | null, slashExec?: boolean) => ({
+  argument_mode: null,
+  desktop,
+  ...(slashExec === undefined ? {} : { slash_exec: slashExec }),
+})
 const DISPOSED_CATALOG = {
   pairs: PAIRS,
   canon: CANON,
   commands: {
-    "/help": surface(null),
-    "/h": surface(null),
-    "/compress": surface(null),
-    "/compact": surface(null),
+    "/help": surface(null, true),
+    "/h": surface(null, true),
+    // `slash.exec` refuses these three; AOS runs the last two itself.
+    "/retry": surface(null, false),
+    "/branch": surface(null, false),
+    "/compress": surface(null, false),
+    "/compact": surface(null, false),
     "/redraw": surface("terminal"),
     "/approve": surface("messaging"),
     "/insights": surface("advanced"),
@@ -143,7 +166,7 @@ it.each([
   [
     "with each command's surface",
     DISPOSED_CATALOG,
-    ["help", "insights", "writing-plans", "compress", "compact"],
+    ["help", "insights", "writing-plans", "branch", "compress", "compact"],
   ],
   [
     "without surfaces, as an older Hermes",
@@ -202,7 +225,7 @@ it("reports a malformed catalog as an outage instead of a refused command", asyn
   })
 
   await expect(
-    nativeFor(request).submit("live", {
+    nativeFor(request).submit({
       scope,
       text: "/help",
       turnId: "run",
@@ -218,19 +241,18 @@ it("routes an exact native command to slash.exec and exposes synchronous text", 
     throw new Error("unexpected RPC")
   })
   await expect(
-    nativeFor(request).submit("live", {
+    nativeFor(request).submit({
       scope,
       text: "/help details",
       turnId: "run",
     })
   ).resolves.toEqual({
     acknowledgement: "accepted",
-    status: "streaming",
     completion: { output: "<script>text only</script>" },
   })
   expect(request).toHaveBeenCalledWith(
     "slash.exec",
-    { command: "help details", session_id: "live" },
+    { command: "help details", session_id: "stored", profile: "writer" },
     { maxResponseBytes: expect.any(Number) }
   )
   expect(
@@ -251,14 +273,13 @@ it("preserves native prefill results for commands such as undo", async () => {
   })
 
   await expect(
-    nativeFor(request).submit("live", {
+    nativeFor(request).submit({
       scope,
       text: "/undo",
       turnId: "run",
     })
   ).resolves.toEqual({
     acknowledgement: "accepted",
-    status: "streaming",
     completion: {
       output: "Undid 1 turn.",
       composerPrefill: "Earlier question",
@@ -278,14 +299,13 @@ it("recognizes typed commands from the full native catalog", async () => {
   })
 
   await expect(
-    nativeFor(request).submit("live", {
+    nativeFor(request).submit({
       scope,
       text: "/command-256",
       turnId: "run",
     })
   ).resolves.toEqual({
     acknowledgement: "accepted",
-    status: "streaming",
     completion: { output: "Last command" },
   })
   expect(
@@ -316,7 +336,7 @@ it.each([
       throw new Error("unexpected RPC")
     })
 
-    await nativeFor(request).submit("live", {
+    await nativeFor(request).submit({
       scope,
       text,
       turnId: "run",
@@ -324,7 +344,7 @@ it.each([
 
     expect(request).toHaveBeenCalledWith(
       "slash.exec",
-      { command, session_id: "live" },
+      { command, session_id: "stored", profile: "writer" },
       { maxResponseBytes: expect.any(Number) }
     )
     expect(
@@ -345,6 +365,7 @@ it.each([
   ["a terminal command", DISPOSED_CATALOG, "/redraw", undefined],
   ["a terminal command's alias", DISPOSED_CATALOG, "/exit", undefined],
   ["a TUI-only command", DISPOSED_CATALOG, "/density", undefined],
+  ["a command slash.exec refuses", DISPOSED_CATALOG, "/retry", undefined],
 ])("runs %s typed only if AOS takes it", async (_, catalog, text, command) => {
   const request = vi.fn(async (method: string) => {
     if (method === "commands.catalog") return catalog
@@ -352,7 +373,7 @@ it.each([
     throw new Error("unexpected RPC")
   })
 
-  const outcome = await nativeFor(request).submit("live", {
+  const outcome = await nativeFor(request).submit({
     scope,
     text,
     turnId: "run",
@@ -370,11 +391,79 @@ it.each([
     expect(outcome).toMatchObject({ acknowledgement: "accepted" })
     expect(request).toHaveBeenCalledWith(
       "slash.exec",
-      { command, session_id: "live" },
+      { command, session_id: "stored", profile: "writer" },
       { maxResponseBytes: expect.any(Number) }
     )
   }
 })
+
+it.each([
+  [
+    "/compress keep the plan",
+    { focus: "keep the plan" },
+    {
+      summary: {
+        noop: false,
+        headline: "Compressed: 16 → 14 messages",
+        token_line: "Approx request size: ~640 → ~1,637 tokens",
+      },
+    },
+    "Compressed: 16 → 14 messages\nApprox request size: ~640 → ~1,637 tokens",
+    true,
+  ],
+  [
+    "/compact",
+    {},
+    // Nothing to remove: Hermes changed nothing (`status: "noop"`).
+    {
+      status: "noop",
+      summary: {
+        noop: true,
+        headline: "No changes from compression: 6 messages",
+        token_line: "Approx request size: ~10,007 tokens (unchanged)",
+        note: null,
+      },
+    },
+    "No changes from compression: 6 messages\nApprox request size: ~10,007 tokens (unchanged)",
+    false,
+  ],
+])(
+  "compacts the Session through its fenced write for %s, answering what Hermes did",
+  async (text, payload, receipt, output, rewrote) => {
+    const request = vi.fn(async (method: string) => {
+      if (method === "commands.catalog") return DISPOSED_CATALOG
+      if (method === "session.mutate")
+        return {
+          operation: "compress",
+          revision: 3,
+          execution_generation: 3,
+          ...receipt,
+        }
+      throw new Error("unexpected RPC")
+    })
+    const compacted = vi.fn()
+
+    const outcome = await nativeFor(request, compacted).submit({
+      scope,
+      text,
+      turnId: "run",
+    })
+
+    expect(outcome).toEqual({
+      acknowledgement: "accepted",
+      completion: { output },
+    })
+    // Only a compaction that rewrote the conversation moved its occupancy.
+    expect(compacted).toHaveBeenCalledTimes(rewrote ? 1 : 0)
+    expect(request).toHaveBeenCalledWith(
+      "session.mutate",
+      expect.objectContaining({ operation: "compress", payload })
+    )
+    expect(request.mock.calls.map(([method]) => method)).not.toContain(
+      "slash.exec"
+    )
+  }
+)
 
 it("keeps commands whose native descriptions exceed the public limit", async () => {
   const commands = await nativeSlashCommands(
@@ -393,12 +482,17 @@ it.each(["/unknown", "/constructor", " /help", "/helpful", "normal text"])(
     const request = vi.fn(async (method: string) =>
       method === "commands.catalog"
         ? { pairs: [["/help", "Help"]], canon: { "/help": "/help" } }
-        : { status: "streaming" }
+        : { admission_id: "admission-1", status: "queued" }
     )
-    await nativeFor(request).submit("live", { scope, text, turnId: "run" })
+    await nativeFor(request).submit({ scope, text, turnId: "run" })
     expect(request).toHaveBeenCalledWith(
       "prompt.submit",
-      { session_id: "live", text },
+      {
+        session_id: "stored",
+        profile: "writer",
+        submission_id: expect.any(String),
+        text,
+      },
       { signal: undefined }
     )
     expect(request.mock.calls.some(([method]) => method === "slash.exec")).toBe(
@@ -415,23 +509,36 @@ it.each([-32601, 4018])(
       if (method === "slash.exec") throw new HermesRpcRejectedError(code)
       if (method === "command.dispatch")
         return { type: "skill", name: "skill", message: "Expanded skill" }
-      return { status: "streaming" }
+      return { admission_id: "admission-1", status: "queued" }
     })
     await expect(
-      nativeFor(request).submit("live", {
+      nativeFor(request).submit({
         scope,
         text: "/skill arguments",
         turnId: "run",
       })
-    ).resolves.toEqual({ acknowledgement: "accepted", status: "streaming" })
+    ).resolves.toEqual({
+      acknowledgement: "accepted",
+      admissionId: "admission-1",
+    })
     expect(request).toHaveBeenCalledWith(
       "command.dispatch",
-      { session_id: "live", name: "skill", arg: "arguments" },
+      {
+        session_id: "stored",
+        profile: "writer",
+        name: "skill",
+        arg: "arguments",
+      },
       { maxResponseBytes: expect.any(Number) }
     )
     expect(request).toHaveBeenCalledWith(
       "prompt.submit",
-      { session_id: "live", text: "Expanded skill" },
+      {
+        session_id: "stored",
+        profile: "writer",
+        submission_id: expect.any(String),
+        text: "Expanded skill",
+      },
       { signal: undefined }
     )
   }
@@ -447,7 +554,7 @@ it.each([
       if (method === "commands.catalog") return { pairs: [["/help", "Help"]] }
       throw failure
     })
-    const submission = nativeFor(request).submit("live", {
+    const submission = nativeFor(request).submit({
       scope,
       text: "/help",
       turnId: "run",
@@ -475,19 +582,18 @@ it("follows native aliases and completes outputless synchronous commands", async
     }
   )
   await expect(
-    nativeFor(request).submit("live", {
+    nativeFor(request).submit({
       scope,
       text: "/help info",
       turnId: "run",
     })
   ).resolves.toEqual({
     acknowledgement: "accepted",
-    status: "streaming",
     completion: { output: "" },
   })
   expect(request).toHaveBeenCalledWith(
     "slash.exec",
-    { session_id: "live", command: "status more info" },
+    { session_id: "stored", profile: "writer", command: "status more info" },
     { maxResponseBytes: expect.any(Number) }
   )
 })
@@ -496,13 +602,16 @@ it("rejects recognized commands with attachments before any write and sends unkn
   const router = rpcRouter({
     "commands.catalog": async () => ({ pairs: [["/help", "Help"]] }),
     "session.events.since": async () => ({
-      epoch: "epoch-1",
-      last_seen: 0,
+      replay_epoch: "e1",
+      latest_seq: 0,
       truncated: false,
       events: [],
     }),
     "session.active_list": async () => ({ sessions: [] }),
-    "prompt.submit": async () => ({ status: "streaming" }),
+    "prompt.submit": async () => ({
+      admission_id: "admission-1",
+      status: "queued",
+    }),
   })
   const adapter = new HermesServerAdapter(router)
   const stage: ServerAttachmentStage = {
@@ -531,18 +640,18 @@ it("rejects recognized commands with attachments before any write and sends unkn
   // The recognized command never ran; the unknown one is an ordinary prompt.
   expect(router.calls("slash.exec")).toHaveLength(0)
   expect(router.calls("prompt.submit").map(({ params }) => params)).toEqual([
-    { session_id: "live-secret", text: "/unknown" },
+    {
+      session_id: "stored",
+      profile: "writer",
+      submission_id: expect.any(String),
+      text: "/unknown",
+    },
   ])
 })
 
-it("re-sends only the expansion when Hermes rejects the command's own submit as gone", async () => {
-  let resumes = 0
+it("re-sends only the expansion when Hermes refuses the command's own submit as unattached", async () => {
   let rejected = false
   const router = rpcRouter({
-    "session.resume": async () => {
-      resumes += 1
-      return { session_id: `live-${resumes}`, running: false }
-    },
     "commands.catalog": async () => ({ pairs: [["/skill", "Skill"]] }),
     "slash.exec": async () => ({
       type: "skill",
@@ -550,16 +659,16 @@ it("re-sends only the expansion when Hermes rejects the command's own submit as 
       message: "Expanded skill",
     }),
     "session.events.since": async () => ({
-      epoch: "epoch-1",
-      last_seen: 0,
+      replay_epoch: "e1",
+      latest_seq: 0,
       truncated: false,
       events: [],
     }),
     "session.active_list": async () => ({ sessions: [] }),
     "prompt.submit": async () => {
-      if (rejected) return { status: "streaming" }
+      if (rejected) return { admission_id: "admission-1", status: "queued" }
       rejected = true
-      throw new HermesRpcRejectedError(4001)
+      throw gatewayRefusal("permission_denied")
     },
   })
   const adapter = new HermesServerAdapter(router)
@@ -570,12 +679,17 @@ it("re-sends only the expansion when Hermes rejects the command's own submit as 
     prompt: "/skill arguments",
   })
 
-  // The command ran once; only the write Hermes refused is repeated, against
-  // the rebound live Session.
+  // The command ran once; only the write Hermes refused is repeated, as it
+  // was, once the Session is resumed on this socket again.
   expect(router.calls("commands.catalog")).toHaveLength(1)
   expect(router.calls("slash.exec")).toHaveLength(1)
-  expect(router.calls("prompt.submit").map(({ params }) => params)).toEqual([
-    { session_id: "live-1", text: "Expanded skill" },
-    { session_id: "live-2", text: "Expanded skill" },
-  ])
+  expect(router.calls("session.resume")).toHaveLength(2)
+  const [refused, resent] = router.calls("prompt.submit")
+  expect(refused?.params).toEqual({
+    session_id: "stored",
+    profile: "writer",
+    submission_id: expect.any(String),
+    text: "Expanded skill",
+  })
+  expect(resent?.params).toEqual(refused?.params)
 })
