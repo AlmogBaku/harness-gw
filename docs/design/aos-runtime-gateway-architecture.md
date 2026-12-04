@@ -355,7 +355,13 @@ cap 16 KiB (`src/routes/http.ts`). Stage registry: 256 entries, 300 s TTL
 ```json
 {
   "status": "ok" | "degraded",
-  "links": [{ "name": "<runtime-id>", "state": "ready" | "lost" }],
+  "links": [
+    {
+      "name": "<runtime-id>",
+      "state": "ready" | "lost",
+      "failure?": "runtime_authentication_required" | "unavailable" | …
+    }
+  ],
   "gauges": {
     "sockets": <number>,
     "memberships": <number>,
@@ -369,8 +375,10 @@ cap 16 KiB (`src/routes/http.ts`). Stage registry: 256 entries, 300 s TTL
 
 `status` is `"degraded"` when at least one native link is `lost`; the gateway
 always answers 200 — a link down degrades it, not restarts it. The `links`
-array has one entry per configured runtime; `gauges` are current process
-counters (`src/composition.ts`, `src/core/session-coordinator.ts`).
+array has one entry per configured runtime; a lost one carries `failure`, the
+kind of failure that holds it down, where its runtime knows it
+(`ServerLink.failure`). `gauges` are current process counters
+(`src/composition.ts`, `src/core/session-coordinator.ts`).
 
 Guest mirrors the same routes under `/api/v1/` with authorization and
 smaller staging limits (`src/guest/context.ts`).

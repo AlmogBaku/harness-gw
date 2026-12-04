@@ -98,7 +98,7 @@ describe("createLink", () => {
     link.dispose()
   })
 
-  it("stays lost on refused credentials until its upstream turns ready, warning once per kind", async () => {
+  it("stays lost on refused credentials until its upstream turns ready, saying so, warning once per kind", async () => {
     const clock = useFakeClock()
     vi.spyOn(Math, "random").mockReturnValue(0.5)
     const refused = new Error("refused")
@@ -130,6 +130,7 @@ describe("createLink", () => {
 
     await clock.advance(60_000)
     expect(dial).toHaveBeenCalledTimes(1)
+    expect(link.failure()).toBe("runtime_authentication_required")
     // Each time the upstream turns ready the link dials once more.
     turnReady()
     await clock.advance(0)
@@ -140,6 +141,7 @@ describe("createLink", () => {
     await clock.advance(500)
     expect(dial).toHaveBeenCalledTimes(4)
     expect(link.state()).toBe("ready")
+    expect(link.failure()).toBeUndefined()
     expect(
       logs
         .records()

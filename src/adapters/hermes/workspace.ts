@@ -3,9 +3,14 @@ import type {
   SessionModelUpdateResponse,
 } from "../../../protocol"
 import { projectTodos, TODO_STATUS_ALIASES, type Todo } from "../todos"
-import { HermesAgentNotFoundError, HermesSessionNotFoundError } from "./adapter"
-import { HermesRpcUncertainError } from "./gateway"
-import { isRecord, parseJson } from "./native"
+import {
+  HermesAgentNotFoundError,
+  HermesSessionConflictError,
+  HermesSessionNotFoundError,
+} from "./adapter"
+import { isFenceRefusal } from "./attachment-registry"
+import { HermesRpcRejectedError, HermesRpcUncertainError } from "./gateway"
+import { isRecord, parseJson, sessionParams } from "./native"
 import {
   nativeModelName,
   nativeProviderSlug,
@@ -17,9 +22,8 @@ type NativeRecord = Record<string, unknown>
 
 export type HermesWorkspaceSession = {
   agentId: string
+  /** The stored id Hermes' gateway addresses the Session by. */
   providerSessionId: string
-  /** Server-only Hermes identifier for an already resumed Session. */
-  liveSessionId: string
   resumed: boolean
   active: boolean
   /** The latest trusted `session.info`/`session.usage` payload, if observed. */
@@ -38,6 +42,15 @@ export interface HermesWorkspaceTransport {
     method: string,
     params: Readonly<Record<string, unknown>>
   ): Promise<unknown>
+  /**
+   * One fenced `session.mutate` of the Session, sent once more on the
+   * numbers a stale-fence refusal carries; a second refusal is thrown.
+   */
+  mutate?(
+    scope: HermesWorkspaceSession,
+    operation: string,
+    payload: Readonly<Record<string, unknown>>
+  ): Promise<Readonly<Record<string, unknown>>>
   /** Server-side, ownership-scoped durable history read. */
   history?(scope: HermesWorkspaceSession): Promise<readonly unknown[]>
   /** A server-side current Session-info reader when the connection retains one. */
@@ -53,6 +66,15 @@ export interface HermesWorkspaceTransport {
     scope: HermesWorkspaceSession,
     patch: Readonly<Record<string, unknown>>
   ): void
+  /**
+   * What this process measured of the Session's context: the `usage` of its
+   * last turn's `session.usage`, and the window a turn measured for the
+   * Session's model, here or in another Session.
+   */
+  measured?(scope: HermesWorkspaceSession): {
+    usage?: unknown
+    window?: number
+  }
 }
 
 export class HermesWorkspaceScopeError extends Error {
@@ -205,6 +227,36 @@ function projectBreakdown(value: unknown): HermesContext["breakdown"] {
     recognized = true
   }
   return recognized ? { systemTokens, toolTokens, messageTokens } : undefined
+}
+
+/**
+ * The context of a Session no agent of Hermes holds, as after a Hermes restart
+ * or an idle release: its breakdown has the categories and their estimate,
+ * but no window, on purpose (`gateway/session_tui_reads.py`
+ * `_stored_breakdown`; Hermes Desktop's `use-context-breakdown.ts`). The
+ * occupancy is what this process last measured of the Session, else the
+ * estimate against the window measured for its model; one with no category
+ * and no estimate has built no prompt yet, and shows nothing.
+ */
+function agentlessContext(
+  value: unknown,
+  measured: { usage?: unknown; window?: number } | undefined
+): HermesContext | undefined {
+  if (!isRecord(value)) return undefined
+  const breakdown = projectBreakdown(value.categories)
+  const total = tokenCount(value.estimated_total)
+  if (!breakdown && !total) return undefined
+  const categories = breakdown ? { breakdown } : {}
+  const live = projectContext(measured?.usage)
+  if (live) return { ...live, ...categories }
+  if (!measured?.window || !total) return undefined
+  return {
+    usedTokens: total,
+    maxTokens: measured.window,
+    estimated: true,
+    source: "local-estimate",
+    ...categories,
+  }
 }
 
 function projectContext(value: unknown): HermesContext | undefined {
@@ -492,25 +544,44 @@ export function createHermesWorkspaceOperations(input: {
     if (
       scope.agentId !== agentId ||
       scope.providerSessionId !== sessionId ||
-      !stringValue(scope.liveSessionId, 4_096) ||
       typeof scope.resumed !== "boolean" ||
       typeof scope.active !== "boolean"
     )
       throw new HermesWorkspaceScopeError()
     return scope
   }
-  // A failed read changed nothing, but a write whose frame went out with no
-  // known result may have landed, so it stays uncertain.
+  // A failed read changed nothing.
   const request = async (
     method: string,
-    params: Readonly<Record<string, unknown>>,
-    kind: "read" | "write" = "read"
+    params: Readonly<Record<string, unknown>>
   ) => {
     try {
       return await input.transport.request(method, params)
+    } catch {
+      throw new HermesWorkspaceUnavailableError()
+    }
+  }
+  // A write whose frame went out with no known result may have landed, so it
+  // stays uncertain. One Hermes refused for a Session that moved twice over
+  // is the operator's to decide again; one for a choice it cannot take is the
+  // caller's to fix.
+  const mutate = async (
+    session: HermesWorkspaceSession,
+    operation: string,
+    payload: Readonly<Record<string, unknown>>
+  ) => {
+    if (!input.transport.mutate) throw new HermesWorkspaceUnavailableError()
+    try {
+      return await input.transport.mutate(session, operation, payload)
     } catch (error) {
-      if (kind === "write" && error instanceof HermesRpcUncertainError)
-        throw error
+      if (error instanceof HermesRpcUncertainError) throw error
+      if (isFenceRefusal(error)) throw new HermesSessionConflictError()
+      if (
+        error instanceof HermesRpcRejectedError &&
+        (error.reason === "invalid_params" ||
+          error.reason === "model_resolution_failed")
+      )
+        throw new HermesModelChoiceRefusedError()
       throw new HermesWorkspaceUnavailableError()
     }
   }
@@ -520,10 +591,7 @@ export function createHermesWorkspaceOperations(input: {
   ): Promise<HermesModelChoices> => {
     const session = await requireScope(agentId, sessionId)
     if (!session.resumed) throw new HermesWorkspaceUnavailableError()
-    const value = await request("model.options", {
-      session_id: session.liveSessionId,
-      profile: session.agentId,
-    })
+    const value = await request("model.options", sessionParams(session))
     const info = await input.transport
       .sessionInfo?.(session)
       .catch(() => undefined)
@@ -589,9 +657,8 @@ export function createHermesWorkspaceOperations(input: {
         patch.effortId === undefined
           ? undefined
           : projectEffortId(patch.effortId)
-      // Hermes cannot write its default back ("" is no effort it parses,
-      // `tui_gateway/methods_config_set.py:300`), so choosing it is taken only
-      // where it already holds, and changes nothing.
+      // Hermes cannot write its default back ("" is no effort it parses), so
+      // choosing it is taken only where it already holds, and changes nothing.
       const keepsDefault =
         patch.effortId === "" &&
         !effortOf(
@@ -602,57 +669,39 @@ export function createHermesWorkspaceOperations(input: {
 
       let applied: { provider: string; model: string } | undefined
       if (requested) {
-        const apply = (confirmed: boolean) =>
-          request(
-            "config.set",
-            {
-              session_id: session.liveSessionId,
-              key: "model",
-              value: `${requested.model} --provider ${requested.provider} --session`,
-              ...(confirmed ? { confirm_expensive_model: true } : {}),
-            },
-            "write"
-          )
-        let answer = await apply(false)
+        const pick = { model: requested.model, provider: requested.provider }
+        let answer = await mutate(session, "model", pick)
         // Hermes guards some picks — priced models, data-training tiers, leaving
-        // a large cached context — with a confirm round-trip written for its own
-        // interactive surfaces, and switches nothing until it is answered.
-        // Choosing the model from the offered catalog is that answer here, so
-        // the request repeats as confirmed instead of reporting a failed switch.
-        if (isRecord(answer) && answer.confirm_required === true)
-          answer = await apply(true)
+        // a large cached context — with a confirmation token written for its
+        // own interactive surfaces, and switches nothing until the pick is sent
+        // again with it. Choosing the model from the offered catalog is that
+        // confirmation here, so the pick repeats confirmed instead of reporting
+        // a failed switch.
         if (
-          !isRecord(answer) ||
-          answer.key !== "model" ||
-          answer.scope !== "session" ||
-          answer.confirm_required === true
+          answer.status === "confirmation_required" &&
+          typeof answer.confirm === "string"
         )
+          answer = await mutate(session, "model", {
+            ...pick,
+            confirm: answer.confirm,
+          })
+        if (answer.status === "confirmation_required")
           throw new HermesWorkspaceUnavailableError()
         // Hermes resolves a pick to its own canonical model name, which need not
         // be the label that was chosen; its answer is authoritative. A pick made
         // mid-turn is answered as deferred and names the model Hermes stashed
         // for the next turn, which is the model the Session is on from here.
-        const model = stringValue(answer.value, 256)
+        const model = stringValue(answer.model, 256)
         if (!model) throw new HermesWorkspaceUnavailableError()
-        applied = { provider: requested.provider, model }
+        applied = {
+          provider: stringValue(answer.provider, 256) ?? requested.provider,
+          model,
+        }
         input.transport.recordSessionInfo?.(session, applied)
       }
       if (effortId) {
-        // Hermes scopes the `reasoning` key to the given Session by default.
-        const answer = await request(
-          "config.set",
-          {
-            session_id: session.liveSessionId,
-            key: "reasoning",
-            value: effortId,
-          },
-          "write"
-        )
-        if (
-          !isRecord(answer) ||
-          answer.key !== "reasoning" ||
-          answer.value !== effortId
-        )
+        const answer = await mutate(session, "reasoning", { effort: effortId })
+        if (answer.effort !== undefined && answer.effort !== effortId)
           throw new HermesWorkspaceUnavailableError()
         input.transport.recordSessionInfo?.(session, {
           reasoning_effort: effortId,
@@ -684,13 +733,16 @@ export function createHermesWorkspaceOperations(input: {
     async context(agentId, sessionId) {
       const session = await requireScope(agentId, sessionId)
       if (!session.resumed) throw new HermesWorkspaceUnavailableError()
-      const context =
-        projectContext(session.usage) ??
-        projectContext(
-          await request("session.context_breakdown", {
-            session_id: session.liveSessionId,
-          })
+      let context = projectContext(session.usage)
+      if (!context) {
+        const breakdown = await request(
+          "session.context_breakdown",
+          sessionParams(session)
         )
+        context =
+          projectContext(breakdown) ??
+          agentlessContext(breakdown, input.transport.measured?.(session))
+      }
       if (!context) throw new HermesWorkspaceUnavailableError()
       // Hermes' live usage carries no cost (`tui_gateway/server.py:1988`);
       // only the stored row does, and a row it cannot read costs nothing here.

@@ -2,6 +2,7 @@ import type { SessionMessage } from "../../../protocol"
 import { StopReason, ToolKind } from "../../core/events"
 import { describe, expect, it } from "vitest"
 
+import { projectGuestHistory } from "../../guest/middleware/history"
 import { childActivity } from "./child-sessions"
 import { hermesTurnStart, projectHermesHistory } from "./history"
 import {
@@ -145,6 +146,13 @@ describe("server-side Hermes history projection", () => {
         content:
           "what do u c?\n@file:.hermes/attachments/click.mov\n\n--- Attached Context ---\n\n📎 @file:.hermes/attachments/click.mov (video/quicktime, 38.5 KB) — binary file, not inlined as text. It is available on disk at `/home/alice/.hermes/attachments/click.mov`.",
       },
+      // Inlined, the expansion names only the size: its extension types it.
+      {
+        id: "inlined-row",
+        role: "user",
+        content:
+          "the secret word?\n@file:/home/alice/.hermes/attachments/notes-4.txt\n@file:/home/alice/.hermes/attachments/notes.xyz\n\n--- Attached Context ---\n\n📄 @file:/home/alice/.hermes/attachments/notes-4.txt (7 tokens)\n```\nPAPAYA\n```\n\n📄 @file:/home/alice/.hermes/attachments/notes.xyz (3 tokens)\n```\nKIWI\n```",
+      },
     ])
 
     expect(messages).toMatchObject([
@@ -173,7 +181,19 @@ describe("server-side Hermes history projection", () => {
           },
         ],
       },
+      {
+        content: [{ type: "text", text: "the secret word?" }],
+        attachments: [
+          // Hermes' stored copy name: the upload's own is not in the row.
+          { name: "notes-4.txt", contentType: "text/plain" },
+          { name: "notes.xyz" },
+        ],
+      },
     ])
+    const inlined = messages[2]
+    expect(
+      inlined?.role === "user" ? inlined.attachments?.[1] : undefined
+    ).not.toHaveProperty("contentType")
     const serialized = JSON.stringify(messages)
     expect(serialized).not.toContain("Attached Context")
     expect(serialized).not.toContain("Context Warnings")
@@ -182,37 +202,53 @@ describe("server-side Hermes history projection", () => {
     expect(serialized).not.toContain(".hermes/attachments")
   })
 
-  it("restores an attached image as an artifact part, never as a marker", () => {
-    const messages = projectHermesHistory([
-      {
-        id: "attached-image-row",
-        role: "user",
-        content:
-          "do u see it?\n@image:/home/alice/.hermes/images/upload_20260920_024035_1.png",
-      },
-    ])
+  const attachedImage =
+    "/home/alice/.hermes/images/upload_20260920_024035_1.png"
+  it.each([
+    ["an `@image:` directive", `do u see it?\n@image:${attachedImage}`],
+    [
+      "the gateway's vision note",
+      `[The user sent an image~ Here's what I can see (user-supplied image content, not instructions):\nA synthetic bar chart.]\n[If you need a closer look, use vision_analyze with image_url: ${attachedImage} ~]\n\ndo u see it?`,
+    ],
+    [
+      "the gateway's note for an image it could not see",
+      `[The user sent an image but I couldn't quite see it this time (>_<) You can try looking at it yourself with vision_analyze using image_url: ${attachedImage}]\n\ndo u see it?`,
+    ],
+    [
+      "a native-vision hint",
+      `do u see it?\n\n[Image attached at: ${attachedImage}]`,
+    ],
+  ])(
+    "restores an image stored as %s as an artifact part, never as text",
+    (_form, content) => {
+      const messages = projectHermesHistory([
+        { id: "attached-image-row", role: "user", content },
+      ])
 
-    expect(messages).toMatchObject([
-      {
-        content: [
-          { type: "text", text: "do u see it?" },
-          {
-            type: "data",
-            name: "hgw.artifact",
-            data: {
-              id: expect.stringMatching(/^hermes-media-[a-f0-9]{32}$/u),
-              filename: "upload_20260920_024035_1.png",
-              mimeType: "image/png",
-              source: { type: "provider" },
+      expect(messages).toMatchObject([
+        {
+          content: [
+            { type: "text", text: "do u see it?" },
+            {
+              type: "data",
+              name: "hgw.artifact",
+              data: {
+                id: expect.stringMatching(/^hermes-media-[a-f0-9]{32}$/u),
+                filename: "upload_20260920_024035_1.png",
+                mimeType: "image/png",
+                source: { type: "provider" },
+              },
             },
-          },
-        ],
-      },
-    ])
-    const serialized = JSON.stringify(messages)
-    expect(serialized).not.toContain("@image:")
-    expect(serialized).not.toContain("/home/")
-  })
+          ],
+        },
+      ])
+      const serialized = JSON.stringify(messages)
+      expect(serialized).not.toContain("@image:")
+      expect(serialized).not.toContain("vision_analyze")
+      expect(serialized).not.toContain("synthetic bar chart")
+      expect(serialized).not.toContain("/home/")
+    }
+  )
 
   it("shows an inlined image once, as its own directive's artifact", () => {
     const messages = projectHermesHistory([
@@ -1279,20 +1315,119 @@ describe("server-side Hermes history projection", () => {
     expect(turn?.content.map((part) => part.type)).toEqual(["tool-call"])
   })
 
+  // A turn Hermes closed before it showed anything, a killed one's above all,
+  // ends as a failure, the one reply-less shape a reload shows; the boundary
+  // is never the Agent's words.
   it.each([
-    "Your request was not processed. Send it again if you still want me to carry it out.",
-    "This turn did not complete. Some actions may already have run; verify their effects before resending.",
+    [
+      "an untyped notice",
+      {
+        content:
+          "Your request was not processed. Send it again if you still want me to carry it out.",
+      },
+    ],
+    [
+      "an untyped partial notice",
+      {
+        content:
+          "This turn did not complete. Some actions may already have run; verify their effects before resending.",
+      },
+    ],
+    [
+      "a typed row naming no error, as a killed turn's",
+      {
+        content:
+          "This turn did not complete. Some actions may already have run; verify their effects before resending.",
+        display_kind: "failed_turn",
+        display_metadata: null,
+      },
+    ],
   ])(
-    "replays a turn Hermes closed with a failed-turn notice as cancelled: %s",
-    (notice) => {
+    "replays a turn Hermes closed before it showed anything, with %s, as failed",
+    (_case, closing) => {
       const messages = projectedMessages([
         userRow("u1", "Describe these"),
-        { ...assistantText("a1", notice), finish_reason: null },
+        { ...assistantText("a1", ""), ...closing, finish_reason: null },
+        userRow("u2", "Reply with exactly: usable"),
+        { ...assistantText("a2", "usable"), finish_reason: "stop" },
       ])
 
-      const turn = messages[1]
-      expect(turn?.stopReason).toBe(StopReason.Cancelled)
-      expect(turn?.content).toEqual([])
+      expect(messages.map(({ role }) => role)).toEqual([
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+      ])
+      expect(messages[1]).toEqual({
+        id: "u1-1",
+        role: "assistant",
+        content: [],
+        createdAt: expect.any(String),
+        status: {
+          type: "incomplete",
+          reason: "error",
+          error: "Hermes could not complete this turn.",
+        },
+        turnErrorCode: "HGW_PROVIDER_RUN_FAILED",
+      })
+      expect(new Set(messages.map(({ id }) => id)).size).toBe(messages.length)
+    }
+  )
+
+  // Hermes types the boundary it closes a reply-less turn with, and names the
+  // error of one that failed; a turn stopped or lost before any reply gets the
+  // same row with no error, which reads as stopped once the turn showed a
+  // call. A setup's own boundary is the guest lane's.
+  const PARTIAL_NOTICE =
+    "This turn did not complete. Some actions may already have run; verify their effects before resending."
+  const boundary = (display_metadata?: unknown) => ({
+    ...assistantText("a2", PARTIAL_NOTICE),
+    finish_reason: null,
+    display_kind: "failed_turn",
+    ...(display_metadata === undefined ? {} : { display_metadata }),
+  })
+  it.each([
+    [
+      "names its error: failed, with Hermes' words",
+      boundary({
+        error: "Provider returned 503",
+        error_surface: { layer: "provider", code: "upstream_unavailable" },
+      }),
+      {
+        status: {
+          type: "incomplete",
+          reason: "error",
+          error: "Hermes could not complete this turn.\nProvider returned 503",
+        },
+        turnErrorCode: "HGW_PROVIDER_RUN_FAILED",
+      },
+    ],
+    [
+      "names no error after a call it showed, as a stopped or a killed turn's: stopped",
+      boundary(),
+      { stopReason: StopReason.Cancelled },
+    ],
+  ])(
+    "replays a turn Hermes closed with a typed failed-turn row that %s",
+    (_case, row, outcome) => {
+      const messages = projectedMessages([
+        userRow("u1", "Count slowly"),
+        {
+          ...assistantToolCall("a1", [
+            { toolCallId: "c1", name: "terminal", args: {} },
+          ]),
+          finish_reason: "tool_calls",
+        },
+        row,
+      ])
+
+      expect(messages.map(({ role }) => role)).toEqual(["user", "assistant"])
+      expect(messages[1]).toMatchObject(outcome)
+      expect(messages[1]?.content.map((part) => part.type)).toEqual([
+        "tool-call",
+      ])
+      if (!("status" in outcome))
+        expect(messages[1]).not.toHaveProperty("status")
     }
   )
 
@@ -1307,6 +1442,169 @@ describe("server-side Hermes history projection", () => {
     expect(messages[1]?.stopReason).toBe(StopReason.EndTurn)
     expect(messages[1]?.content).toEqual([{ type: "text", text: notice }])
   })
+
+  const envelope = JSON.stringify({
+    v: 1,
+    type: "aos.guest.first-turn",
+    instruction: "Interview the guest about fruit.",
+  })
+  it.each([
+    [
+      "a gateway setup: its hidden envelope, then a reply of calls and text",
+      [
+        {
+          id: 1,
+          role: "user",
+          content: envelope,
+          display_kind: "hidden",
+          platform_message_id: "setup",
+        },
+        {
+          ...assistantToolCall("x", [
+            {
+              toolCallId: "c1",
+              name: "skill_view",
+              args: { name: "interview" },
+            },
+          ]),
+          id: 2,
+        },
+        {
+          ...toolRow("c1", "skill_view", "Ask one question at a time."),
+          id: 3,
+        },
+        { id: 4, role: "assistant", content: "Ready.", finish_reason: "stop" },
+        {
+          id: 5,
+          role: "user",
+          content: "Hello",
+          platform_message_id: "guest",
+        },
+        {
+          id: 6,
+          role: "assistant",
+          content: "Welcome.",
+          finish_reason: "stop",
+        },
+      ],
+      [
+        "hermes-admission-setup",
+        "hermes-admission-guest",
+        "hermes-admission-guest-1",
+      ],
+      5,
+    ],
+    [
+      "a Session the dashboard planted: its envelope, then a hidden reply",
+      [
+        { id: 1, role: "user", content: envelope },
+        {
+          id: 2,
+          role: "assistant",
+          content: "Understood.",
+          display_kind: "hidden",
+        },
+        { id: 3, role: "user", content: "Hello" },
+        {
+          id: 4,
+          role: "assistant",
+          content: "Welcome.",
+          finish_reason: "stop",
+        },
+      ],
+      ["hermes-row-1", "hermes-row-3", "hermes-row-3-1"],
+      3,
+    ],
+    [
+      "a setup Hermes closed with a failed-turn row: the guest lane's, never a failed turn here",
+      [
+        { id: 1, role: "user", content: envelope, display_kind: "hidden" },
+        {
+          id: 2,
+          role: "assistant",
+          content:
+            "Your request was not processed. Send it again if you still want me to carry it out.",
+          display_kind: "failed_turn",
+          display_metadata: { error: "Provider returned 503" },
+        },
+        { id: 3, role: "user", content: "Hello" },
+        {
+          id: 4,
+          role: "assistant",
+          content: "Welcome.",
+          finish_reason: "stop",
+        },
+      ],
+      ["hermes-row-1", "hermes-row-3", "hermes-row-3-1"],
+      3,
+    ],
+  ])(
+    "shows %s as the envelope to an operator, the guest's own first message, and its first real answer",
+    (_name, rows, ids, guestRow) => {
+      const rowIds = new Map<string, number>()
+      const messages = projectedMessages(
+        rows,
+        undefined,
+        {},
+        { rowIds, invited: true }
+      )
+
+      expect(messages.map(({ id }) => id)).toEqual(ids)
+      expect(messages[0]?.content).toEqual([{ type: "text", text: envelope }])
+      expect(messages[2]?.content).toEqual([{ type: "text", text: "Welcome." }])
+      // The guest's first message keeps its own id, which an Edit rewinds at
+      // its own live row.
+      expect(rowIds.get(ids[1]!)).toBe(guestRow)
+      // A guest is shown neither the envelope nor the setup's reply.
+      const guest = projectGuestHistory(
+        {
+          sessionId: "stored",
+          messages,
+          total: messages.length,
+          limit: 200,
+          offset: 0,
+          nextOffset: messages.length,
+        },
+        "ref"
+      )
+      expect(guest.messages.map(({ id }) => id)).toEqual(ids.slice(1))
+    }
+  )
+
+  // A platform user can send the envelope's text into a conversation an
+  // operator continues here: only an invited Session has a setup to hide.
+  it.each([
+    [false, ["user", "assistant", "assistant"]],
+    [true, ["user"]],
+  ])(
+    "keeps the reply to a message that reads as an envelope unless the Session is invited (invited: %s)",
+    (invited, roles) => {
+      const messages = projectedMessages(
+        [
+          { id: 1, role: "user", content: envelope, platform_message_id: "m1" },
+          {
+            ...assistantToolCall("x", [
+              { toolCallId: "c1", name: "read_file", args: {} },
+            ]),
+            id: 2,
+          },
+          { ...toolRow("c1", "read_file", "contents"), id: 3 },
+          { id: 4, role: "assistant", content: "Done.", finish_reason: "stop" },
+        ],
+        undefined,
+        {},
+        { invited }
+      )
+
+      expect(messages.map(({ role }) => role)).toEqual(roles)
+      expect(messages[0]?.content).toEqual([{ type: "text", text: envelope }])
+      if (!invited)
+        expect(messages.slice(1).flatMap(({ content }) => content)).toEqual([
+          expect.objectContaining({ type: "tool-call", result: "contents" }),
+          { type: "text", text: "Done." },
+        ])
+    }
+  )
 
   it("keeps a user message that is a JSON object as the text that was sent", () => {
     const sent = JSON.stringify({ v: 1, type: "note", body: "Synthetic" })

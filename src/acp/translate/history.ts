@@ -27,6 +27,7 @@ import {
   update,
 } from "./updates"
 import { translateChildUpdate } from "./children"
+import { storedAttachmentUri } from "../prompt-content"
 
 type MessagePart = SessionMessage["content"][number]
 type ToolCallPart = Extract<MessagePart, { type: "tool-call" }>
@@ -63,6 +64,24 @@ function contentBlocks(parts: readonly MessagePart[]): Built<ContentBlock>[] {
   return parts.flatMap((part) =>
     part.type === "text" ? [{ type: "text", text: part.text }] : []
   )
+}
+
+/**
+ * A stored message's files as the `resource_link`s that follow its text, as
+ * its live echo showed them: each by its stored name and content type, under
+ * the link its stored id makes (`storedAttachmentUri`).
+ */
+function attachmentBlocks(
+  attachments: SessionMessage["attachments"]
+): Built<ContentBlock>[] {
+  return (attachments ?? []).map((attachment) => ({
+    type: "resource_link",
+    uri: storedAttachmentUri(attachment.id),
+    name: attachment.name,
+    ...(attachment.contentType === undefined
+      ? {}
+      : { mimeType: attachment.contentType }),
+  }))
 }
 
 /**
@@ -312,7 +331,10 @@ export const translateHistory = ((history) => {
         update({
           sessionUpdate: "user_message",
           messageId: message.id,
-          content: contentBlocks(message.content),
+          content: [
+            ...contentBlocks(message.content),
+            ...attachmentBlocks(message.attachments),
+          ],
         })
       )
       // The turn exists before anything lands on it, so the attachment it

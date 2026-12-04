@@ -255,6 +255,7 @@ describe("OpenClaw client", () => {
     await clock.advance(60_000)
     expect(gateways).toHaveLength(1)
     expect(client.link.state()).toBe("lost")
+    expect(client.link.failure()).toBe("runtime_authentication_required")
 
     const second = client.start()
     await clock.advance(0)

@@ -41,6 +41,7 @@ import {
   ServerTurnUncertainError,
   type RecoveryRequest,
   type ServerAttachmentStage,
+  type ServerResentAttachment,
   type ServerRuntime,
   type ServerTurnEngine,
   type ServerTurnHandle,
@@ -147,6 +148,13 @@ export type CoordinatedTurnSubscription = {
   messageId?: string
   /** How many of `events` the journal buffered before the live ones. */
   replayed?: number
+  /**
+   * A Stop asked while the turn's admission was in flight stopped it as it
+   * landed.
+   */
+  stopAsked?: true
+  /** What the runtime re-sent of the message a rewind replaces (`start`). */
+  resentAttachments?: readonly ServerResentAttachment[]
 }
 
 /**
@@ -499,8 +507,22 @@ export function turnMachine(logger: Logger, clock: Clock, hooks: TurnHooks) {
 
 type Turn = {
   owner: Owner<ReturnType<typeof turnMachine>>
+  /** The Session the turn is, as its first admission or send named it. */
+  scope: SessionScope
   /** The turnId an admission in flight admits. */
   admission?: string
+  /**
+   * The sends in flight, from their `start` to the end of their admission,
+   * their `prepare` included.
+   */
+  sending: number
+  /**
+   * The generation a Stop was asked at while the turn was in flight: a send
+   * being prepared or admitted, any admission, or a start no answer
+   * confirmed. A send not yet sent is refused; the turn an admission at that
+   * generation lands is stopped (`#landStop`).
+   */
+  stopAsked?: number
   /**
    * The principal whose admission started the turn, kept across every segment
    * whoever answers. A turn this gateway recovered or adopted has no starter.
@@ -530,6 +552,25 @@ function turnExecution(turn: Turn) {
 
 /** An admission in flight, and the generation it must land at. */
 type Admission = { turn: Turn; generation: number }
+
+/** Whether a turn rests idle with no send, its `prepare` included, in flight. */
+function atRest(turn: Turn) {
+  return turn.sending === 0 && turn.owner.actor.getSnapshot().value === "idle"
+}
+
+/**
+ * Whether a Session's turn is in flight with nothing a Stop can stop yet: a
+ * send being prepared or awaiting its admission, an admission, or a start no
+ * answer confirmed.
+ */
+function inFlight(turn: Turn) {
+  const { value } = turn.owner.actor.getSnapshot()
+  return (
+    value === "admitting" ||
+    value === "uncertain" ||
+    (value === "idle" && turn.sending > 0)
+  )
+}
 
 /** A logger whose every line names the turn `turnId` reads when it writes. */
 function namingTurn(logger: Logger, turnId: () => string | undefined): Logger {
@@ -564,6 +605,8 @@ type Segment = {
   reader?: AsyncIterator<TurnEvent>
   /** Its last word was a failure only Stop ends, and it has not run on since. */
   awaitingStop?: boolean
+  /** A Stop asked while its admission was in flight reached it as it landed. */
+  stopAsked?: true
   fanout: SubscriberFanout<SequencedTurnEvent>
   journal?: SegmentJournal
   nextSequence: number
@@ -1281,9 +1324,22 @@ export class SessionCoordinator {
   }
 
   /**
-   * Settles once the Session's turn rests idle: at once when it does, at its
-   * move to idle, and once the Session is dropped. `signal` rejects it with
-   * its reason.
+   * Whether the Session's turn rests idle with nothing in flight that could
+   * start one: no send, its `prepare` included, and no admission.
+   */
+  atRest(scope: Pick<SessionScope, "agentId" | "providerSessionId">) {
+    return this.#atRest(scopeKey(scope))
+  }
+
+  #atRest(key: string) {
+    const turn = this.#turns.get(key)
+    return !turn || atRest(turn)
+  }
+
+  /**
+   * Settles once the Session's turn is at rest (`atRest`): at once when it
+   * is, as it comes to rest, and once the Session is dropped. `signal`
+   * rejects it with its reason.
    */
   idle(
     scope: Pick<SessionScope, "agentId" | "providerSessionId">,
@@ -1291,7 +1347,7 @@ export class SessionCoordinator {
   ) {
     const key = scopeKey(scope)
     return new Promise<void>((resolve, reject) => {
-      if (this.#turnExecution(key).state === "idle") return resolve()
+      if (this.#atRest(key)) return resolve()
       const waiters = this.#idleWaiters.get(key) ?? new Set()
       this.#idleWaiters.set(key, waiters)
       const leave = () => {
@@ -1314,8 +1370,9 @@ export class SessionCoordinator {
     })
   }
 
-  /** Settles every `idle` waiting on the Session. */
+  /** Settles every `idle` waiting on the Session, once its turn is at rest. */
   #wakeIdle(key: string) {
+    if (!this.#atRest(key)) return
     for (const settle of [...(this.#idleWaiters.get(key) ?? [])]) settle()
   }
 
@@ -1649,6 +1706,7 @@ export class SessionCoordinator {
       }
       this.#executions.set(key, execution)
       this.#consume(execution, segment)
+      this.#landStop(turn, generation)
       return execution
     } finally {
       this.#endAdmission(turn, generation)
@@ -1889,44 +1947,54 @@ export class SessionCoordinator {
     access: CoordinatorAccess,
     options: StartOptions = {}
   ): Promise<CoordinatedTurnSubscription & { messageId: string }> {
-    const admitted = await this.#command(scope, async () => {
-      if (this.#closed) throw new Error("Session coordinator is closed")
-      if (!("clientId" in input))
-        return this.#startTurn(scope, input, access, options)
-      const { clientId, sent, prepare } = input
-      const { principalId } = access
-      const ids = clientTurnIds(principalId, scope.sessionId, clientId)
-      const fingerprint = admissionFingerprint(sent)
-      const repeated = this.#sends.repeated(
-        principalId,
-        ids.turnId,
-        fingerprint
-      )
-      if (!repeated) {
-        const started = prepare().then(({ stage, ...prompt }) =>
-          this.#startStaged(
-            scope,
-            { ...ids, ...prompt },
-            access,
-            options,
-            stage
-          )
-        )
-        this.#sends.remember(
+    if (this.#closed) throw new Error("Session coordinator is closed")
+    // Counted from here, so a Stop that comes while the send is prepared, or
+    // waits for its admission, finds it.
+    const turn = this.#turn(scope)
+    turn.sending += 1
+    let admitted: Execution | CoordinatedTurnSubscription
+    try {
+      admitted = await this.#command(scope, async () => {
+        if (this.#closed) throw new Error("Session coordinator is closed")
+        if (!("clientId" in input))
+          return this.#startTurn(scope, input, access, options)
+        const { clientId, sent, prepare } = input
+        const { principalId } = access
+        const ids = clientTurnIds(principalId, scope.sessionId, clientId)
+        const fingerprint = admissionFingerprint(sent)
+        const repeated = this.#sends.repeated(
           principalId,
           ids.turnId,
-          fingerprint,
-          started.then(() => undefined)
+          fingerprint
         )
-        return started
-      }
-      await repeated
-      const execution = this.#executions.get(scopeKey(scope))
-      if (execution?.segment.turnId === ids.turnId) return execution
-      // The Session no longer holds the turn, so nothing of it is left to replay;
-      // the repeat's reader follows the Session from its history.
-      return { turnId: ids.turnId, events: ENDED, close: () => undefined }
-    })
+        if (!repeated) {
+          const started = prepare().then(({ stage, ...prompt }) =>
+            this.#startStaged(
+              scope,
+              { ...ids, ...prompt },
+              access,
+              options,
+              stage
+            )
+          )
+          this.#sends.remember(
+            principalId,
+            ids.turnId,
+            fingerprint,
+            started.then(() => undefined)
+          )
+          return started
+        }
+        await repeated
+        const execution = this.#executions.get(scopeKey(scope))
+        if (execution?.segment.turnId === ids.turnId) return execution
+        // The Session no longer holds the turn, so nothing of it is left to
+        // replay; the repeat's reader follows the Session from its history.
+        return { turnId: ids.turnId, events: ENDED, close: () => undefined }
+      })
+    } finally {
+      this.#sent(turn)
+    }
     // An answer always names its prompt: as its provider stored it, or as the
     // gateway minted it where nothing proves how.
     const minted =
@@ -1934,11 +2002,15 @@ export class SessionCoordinator {
         ? clientTurnIds(access.principalId, scope.sessionId, input.clientId)
             .messageId
         : input.messageId
-    const subscription: CoordinatedTurnSubscription =
-      "segment" in admitted
-        ? await this.#atStorage(admitted, access, minted)
-        : admitted
-    return { ...subscription, messageId: subscription.messageId ?? minted }
+    if (!("segment" in admitted))
+      return { ...admitted, messageId: admitted.messageId ?? minted }
+    const subscription = await this.#atStorage(admitted, access, minted)
+    const resent = admitted.segment.handle.resentAttachments
+    return {
+      ...subscription,
+      messageId: subscription.messageId ?? minted,
+      ...(resent?.length ? { resentAttachments: resent } : {}),
+    }
   }
 
   /**
@@ -2075,6 +2147,10 @@ export class SessionCoordinator {
     )
     const deadline = this.#deadline()
     try {
+      // A Stop asked while the send was prepared, or waited its turn, refuses
+      // it: nothing of it has reached the runtime.
+      if (turn.stopAsked === generation)
+        throw new ServerTurnEndedError("stopped", undefined, { unstored: true })
       const at = Date.now()
       // From the moment a prompt goes to the runtime, the Session is one a
       // list shows and nothing discards, whether or not the start lands.
@@ -2104,6 +2180,7 @@ export class SessionCoordinator {
       this.#executions.set(key, execution)
       this.#trackJournal(execution.segment)
       this.#consume(execution, execution.segment)
+      this.#landStop(turn, generation)
       return execution
     } catch (error) {
       if (
@@ -2403,6 +2480,7 @@ export class SessionCoordinator {
       this.#executions.set(key, execution)
       this.#trackJournal(segment)
       this.#consume(execution, segment)
+      this.#landStop(turn, generation)
       return execution
     } finally {
       this.#endAdmission(turn, generation)
@@ -2416,13 +2494,24 @@ export class SessionCoordinator {
    * already over: the turn owner no longer takes it.
    */
   async stop(scope: Pick<SessionScope, "agentId" | "providerSessionId">) {
-    const execution = this.#executions.get(scopeKey(scope))
-    // A start no answer reached holds no execution, yet its turn is not over.
-    if (!execution)
-      return this.state(scope) === "idle"
-        ? ("idle" as const)
-        : ("stopping" as const)
-    if (execution.state === "idle") return "idle" as const
+    const key = scopeKey(scope)
+    const turn = this.#turns.get(key)
+    const execution = this.#executions.get(key)
+    // A Stop that finds the turn in flight, with nothing yet to stop, is
+    // remembered for the turn that lands (`stopAsked`). A start no answer
+    // confirmed may hold no execution; one that does is asked through its
+    // handle too.
+    if (turn && inFlight(turn)) {
+      turn.stopAsked = turn.owner.generation
+      if (execution?.state === "uncertain") await this.#stopExecution(execution)
+      return "stopping" as const
+    }
+    if (!execution || execution.state === "idle") return "idle" as const
+    return this.#stopExecution(execution)
+  }
+
+  /** Stops a live execution through its handle, once its control is free. */
+  #stopExecution(execution: Execution) {
     return this.#withControl(execution, async () => {
       const { turn } = execution
       // A wait inside a turn that runs on through it is stopped as that turn:
@@ -2643,6 +2732,8 @@ export class SessionCoordinator {
         bindings: { agentId, sessionId },
       }),
       capabilityKey: capabilityKey(scope),
+      scope,
+      sending: 0,
     }
     // The execution reading changes with each move the turn makes.
     let reported = turnExecution(turn)
@@ -2651,11 +2742,15 @@ export class SessionCoordinator {
       if (snapshot.value === "idle" && this.#pendingEvictions.has(key))
         later("turn.evict.failed", async () => this.#evictIfSettled(key))
       const moved = turnExecution(turn)
-      if (moved.state === reported.state && moved.turnId === reported.turnId)
-        return
-      reported = moved
-      this.#execution.report(key)
-      if (moved.state === "idle") this.#wakeIdle(key)
+      if (moved.state !== reported.state || moved.turnId !== reported.turnId) {
+        reported = moved
+        this.#execution.report(key)
+      }
+      // A refused admission comes to rest without its reading changing.
+      if (snapshot.value === "idle") {
+        this.#forgetStopAtRest(turn)
+        this.#wakeIdle(key)
+      }
     })
     this.#turns.set(key, turn)
     return turn
@@ -2801,6 +2896,41 @@ export class SessionCoordinator {
     turn.admission = undefined
   }
 
+  /** A send's admission ended, landed or refused. */
+  #sent(turn: Turn) {
+    turn.sending -= 1
+    if (turn.sending > 0) return
+    this.#forgetStopAtRest(turn)
+    this.#wakeIdle(scopeKey(turn.scope))
+  }
+
+  /**
+   * Forgets a remembered Stop once the turn is at rest: nothing it was asked
+   * of is in flight, so no later turn takes it. Kept while the turn waits, is
+   * uncertain, or admits, and while a send is in flight.
+   */
+  #forgetStopAtRest(turn: Turn) {
+    if (atRest(turn)) turn.stopAsked = undefined
+  }
+
+  /**
+   * Stops the turn an admission at `generation` landed, where a Stop was
+   * asked while it was in flight, as any Stop stops a live turn: its outcome
+   * moves the turn, a failure to stop it included. A landing at a later
+   * generation is another turn's, which the Stop never reaches.
+   */
+  #landStop(turn: Turn, generation: number) {
+    if (turn.stopAsked !== generation) return
+    turn.stopAsked = undefined
+    const execution = this.#executions.get(scopeKey(turn.scope))
+    if (!execution) return
+    execution.segment.stopAsked = true
+    const { agentId, sessionId } = execution.scope
+    this.#stopExecution(execution).catch((err: unknown) =>
+      this.#logger.warn({ err, agentId, sessionId }, "turn.stop.failed")
+    )
+  }
+
   /**
    * A start its provider never answered may have admitted its turn, so that
    * turn takes the Session from the one before it, and holds what the start
@@ -2814,6 +2944,8 @@ export class SessionCoordinator {
     stage?: ServerAttachmentStage
   ) {
     this.#landed(turn, generation, "uncertain", turnId)
+    // Still in flight: a Stop asked of it waits for the recover that lands it.
+    if (turn.stopAsked === generation) turn.stopAsked = turn.owner.generation
     turn.stage = stage
     const previous = this.#executions.get(key)
     if (previous) {
@@ -2860,6 +2992,7 @@ export class SessionCoordinator {
       )
       this.#trackJournal(segment)
       this.#consume(execution, segment)
+      this.#landStop(turn, generation)
     } catch (error) {
       if (!deadline.signal.aborted) throw error
       throw this.#unanswered(key, turn, generation, input.turnId)
@@ -3329,6 +3462,7 @@ export class SessionCoordinator {
       turnId: segment.turnId,
       events,
       replayed: replay.length,
+      ...(segment.stopAsked ? { stopAsked: true as const } : {}),
       close: () => {
         closed = true
         live.close()

@@ -57,7 +57,7 @@ export type NativeTurnBuilder = {
 }
 
 export function nativeTurn(
-  liveSessionId = "live-secret",
+  sessionId = "stored-session",
   startSeq = 1
 ): NativeTurnBuilder {
   let seq = startSeq
@@ -67,7 +67,7 @@ export function nativeTurn(
     payload?: Record<string, unknown>
   ): NativeFrame => ({
     type,
-    session_id: liveSessionId,
+    session_id: sessionId,
     seq: seq++,
     ...(payload !== undefined ? { payload } : {}),
   })
@@ -114,10 +114,10 @@ export function nativeTurn(
  *   session.info (running=false)
  */
 export function failedToolThenRecovery(
-  liveSessionId = "live-secret",
+  sessionId = "stored-session",
   startSeq = 1
 ): NativeFrame[] {
-  const t = nativeTurn(liveSessionId, startSeq)
+  const t = nativeTurn(sessionId, startSeq)
   return [
     t.messageStart("msg-ftr"),
     t.toolStart("tool-fail", "skill_view", { name: "missing" }),
@@ -149,10 +149,10 @@ export function failedToolThenRecovery(
  *   session.info (running=false)
  */
 export function advisoryErrorThenComplete(
-  liveSessionId = "live-secret",
+  sessionId = "stored-session",
   startSeq = 1
 ): NativeFrame[] {
-  const t = nativeTurn(liveSessionId, startSeq)
+  const t = nativeTurn(sessionId, startSeq)
   return [
     t.messageStart("msg-aec"),
     t.error("model switch rejected; continuing with current model"),
@@ -174,10 +174,10 @@ export function advisoryErrorThenComplete(
  *   session.info (running=false)
  */
 export function terminalErrorThenIdle(
-  liveSessionId = "live-secret",
+  sessionId = "stored-session",
   startSeq = 1
 ): NativeFrame[] {
-  const t = nativeTurn(liveSessionId, startSeq)
+  const t = nativeTurn(sessionId, startSeq)
   return [
     t.messageStart("msg-tei"),
     t.delta("Partial response before"),

@@ -1905,6 +1905,148 @@ describe("SessionCoordinator", () => {
     expect(recovered.stop).not.toHaveBeenCalled()
   })
 
+  it("refuses a send Stop reached while it was prepared, sending nothing, and leaves the next send running", async () => {
+    const next = new EventSource()
+    const engine = fakeEngine([next])
+    const sessions = coordinator(engine)
+    const cleanup = vi.fn(async () => undefined)
+    let prepared!: () => void
+    const preparing = new Promise<void>((resolve) => (prepared = resolve))
+    const sent = sessions.start(
+      scope,
+      {
+        clientId: "client-1",
+        sent: "Hello",
+        prepare: async () => {
+          await preparing
+          return {
+            prompt: "Hello",
+            stage: { public: [], appendTo: (text) => text, cleanup },
+          }
+        },
+      },
+      access("one")
+    )
+
+    await expect(sessions.stop(scope)).resolves.toBe("stopping")
+    let rested = false
+    void sessions
+      .idle(scope, new AbortController().signal)
+      .then(() => (rested = true))
+    await Promise.resolve()
+    expect(rested).toBe(false)
+    prepared()
+
+    await expect(sent).rejects.toMatchObject({
+      name: "ServerTurnEndedError",
+      ending: "stopped",
+      unstored: true,
+    })
+    expect(engine.start).not.toHaveBeenCalled()
+    expect(cleanup).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(rested).toBe(true))
+    // The Stop was that send's alone.
+    await sessions.start(scope, input("run-2"), access("one"))
+    expect(sessions.state(scope)).toBe("running")
+    expect(next.stop).not.toHaveBeenCalled()
+  })
+
+  it("stops a turn Stop reached while its start was unanswered once it lands, and rests only after", async () => {
+    const source = new EventSource()
+    let answerStart!: (handle: ServerTurnHandle) => void
+    const engine: ServerTurnEngine = {
+      start: vi.fn(
+        () =>
+          new Promise<ServerTurnHandle>((resolve) => {
+            answerStart = resolve
+          })
+      ),
+      recover: vi.fn(async () => source),
+    }
+    const sessions = coordinator(engine)
+    const send = {
+      clientId: "client-1",
+      sent: "Hello",
+      prepare: async () => ({ prompt: "Hello" }),
+    }
+    const started = sessions.start(scope, send, access("one"))
+    await vi.waitFor(() => expect(engine.start).toHaveBeenCalledOnce())
+
+    await expect(sessions.stop(scope)).resolves.toBe("stopping")
+    let rested = false
+    void sessions
+      .idle(scope, new AbortController().signal)
+      .then(() => (rested = true))
+    answerStart(source)
+
+    await expect(started).resolves.toMatchObject({ stopAsked: true })
+    await vi.waitFor(() => expect(sessions.state(scope)).toBe("stopping"))
+    // A repeat of the send answers its turn and stops it no further.
+    await sessions.start(scope, send, access("one"))
+    expect(rested).toBe(false)
+    source.emit(turnEnded)
+    source.finish()
+    await vi.waitFor(() => expect(rested).toBe(true))
+    expect(source.stop).toHaveBeenCalledOnce()
+  })
+
+  it("stops the segment an answer starts when Stop came while that start was unanswered", async () => {
+    const asking = new EventSource()
+    const continued = new EventSource()
+    let answerStart!: (handle: ServerTurnHandle) => void
+    const engine: ServerTurnEngine = {
+      start: vi
+        .fn<ServerTurnEngine["start"]>()
+        .mockResolvedValueOnce(asking)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              answerStart = resolve
+            })
+        ),
+      recover: vi.fn(async () => continued),
+    }
+    const sessions = coordinator(engine)
+    await sessions.start(scope, input("run-1"), access("one"))
+    await pauseOnQuestion(sessions, asking)
+    const answered = sessions.answer(scope, REPLY)
+    await vi.waitFor(() => expect(engine.start).toHaveBeenCalledTimes(2))
+
+    await expect(sessions.stop(scope)).resolves.toBe("stopping")
+    answerStart(continued)
+
+    await answered
+    await vi.waitFor(() => expect(sessions.state(scope)).toBe("stopping"))
+    expect(continued.stop).toHaveBeenCalledOnce()
+  })
+
+  it("stops the turn a discovery adopts when Stop came while it asked", async () => {
+    const adopted = new EventSource()
+    let found!: (discovered: {
+      handle: ServerTurnHandle
+      state: "running"
+    }) => void
+    const engine: ServerTurnEngine = {
+      start: vi.fn(async () => new EventSource()),
+      recover: vi.fn(async () => adopted),
+      discover: vi.fn<NonNullable<ServerTurnEngine["discover"]>>(
+        () =>
+          new Promise((resolve) => {
+            found = resolve
+          })
+      ),
+    }
+    const sessions = coordinator(engine)
+    const discovered = sessions.discover(scope)
+
+    await expect(sessions.stop(scope)).resolves.toBe("stopping")
+    found({ handle: adopted, state: "running" })
+
+    await discovered
+    await vi.waitFor(() => expect(sessions.state(scope)).toBe("stopping"))
+    expect(adopted.stop).toHaveBeenCalledOnce()
+  })
+
   it("coalesces concurrent authoritative recovery", async () => {
     const source = new EventSource()
     let resolveRecovery!: (handle: ServerTurnHandle) => void
@@ -2445,15 +2587,18 @@ describe("SessionCoordinator", () => {
     expect(sessions.state(scope)).toBe("idle")
   })
 
-  it("ends a turn no recover confirms with its outcome unknown and frees its slot", async () => {
+  it("ends a turn no recover confirms with its outcome unknown and frees its slot, and the Stop asked of it", async () => {
     const { advance } = useFakeClock()
     const interrupted = new EventSource()
+    const freed = new EventSource()
+    const next = new EventSource()
     const signals: AbortSignal[] = []
     const engine: ServerTurnEngine = {
       start: vi
         .fn<ServerTurnEngine["start"]>()
         .mockResolvedValueOnce(interrupted)
-        .mockResolvedValue(new EventSource()),
+        .mockResolvedValueOnce(freed)
+        .mockResolvedValue(next),
       // The provider never answers, so each recover waits out its deadline.
       recover: vi.fn<ServerTurnEngine["recover"]>(
         (_target, _request, signal) =>
@@ -2478,6 +2623,7 @@ describe("SessionCoordinator", () => {
     await expect(
       sessions.start(otherScope, input("run-3"), access("one"))
     ).rejects.toBeInstanceOf(ServerTurnCapacityError)
+    await expect(sessions.stop(scope)).resolves.toBe("stopping")
 
     await advance(UNCERTAINTY_DEADLINE_MS)
 
@@ -2496,6 +2642,13 @@ describe("SessionCoordinator", () => {
     await expect(
       sessions.start(otherScope, input("run-3"), access("one"))
     ).resolves.toBeDefined()
+    // The Stop went with the turn it was asked of.
+    freed.emit(turnEnded)
+    freed.finish()
+    await advance(0)
+    await sessions.start(scope, input("run-4"), access("one"))
+    expect(sessions.state(scope)).toBe("running")
+    expect(next.stop).not.toHaveBeenCalled()
 
     // A Session its provider lost ends its uncertain turn at once: no later
     // recover can confirm a turn in a Session that is gone.
@@ -2541,61 +2694,71 @@ describe("SessionCoordinator", () => {
     ).resolves.toBeDefined()
   })
 
-  it("answers a start its provider never answers under the gateway's id, uncertain, at the admission deadline", async () => {
-    const { advance } = useFakeClock()
-    const recovered = new EventSource()
-    const engine: ServerTurnEngine = {
-      start: vi
-        .fn<ServerTurnEngine["start"]>()
-        .mockReturnValueOnce(new Promise(() => {}))
-        .mockResolvedValueOnce(new EventSource()),
-      recover: vi
-        .fn<ServerTurnEngine["recover"]>()
-        .mockRejectedValueOnce(new Error("provider unavailable"))
-        .mockResolvedValueOnce(recovered),
+  // A Stop has no handle to reach then, but the turn is not over: the turn a
+  // reconcile confirms is stopped.
+  it.each([
+    ["while its start is unanswered", true],
+    ["once it is uncertain", false],
+  ])(
+    "answers a start its provider never answers under the gateway's id, uncertain, at the admission deadline, and stops it for a Stop asked %s",
+    async (_when, stopsFirst) => {
+      const { advance } = useFakeClock()
+      const recovered = new EventSource()
+      const engine: ServerTurnEngine = {
+        start: vi
+          .fn<ServerTurnEngine["start"]>()
+          .mockReturnValueOnce(new Promise(() => {}))
+          .mockResolvedValueOnce(new EventSource()),
+        recover: vi
+          .fn<ServerTurnEngine["recover"]>()
+          .mockRejectedValueOnce(new Error("provider unavailable"))
+          .mockResolvedValueOnce(recovered),
+      }
+      const sessions = coordinator(engine)
+      const observed: ExecutionEvent[] = []
+      sessions.subscribeExecutions((event) => observed.push(event))
+      const hung = sessions.start(scope, input("run-1"), access("one"))
+      await advance(0)
+      const stopped = stopsFirst ? sessions.stop(scope) : undefined
+
+      await advance(ADMISSION_DEADLINE_MS)
+      // The provider may have taken the prompt, which ACP owes an id; its reader
+      // is told the send went unobserved.
+      const answer = await hung
+      expect(answer).toMatchObject({
+        turnId: "run-1",
+        messageId: "message-run-1",
+      })
+      const told: TurnEvent[] = []
+      for await (const { event } of answer.events) told.push(event)
+      expect(told).toEqual([
+        { kind: TurnEventKind.TurnFailed, code: "HGW_SEND_UNCERTAIN" },
+      ])
+      expect(sessions.state(scope)).toBe("uncertain")
+      expect(vi.mocked(engine.start).mock.calls[0]?.[3]?.aborted).toBe(true)
+      await expect(stopped ?? sessions.stop(scope)).resolves.toBe("stopping")
+
+      // The provider settles the turn once a reconcile reaches it.
+      recovered.emit(turnEnded)
+      recovered.finish()
+      await advance(RECONCILE_BACKOFF.capMs)
+      expect(engine.recover).toHaveBeenCalledWith(
+        scope,
+        { sessionId: scope.sessionId, turnId: "run-1" },
+        expect.any(AbortSignal)
+      )
+      expect(recovered.stop).toHaveBeenCalledOnce()
+      // The start nobody answered and the reconcile that confirmed it are one
+      // turn, announced once.
+      expect(observed.map(({ kind, turnId }) => [kind, turnId])).toEqual([
+        ["turn-started", "run-1"],
+        ["turn-finished", "run-1"],
+      ])
+      await expect(
+        sessions.start(scope, input("run-2"), access("one"))
+      ).resolves.toMatchObject({ turnId: "run-2" })
     }
-    const sessions = coordinator(engine)
-    const observed: ExecutionEvent[] = []
-    sessions.subscribeExecutions((event) => observed.push(event))
-    const hung = sessions.start(scope, input("run-1"), access("one"))
-
-    await advance(ADMISSION_DEADLINE_MS)
-    // The provider may have taken the prompt, which ACP owes an id; its reader
-    // is told the send went unobserved.
-    const answer = await hung
-    expect(answer).toMatchObject({
-      turnId: "run-1",
-      messageId: "message-run-1",
-    })
-    const told: TurnEvent[] = []
-    for await (const { event } of answer.events) told.push(event)
-    expect(told).toEqual([
-      { kind: TurnEventKind.TurnFailed, code: "HGW_SEND_UNCERTAIN" },
-    ])
-    expect(sessions.state(scope)).toBe("uncertain")
-    expect(vi.mocked(engine.start).mock.calls[0]?.[3]?.aborted).toBe(true)
-    // A Stop has no handle to reach, but the turn is not over.
-    await expect(sessions.stop(scope)).resolves.toBe("stopping")
-
-    // The provider settles the turn once a reconcile reaches it.
-    recovered.emit(turnEnded)
-    recovered.finish()
-    await advance(RECONCILE_BACKOFF.capMs)
-    expect(engine.recover).toHaveBeenCalledWith(
-      scope,
-      { sessionId: scope.sessionId, turnId: "run-1" },
-      expect.any(AbortSignal)
-    )
-    // The start nobody answered and the reconcile that confirmed it are one
-    // turn, announced once.
-    expect(observed.map(({ kind, turnId }) => [kind, turnId])).toEqual([
-      ["turn-started", "run-1"],
-      ["turn-finished", "run-1"],
-    ])
-    await expect(
-      sessions.start(scope, input("run-2"), access("one"))
-    ).resolves.toMatchObject({ turnId: "run-2" })
-  })
+  )
 
   it("answers a start at its prompt's storage receipt, or under the gateway's id at the deadline", async () => {
     const { advance } = useFakeClock()

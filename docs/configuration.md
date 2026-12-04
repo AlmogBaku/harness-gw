@@ -80,9 +80,9 @@ Used for both `listen` and `guest.listen`.
 
 | Field           | Type     | Default  | Description                                                                                                            |
 | --------------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `baseUrl`       | HTTP URL | —        | The `hermes serve` base URL (e.g. `http://127.0.0.1:9119`).                                                            |
+| `baseUrl`       | HTTP URL | —        | The Hermes gateway's Webapp listener address (`hermes gateway run`, `webapp.host` and `webapp.port`), e.g. `http://127.0.0.1:9119`. A standalone dashboard is refused. |
 | `tokenFile`     | path     | —        | Absolute path to a file containing the Hermes server token.                                                            |
-| `sessionIdleMs` | integer  | `300000` | Milliseconds after the last subscriber disconnects before the gateway closes a warm Session attachment, and before it discards a Session it created that nobody prompted. 1000–86400000. |
+| `sessionIdleMs` | integer  | `300000` | Milliseconds after the last subscriber disconnects before the gateway releases a warm Session attachment, and before it discards a Session it created that nobody prompted. It is also how long an untouched, untitled Session this gateway created must sit idle before a list read may sweep it away. 1000–86400000. |
 
 #### `kind: "opencode"`
 

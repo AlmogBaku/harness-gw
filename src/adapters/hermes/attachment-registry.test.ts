@@ -6,6 +6,8 @@ import {
   HermesSessionGoneError,
   REBIND_BACKOFF,
   type AttachmentObserver,
+  type HermesAttachmentScope,
+  type HermesSessionNumbers,
 } from "./attachment-registry"
 import { HermesUnavailableError, type HermesConnectionHandler } from "./gateway"
 import { nativeTurn } from "./test-utils/native-events"
@@ -61,37 +63,48 @@ type Resume = ConstructorParameters<
   typeof HermesAttachmentRegistry
 >[0]["resume"]
 
-/** A registry over a fresh fake gateway whose native close is recorded. */
+/** A registry over a fresh fake gateway whose native detach is recorded. */
 function attach(resume: Resume, options?: RegistryOptions) {
   const gateway = fakeGateway()
-  const close = vi.fn<(liveSessionId: string) => Promise<void>>(
-    async () => undefined
-  )
+  const detach = vi.fn<
+    (scope: HermesAttachmentScope, subscriptionId: string) => Promise<void>
+  >(async () => undefined)
   const registry = new HermesAttachmentRegistry(
-    { resume, close },
+    { resume, detach },
     gateway.transport,
     options
   )
-  return { gateway, close, registry }
+  return { gateway, detach, registry }
 }
 
-/** Always resumes the same live Session. */
-const liveStored = () => vi.fn(async () => ({ liveSessionId: "live-stored" }))
+/** The numbers Hermes' gateway answers a binding of `id` with. */
+function numbersOf(
+  id: string,
+  fields: Partial<HermesSessionNumbers> = {}
+): HermesSessionNumbers {
+  return {
+    revision: 0,
+    executionGeneration: 0,
+    subscriptionId: `sub-${id}`,
+    lastSequence: 0,
+    replayEpoch: "e1",
+    ...fields,
+  }
+}
 
-/** Hands out the next live id on each resume. */
-const inOrder = (...ids: string[]) =>
-  vi.fn(async () => ({ liveSessionId: ids.shift()! }))
-
-/** Derives the live id from the durable id; a `draft*` id is unsaved. */
+/**
+ * Resumes each Session as Hermes' gateway does: under its stored id, with
+ * the numbers it holds it by.
+ */
 const byScope = () =>
   vi.fn(async (value: typeof scope) => ({
-    liveSessionId: `live-${value.providerSessionId}`,
-    saved: !value.providerSessionId.startsWith("draft"),
+    liveSessionId: value.providerSessionId,
+    numbers: numbersOf(value.providerSessionId),
   }))
 
 describe("HermesAttachmentRegistry", () => {
   it("re-resumes a bound Session when a caller needs it reconciled", async () => {
-    const resume = liveStored()
+    const resume = byScope()
     const { registry } = attach(resume)
 
     await registry.ensure(scope)
@@ -109,22 +122,22 @@ describe("HermesAttachmentRegistry", () => {
     await registry.close()
   })
 
-  it("reports the durable scope a bound live Session id belongs to", async () => {
+  it("reports the durable scope a bound Session id belongs to", async () => {
     const { registry } = attach(byScope())
 
-    expect(registry.scopeFor("live-stored")).toBeUndefined()
+    expect(registry.scopeFor("stored")).toBeUndefined()
     await registry.ensure(scope)
 
-    expect(registry.scopeFor("live-stored")).toEqual(scope)
-    expect(registry.scopeFor("live-other")).toBeUndefined()
+    expect(registry.scopeFor("stored")).toEqual(scope)
+    expect(registry.scopeFor("other")).toBeUndefined()
 
-    registry.invalidate("live-stored")
+    registry.invalidate("stored")
 
-    expect(registry.scopeFor("live-stored")).toBeUndefined()
+    expect(registry.scopeFor("stored")).toBeUndefined()
     await registry.close()
   })
 
-  it("single-flights session resume and routes events by live Session", async () => {
+  it("single-flights session resume and routes events by Session", async () => {
     const resume = byScope()
     const { gateway, registry } = attach(resume)
     const second = { ...scope, providerSessionId: "other" }
@@ -143,7 +156,7 @@ describe("HermesAttachmentRegistry", () => {
       type: "message.delta",
     }
     gateway.publish(event)
-    gateway.publish({ session_id: "live-other", type: "message.delta" })
+    gateway.publish({ session_id: "other", type: "message.delta" })
 
     expect(resume).toHaveBeenCalledTimes(2)
     expect(first).toHaveBeenCalledTimes(1)
@@ -154,10 +167,10 @@ describe("HermesAttachmentRegistry", () => {
   })
 
   it("holds one native event subscription and delivers each frame once per observer across two heals", async () => {
-    const { gateway, registry } = attach(liveStored())
+    const { gateway, registry } = attach(byScope())
     const observer = vi.fn<AttachmentObserver>()
     const stop = await registry.subscribe(scope, observer)
-    const turn = nativeTurn("live-stored")
+    const turn = nativeTurn("stored")
 
     await gateway.restored()
     await gateway.restored()
@@ -175,8 +188,8 @@ describe("HermesAttachmentRegistry", () => {
     expect(gateway.connectionSubscriptions).toBe(0)
   })
 
-  it("signals only a reattachment when a heal returns the same live Session", async () => {
-    const resume = liveStored()
+  it("signals only a reattachment when a heal resumes the Session again", async () => {
+    const resume = byScope()
     const { gateway, registry } = attach(resume)
     const observer = vi.fn()
     await registry.subscribe(scope, observer)
@@ -188,32 +201,12 @@ describe("HermesAttachmentRegistry", () => {
     expect(observer.mock.calls).toEqual([[{ kind: "reattached" }]])
   })
 
-  it("remaps the routing table and signals a rebound loss when a heal returns a new live Session", async () => {
-    const { gateway, registry } = attach(inOrder("live-first", "live-second"))
-    const observer = vi.fn()
-    await registry.subscribe(scope, observer)
-    observer.mockClear()
-
-    await gateway.restored()
-    expect(observer.mock.calls).toEqual([[{ kind: "lost", reason: "rebound" }]])
-
-    observer.mockClear()
-    gateway.publish({ session_id: "live-first", type: "message.delta" })
-    const event = { session_id: "live-second", type: "message.delta" }
-    gateway.publish(event)
-
-    expect(observer.mock.calls).toEqual([[{ kind: "event", event }]])
-    await expect(
-      registry.subscribeLive("live-first", vi.fn())
-    ).rejects.toThrow()
-  })
-
   it("drops a binding whose heal finds the durable Session gone", async () => {
     const resume = vi
       .fn<() => Promise<{ liveSessionId: string }>>()
-      .mockResolvedValueOnce({ liveSessionId: "live-first" })
+      .mockResolvedValueOnce({ liveSessionId: "stored" })
       .mockRejectedValueOnce(new HermesSessionGoneError())
-      .mockResolvedValueOnce({ liveSessionId: "live-second" })
+      .mockResolvedValueOnce({ liveSessionId: "stored" })
     const { gateway, registry } = attach(resume)
     const observer = vi.fn()
     await registry.subscribe(scope, observer)
@@ -222,9 +215,8 @@ describe("HermesAttachmentRegistry", () => {
     await gateway.restored()
 
     expect(observer.mock.calls).toEqual([[{ kind: "lost", reason: "rebound" }]])
-    await expect(registry.ensure(scope)).resolves.toMatchObject({
-      liveSessionId: "live-second",
-    })
+    expect(registry.bound(scope)).toBeUndefined()
+    await registry.ensure(scope)
     expect(resume).toHaveBeenCalledTimes(3)
   })
 
@@ -232,9 +224,9 @@ describe("HermesAttachmentRegistry", () => {
     const clock = useFakeClock()
     const resume = vi
       .fn<() => Promise<{ liveSessionId: string }>>()
-      .mockResolvedValueOnce({ liveSessionId: "live-stored" })
+      .mockResolvedValueOnce({ liveSessionId: "stored" })
       .mockRejectedValueOnce(new Error("temporarily unavailable"))
-      .mockResolvedValueOnce({ liveSessionId: "live-healed" })
+      .mockResolvedValueOnce({ liveSessionId: "stored" })
     const { gateway, registry } = attach(resume, { log: { warn: vi.fn() } })
     const observer = vi.fn()
     await registry.subscribe(scope, observer)
@@ -246,18 +238,16 @@ describe("HermesAttachmentRegistry", () => {
     // The first retry fires within its full-jitter ceiling.
     await clock.advance(REBIND_BACKOFF.baseMs)
     expect(resume).toHaveBeenCalledTimes(3)
-    expect(observer.mock.calls).toEqual([[{ kind: "lost", reason: "rebound" }]])
+    expect(observer.mock.calls).toEqual([[{ kind: "reattached" }]])
 
     // Rebound on this socket: the next caller takes the binding as it stands.
-    await expect(registry.ensure(scope)).resolves.toMatchObject({
-      liveSessionId: "live-healed",
-    })
+    await registry.ensure(scope)
     expect(resume).toHaveBeenCalledTimes(3)
     await registry.close()
   })
 
   it("resumes again on the next ensure for a binding the heal skipped", async () => {
-    const resume = inOrder("live-first", "live-second")
+    const resume = byScope()
     const { gateway, registry } = attach(resume)
     await registry.ensure(scope)
 
@@ -265,14 +255,12 @@ describe("HermesAttachmentRegistry", () => {
     await gateway.restored()
     expect(resume).toHaveBeenCalledTimes(1)
 
-    await expect(registry.ensure(scope)).resolves.toMatchObject({
-      liveSessionId: "live-second",
-    })
+    await registry.ensure(scope)
     expect(resume).toHaveBeenCalledTimes(2)
   })
 
   it("signals a disconnected loss without clearing bindings", async () => {
-    const resume = liveStored()
+    const resume = byScope()
     const { gateway, registry } = attach(resume)
     const observer = vi.fn()
     await registry.subscribe(scope, observer)
@@ -283,9 +271,7 @@ describe("HermesAttachmentRegistry", () => {
     expect(observer.mock.calls).toEqual([
       [{ kind: "lost", reason: "disconnected" }],
     ])
-    await expect(registry.ensure(scope)).resolves.toMatchObject({
-      liveSessionId: "live-stored",
-    })
+    await registry.ensure(scope)
     expect(resume).toHaveBeenCalledTimes(1)
   })
 
@@ -304,23 +290,25 @@ describe("HermesAttachmentRegistry", () => {
 
     expect(first.mock.calls).toEqual([[{ kind: "lost", reason: "restart" }]])
     expect(other.mock.calls).toEqual([[{ kind: "lost", reason: "restart" }]])
-    await expect(
-      registry.subscribeLive("live-stored", vi.fn())
-    ).rejects.toThrow()
+    await expect(registry.subscribeLive("stored", vi.fn())).rejects.toThrow()
+    expect(registry.numbers(scope)).toBeUndefined()
     await registry.ensure(scope)
     expect(resume).toHaveBeenCalledTimes(3)
   })
 
-  it("joins an in-flight heal instead of handing out the replaced live Session", async () => {
-    const ids = ["live-first", "live-second"]
+  it("joins an in-flight heal instead of handing out the binding it replaces", async () => {
+    let resumes = 0
     let releaseHeal: (() => void) | undefined
     const resume = vi.fn(async () => {
-      const liveSessionId = ids.shift()!
-      if (liveSessionId === "live-second")
+      resumes += 1
+      if (resumes === 2)
         await new Promise<void>((resolve) => {
           releaseHeal = resolve
         })
-      return { liveSessionId }
+      return {
+        liveSessionId: "stored",
+        numbers: numbersOf("stored", { subscriptionId: `sub-${resumes}` }),
+      }
     })
     const { gateway, registry } = attach(resume)
     await registry.subscribe(scope, vi.fn())
@@ -329,28 +317,25 @@ describe("HermesAttachmentRegistry", () => {
     const during = registry.ensure(scope)
     releaseHeal?.()
     await healed
+    await during
 
-    await expect(during).resolves.toMatchObject({
-      liveSessionId: "live-second",
-    })
     expect(resume).toHaveBeenCalledTimes(2)
+    expect(registry.numbers(scope)?.subscriptionId).toBe("sub-2")
   })
 
   it("re-resumes after an explicit invalidation", async () => {
-    const resume = inOrder("live-first", "live-second")
+    const resume = byScope()
     const { registry } = attach(resume)
     await registry.ensure(scope)
 
-    registry.invalidate("live-first")
+    registry.invalidate("stored")
 
-    await expect(registry.ensure(scope)).resolves.toMatchObject({
-      liveSessionId: "live-second",
-    })
+    await registry.ensure(scope)
     expect(resume).toHaveBeenCalledTimes(2)
   })
 
   it("accepts a binding Hermes answered inside the caller's freshness window", async () => {
-    const resume = liveStored()
+    const resume = byScope()
     let clock = 1_000
     const { registry } = attach(resume, { now: () => clock })
 
@@ -367,28 +352,57 @@ describe("HermesAttachmentRegistry", () => {
     expect(resume).toHaveBeenCalledTimes(3)
   })
 
-  it("closes only an idle exact native Session and drops an unsaved draft", async () => {
+  it("keeps the numbers Hermes answered a binding with, moves them forward by a write receipt, and drops them with the binding", async () => {
+    const { registry } = attach(byScope())
+    const created = { ...scope, providerSessionId: "created" }
+
+    await registry.ensure(scope)
+    registry.attached(created, {
+      liveSessionId: "created",
+      numbers: numbersOf("created", { revision: 4, executionGeneration: 2 }),
+    })
+    registry.updateNumbers(created, {
+      session_id: "created",
+      revision: 5,
+      execution_generation: 3,
+      operation: "edit_policy",
+    })
+    // A late answer never undoes a newer one.
+    registry.updateNumbers(created, { revision: 4, execution_generation: 2 })
+
+    expect(registry.numbers(scope)).toEqual(numbersOf("stored"))
+    expect(registry.numbers(created)).toEqual(
+      numbersOf("created", { revision: 5, executionGeneration: 3 })
+    )
+    registry.invalidate("created")
+    expect(registry.numbers(created)).toBeUndefined()
+    await registry.close()
+  })
+
+  it("releases an idle Session with session.detach and its subscription id, never one an earlier socket bound", async () => {
     const clock = useFakeClock()
-    const resume = byScope()
-    const { gateway, close, registry } = attach(resume, { idleMs: 300_000 })
+    const { gateway, detach, registry } = attach(byScope(), {
+      idleMs: 300_000,
+    })
     await registry.ensure(scope)
     await clock.advance(200_000)
     // Using the cached binding restarts its idle window rather than ending it.
     await registry.ensure(scope)
     await registry.ensure({ ...scope, providerSessionId: "other" })
-    await registry.ensure({ ...scope, providerSessionId: "draft" })
-    await registry.ensure({ ...scope, providerSessionId: "draft-sent" })
-    // Hermes commits a turn before completing it, so the draft is now stored.
-    gateway.publish(nativeTurn("live-draft-sent").complete("msg-1", "done"))
+    await clock.advance(200_000)
+    expect(detach).not.toHaveBeenCalled()
+    await clock.advance(100_000)
+
+    expect(detach.mock.calls).toEqual([
+      [scope, "sub-stored"],
+      [{ ...scope, providerSessionId: "other" }, "sub-other"],
+    ])
+    // A heal skips a Session nobody uses; its viewer died with that socket.
+    await registry.ensure({ ...scope, providerSessionId: "earlier" })
+    await gateway.restored()
     await clock.advance(300_000)
-    expect(close).toHaveBeenCalledTimes(3)
-    expect(close).toHaveBeenCalledWith("live-stored")
-    expect(close).toHaveBeenCalledWith("live-other")
-    expect(close).toHaveBeenCalledWith("live-draft-sent")
-    // Closing a draft natively would delete it; it is only unbound.
-    expect(close).not.toHaveBeenCalledWith("live-draft")
-    await registry.ensure({ ...scope, providerSessionId: "draft" })
-    expect(resume).toHaveBeenCalledTimes(5)
+    expect(detach).toHaveBeenCalledTimes(2)
+    expect(registry.size).toBe(0)
   })
 
   it.each([
@@ -399,53 +413,50 @@ describe("HermesAttachmentRegistry", () => {
       heldForMs: 600_000,
     },
   ] as const)(
-    "does not idle-close while $held",
+    "does not release a Session while $held",
     async ({ reason, heldForMs }) => {
       const clock = useFakeClock()
-      const { close, registry } = attach(liveStored(), { idleMs: 300_000 })
+      const { detach, registry } = attach(byScope(), { idleMs: 300_000 })
       const release = await registry.retain(scope, reason)
       await clock.advance(heldForMs)
-      expect(close).not.toHaveBeenCalled()
+      expect(detach).not.toHaveBeenCalled()
       release()
       await clock.advance(300_000)
-      expect(close).toHaveBeenCalledWith("live-stored")
+      expect(detach).toHaveBeenCalledWith(scope, "sub-stored")
     }
   )
 
-  it("keeps a running native Session past its idle deadline until it reports idle", async () => {
+  it("keeps a running Session past its idle deadline until it reports idle", async () => {
     const clock = useFakeClock()
-    const { gateway, close, registry } = attach(liveStored(), {
+    const { gateway, detach, registry } = attach(byScope(), {
       idleMs: 300_000,
     })
     await registry.ensure(scope)
-    const turn = nativeTurn("live-stored")
+    const turn = nativeTurn("stored")
 
     gateway.publish(turn.messageStart("msg-1"))
     await clock.advance(450_000)
-    expect(close).not.toHaveBeenCalled()
+    expect(detach).not.toHaveBeenCalled()
 
     gateway.publish(turn.idle())
     await clock.advance(300_000)
-    expect(close).toHaveBeenCalledWith("live-stored")
+    expect(detach).toHaveBeenCalledWith(scope, "sub-stored")
   })
 
   it("stops holding a running attachment Hermes never reports on again", async () => {
     const clock = useFakeClock()
-    const { gateway, close, registry } = attach(
-      inOrder("live-first", "live-second"),
-      { idleMs: 300_000 }
-    )
+    const resume = byScope()
+    const { gateway, detach, registry } = attach(resume, { idleMs: 300_000 })
     const release = await registry.retain(scope, "active")
-    gateway.publish(nativeTurn("live-first").messageStart("msg-1"))
+    gateway.publish(nativeTurn("stored").messageStart("msg-1"))
     release()
 
     await clock.advance(600_000)
 
-    expect(close).not.toHaveBeenCalled()
+    expect(detach).not.toHaveBeenCalled()
     expect(vi.getTimerCount()).toBe(0)
-    await expect(registry.ensure(scope)).resolves.toMatchObject({
-      liveSessionId: "live-second",
-    })
+    await registry.ensure(scope)
+    expect(resume).toHaveBeenCalledTimes(2)
   })
 
   it("keeps no record of a Session whose turns settled, however its binding ended", async () => {
@@ -458,25 +469,24 @@ describe("HermesAttachmentRegistry", () => {
           if (value.providerSessionId === "refused")
             throw new HermesUnavailableError()
           return {
-            liveSessionId: `live-${value.providerSessionId}`,
-            saved: value.providerSessionId !== "draft",
+            liveSessionId: value.providerSessionId,
+            numbers: numbersOf(value.providerSessionId),
           }
         },
-        close: async () => undefined,
+        detach: async () => undefined,
         forget,
       },
       gateway.transport,
       { idleMs: 1_000 }
     )
-    const [stored, draft, restarted] = await Promise.all(
-      ["stored", "draft", "restarted"].map((id) =>
+    const [stored, restarted] = await Promise.all(
+      ["stored", "restarted"].map((id) =>
         registry.subscribe({ ...scope, providerSessionId: id }, vi.fn())
       )
     )
 
-    // Two turns settle and go idle: one is closed, the draft only unbound.
+    // A turn settles and goes idle: its Session is released.
     stored!()
-    draft!()
     await clock.advance(1_000)
     // Hermes restarts under a running turn, which then settles.
     gateway.epochChanged()
@@ -488,7 +498,7 @@ describe("HermesAttachmentRegistry", () => {
     expect(registry.size).toBe(0)
     expect(
       forget.mock.calls.map(([value]) => value.providerSessionId).sort()
-    ).toEqual(["draft", "refused", "restarted", "stored"])
+    ).toEqual(["refused", "restarted", "stored"])
   })
 
   it("registers no observer when a subscription cannot be retained", async () => {
@@ -496,7 +506,7 @@ describe("HermesAttachmentRegistry", () => {
     const { gateway, registry } = attach(async () => {
       resumes += 1
       if (resumes === 1) throw new HermesUnavailableError()
-      return { liveSessionId: "live-stored" }
+      return { liveSessionId: "stored" }
     })
     const rejected = vi.fn()
     const observer = vi.fn()
@@ -505,7 +515,7 @@ describe("HermesAttachmentRegistry", () => {
       HermesUnavailableError
     )
     await registry.subscribe(scope, observer)
-    gateway.publish(nativeTurn("live-stored").messageStart("msg-1"))
+    gateway.publish(nativeTurn("stored").messageStart("msg-1"))
 
     // The rejected subscriber got no unsubscribe handle, so it must never have
     // joined the entry the next binding signals.
@@ -514,20 +524,18 @@ describe("HermesAttachmentRegistry", () => {
     await registry.close()
   })
 
-  it("shutdown detaches retained, running, and draft Sessions and closes only idle attachments", async () => {
-    const { gateway, close, registry } = attach(byScope())
+  it("shutdown leaves retained and running Sessions attached and releases only idle ones", async () => {
+    const { gateway, detach, registry } = attach(byScope())
     const release = await registry.retain(scope, "waiting-for-input")
     await registry.ensure({ ...scope, providerSessionId: "running" })
     await registry.ensure({ ...scope, providerSessionId: "idle" })
-    await registry.ensure({ ...scope, providerSessionId: "draft" })
-    gateway.publish(nativeTurn("live-running").messageStart("msg-1"))
+    gateway.publish(nativeTurn("running").messageStart("msg-1"))
 
     await registry.close()
 
-    expect(close).toHaveBeenCalledWith("live-idle")
-    expect(close).not.toHaveBeenCalledWith("live-stored")
-    expect(close).not.toHaveBeenCalledWith("live-running")
-    expect(close).not.toHaveBeenCalledWith("live-draft")
+    expect(detach.mock.calls).toEqual([
+      [{ ...scope, providerSessionId: "idle" }, "sub-idle"],
+    ])
     release()
   })
 })

@@ -1471,12 +1471,14 @@ describe("OpenCodeRunEngine foreign turns", () => {
     expect(state.sessions.history).toHaveBeenCalledOnce()
     expect(observer.onError).toHaveBeenCalledExactlyOnceWith(failure)
     expect(engine.link.state()).toBe("lost")
+    expect(engine.link.failure()).toBe("runtime_authentication_required")
 
     password = "pw-test-2"
     await clock.advance(60_000)
 
     expect(state.sessions.history).toHaveBeenCalledTimes(2)
     expect(engine.link.state()).toBe("ready")
+    expect(engine.link.failure()).toBeUndefined()
     stop()
   })
 

@@ -48,22 +48,26 @@ import {
   projectHermesToolCall,
   projectHermesToolOutcome,
 } from "./tool-data"
-import { hermesCompactionId, hermesRowMessageId } from "./history"
+import { hermesAdmissionMessageId, hermesCompactionId } from "./history"
 import type { HermesPublishedArtifacts } from "./published-artifacts"
 import type { HermesChildSessions } from "./child-sessions"
 import {
   abandonChildren,
   acceptSubagent,
   childrenAtWork,
+  completedChild,
+  concludeChildren,
+  followsChildren,
   releaseChildren,
   restateChildren,
   spawned,
   stopChild,
+  SUBAGENT_EVENTS,
 } from "./run-children"
 import type { HermesMediaOptions } from "./media-artifacts"
 import { boundedNativeBytes, publicReason, sessionKey } from "./native"
 import { startedTurnQueue } from "./event-queue"
-import { attachTurn, scheduleCatchUp } from "./run-attach"
+import { adoptAdmission, attachTurn, scheduleCatchUp } from "./run-attach"
 import {
   HermesTurnRewindConflictError,
   nativeFailure,
@@ -82,7 +86,6 @@ import {
   nativeEvent,
   nativeEventSessionId,
   payloadOf,
-  persistedTurnRows,
   stableNativeId,
   statusNotice,
   terminalText,
@@ -178,6 +181,13 @@ const MAX_FOLLOWED_PROCESSES = 64
  * `apps/desktop/src/app/chat/composer/status-stack/index.tsx`).
  */
 export const PROCESS_POLL_MS = 5_000
+
+/**
+ * How often a child's transcript is read while it works: Hermes streams no
+ * child's messages, and a reader polls its stored transcript instead
+ * (`session.transcript`, `tui_gateway/contracts/canonical_stored_reads.py`).
+ */
+export const CHILD_TRANSCRIPT_READ_MS = 1_500
 
 /** A terminal whose process outlived the turn that started it. */
 type OutlivedTerminal = ProcessTerminal & { turnId: string }
@@ -292,6 +302,7 @@ export class HermesTurnEngine {
   readonly #publishedArtifacts?: HermesPublishedArtifacts
   readonly #childSessions?: HermesChildSessions
   readonly #media: HermesMediaOptions
+  readonly #conceals: (scope: HermesTurnScope) => boolean
 
   constructor(
     native: HermesTurnNative,
@@ -312,11 +323,19 @@ export class HermesTurnEngine {
       processPollMs?: number
       /** How many of a Session's processes it follows; `MAX_FOLLOWED_PROCESSES`. */
       maxFollowedProcesses?: number
+      /** How often a working child's transcript is read; `CHILD_TRANSCRIPT_READ_MS`. */
+      childReadMs?: number
       /** The clock those reads are timed on. */
       clock?: Clock
+      /**
+       * Whether the turn running on a Session is one no listener may see: an
+       * invited Session's setup. None is, by default.
+       */
+      conceals?: (scope: HermesTurnScope) => boolean
     } = {}
   ) {
     this.#native = native
+    this.#conceals = options.conceals ?? (() => false)
     this.#processPollMs = options.processPollMs ?? PROCESS_POLL_MS
     this.#maxFollowedProcesses =
       options.maxFollowedProcesses ?? MAX_FOLLOWED_PROCESSES
@@ -336,6 +355,8 @@ export class HermesTurnEngine {
     this.#host = {
       native: this.#native,
       log: this.#log,
+      clock: this.#clock,
+      childReadMs: options.childReadMs ?? CHILD_TRANSCRIPT_READ_MS,
       turns: this.#active,
       settling: this.#settling,
       accept: (active, value, replayed) =>
@@ -352,6 +373,9 @@ export class HermesTurnEngine {
       emit: (active, event) => this.#emit(active, event),
       recordChild: (active, report, parent) =>
         this.#childSessions?.record(active.scope, report, parent),
+      childEnded: (active) => {
+        if (!followsChildren(active)) this.#endBackground(active)
+      },
     }
   }
 
@@ -369,8 +393,8 @@ export class HermesTurnEngine {
     const input = TurnInputSchema.parse(candidate)
     const replies = isRepliesTurn(input) ? input.replies : undefined
     const prompt = isRepliesTurn(input) ? undefined : input
-    // Staged files arrive appended to the prompt as text; staged images are
-    // already attached to the live Session, so a turn of images alone is empty.
+    // Staged files arrive appended to the prompt as text; staged images ride
+    // on the send itself, so a turn of images alone has no text.
     const rewindSourceId = prompt?.rewindSourceId
     // A rewind with no text of its own, however padded, is a Retry.
     const text =
@@ -417,6 +441,9 @@ export class HermesTurnEngine {
       await this.#settling.get(key)?.done
       active = createActiveTurn(scope, input.turnId, this.#media)
       if (prompt) active.promptMessageId = prompt.messageId
+      // An answer resumes a turn this engine no longer runs: the one Hermes
+      // holds for its admission.
+      else active.adoptsAdmission = true
       await attachTurn(this.#host, active, { kind: "barrier" })
     } finally {
       this.#admissions.delete(key)
@@ -429,7 +456,7 @@ export class HermesTurnEngine {
       await this.#respond(active, replies)
       return this.#handle(active)
     }
-    const status = await readStatus(this.#host, active.liveSessionId)
+    const status = await readStatus(this.#host, scope)
     if (!this.#isSubmitEligible(active)) return this.#handle(active)
     if (status === undefined) {
       this.#settle(active)
@@ -502,6 +529,7 @@ export class HermesTurnEngine {
     this.#admissions.add(key)
 
     const active = createActiveTurn(scope, request.turnId, this.#media)
+    active.adoptsAdmission = true
     let fromStart: boolean | undefined
     try {
       fromStart = await attachTurn(
@@ -525,10 +553,14 @@ export class HermesTurnEngine {
   }
 
   async discover(scope: HermesTurnScope, turnId: string) {
+    // A concealed turn is nobody's to adopt, and its prompts nobody's to see.
+    if (this.#conceals(scope)) return undefined
     const snapshot = await this.#native.inspectExecution({ ...scope, turnId })
     // Read after the snapshot: a turn Hermes started once this engine's own
-    // one ended has settled that turn by now, and is discoverable.
-    if (this.#ownsTurn(sessionKey(scope))) return undefined
+    // one ended has settled that turn by now, and is discoverable; one the
+    // snapshot's resume lists as a setup is concealed by now.
+    if (this.#ownsTurn(sessionKey(scope)) || this.#conceals(scope))
+      return undefined
     const requests = snapshot.requests
     if (snapshot.status === "waiting-for-input" && requests?.length) {
       const events: TurnEvent[] = [
@@ -566,8 +598,8 @@ export class HermesTurnEngine {
    * Announces the turns Hermes runs on this Session without this engine: the
    * edge opens on a turn's `message.start`, or on a subscription that finds one
    * running, and closes on that turn's end. The watch is one core link: a lost
-   * stream is re-resumed on its backoff, because a restarted or rebound live
-   * Session is only reachable that way, and a Session gone or a token refused
+   * stream is re-resumed on its backoff, because a binding a restarted Hermes
+   * dropped is only renewed that way, and a Session gone or a token refused
    * is not dialed again until the link it rides on is up again.
    */
   subscribeTurns(
@@ -584,14 +616,14 @@ export class HermesTurnEngine {
     }
     let open = false
     const announce = (own: boolean) => {
-      if (open) return
+      if (open || this.#conceals(scope)) return
       open = true
       if (!own) listener.onTurn()
     }
     /** Announces a turn Hermes runs now, unless its subscription is gone. */
-    const recheck = (liveSessionId: string, current: () => boolean) => {
+    const recheck = (current: () => boolean) => {
       const own = this.#ownsTurn(key)
-      void readStatus(this.#host, liveSessionId)
+      void readStatus(this.#host, scope)
         .then((status) => {
           if (current() && (status === "working" || status === "waiting"))
             announce(own)
@@ -607,16 +639,16 @@ export class HermesTurnEngine {
       signal: AbortSignal,
       lost: (cause: unknown) => void
     ) => {
-      const { liveSessionId } = await this.#native.resume(scope)
+      await this.#native.resume(scope)
       let released = false
       const current = () => !released && !signal.aborted
       const observer = (attachment: AttachmentSignal) => {
         if (released) return
         if (attachment.kind === "reattached") {
-          // Hermes kept the live Session, but the socket may have missed the
+          // Hermes kept the Session, but the socket may have missed the
           // turn's start or end.
           open = false
-          recheck(liveSessionId, current)
+          recheck(current)
           return
         }
         if (attachment.kind === "lost") {
@@ -624,16 +656,14 @@ export class HermesTurnEngine {
           return
         }
         const event = nativeEvent(attachment.event)
-        if (!event || event.session_id !== liveSessionId) return
+        if (!event || event.session_id !== scope.providerSessionId) return
         if (event.type === "status.update") {
           const notice = statusNotice(payloadOf(event))
           if (notice) listener.onNotice?.(notice)
-        } else if (
-          event.type === "subagent.start" ||
-          event.type === "subagent.complete"
-        )
-          // A child that outlived its turn reports on the parent's Session.
-          this.#acceptSubagent(undefined, event.type, payloadOf(event), key)
+        } else if (SUBAGENT_EVENTS.has(event.type))
+          // A child that outlived its turn reports on the parent's Session,
+          // in frames that name no admission.
+          this.#acceptSubagent(scope, undefined, event.type, payloadOf(event))
         // So does a process that outlived its turn, which this watch's own
         // listener hears.
         else if (event.type === "agent.terminal.output")
@@ -646,8 +676,8 @@ export class HermesTurnEngine {
           open = false
       }
       open = false
-      const stop = await this.#native.subscribeLive(liveSessionId, observer)
-      recheck(liveSessionId, current)
+      const stop = await this.#native.subscribe(scope, observer)
+      recheck(current)
       return () => {
         released = true
         safelyUnsubscribe(stop)
@@ -688,26 +718,26 @@ export class HermesTurnEngine {
   }
 
   /**
-   * A discovered turn Hermes holds `waiting` is blocked on a request. Hermes
-   * re-delivers every open request on resume, so one that has not arrived
-   * within the grace, while the Session did nothing else, is one the gateway can no
-   * longer answer: only Stop ends that turn, and the failure says so.
+   * A discovered turn Hermes holds `waiting` is blocked on a prompt. Hermes
+   * lists every open prompt and re-delivers every held request on resume, so
+   * one that has not arrived within the grace, while the Session did nothing
+   * else, is one the gateway can no longer answer: only Stop ends that turn,
+   * and the failure says so.
    */
   #watchLostInteraction(scope: HermesTurnScope) {
     const active = this.#active.get(sessionKey(scope))
     if (!active || active.terminal) return
-    const { liveSessionId, lastSeen } = active
+    const { lastSeen } = active
     const unchanged = () =>
       this.#active.get(sessionKey(scope)) === active &&
       !active.terminal &&
       !active.stopping &&
       !active.uncertain &&
       !active.detached &&
-      active.liveSessionId === liveSessionId &&
       active.lastSeen === lastSeen
     const checkLost = async () => {
       if (!unchanged()) return
-      const status = await readStatus(this.#host, liveSessionId)
+      const status = await readStatus(this.#host, scope)
       if (status !== "waiting" || !unchanged()) return
       // Hermes waits for an answer of this gateway's own that is still on its
       // way, not for one no one here can give.
@@ -785,10 +815,10 @@ export class HermesTurnEngine {
 
   /**
    * Submit the authorized user turn. `retried` records the single re-send a
-   * "that live Session is gone" rejection allows: it rejected the write, so
+   * "that binding no longer holds" rejection allows: it rejected the write, so
    * nothing ran and rebinding the durable Session repeats no mutation. The
-   * re-send carries the refused write itself, so a command whose expansion was
-   * the part Hermes refused is never executed twice.
+   * re-send carries the refused write itself, so a command whose expansion
+   * was the part Hermes refused is never executed twice, nor an Edit's rewind.
    */
   async #submit(
     active: ActiveTurn,
@@ -799,7 +829,7 @@ export class HermesTurnEngine {
     if (!this.#isSubmitEligible(active)) return
     let outcome: Awaited<ReturnType<HermesTurnNative["submit"]>>
     try {
-      outcome = await this.#native.submit(active.liveSessionId, prompt, signal)
+      outcome = await this.#native.submit(prompt, signal)
     } catch (error) {
       if (error instanceof HermesTurnRewindConflictError) {
         this.#refuse(active, TURN_FAILURES.rewindConflict)
@@ -816,20 +846,25 @@ export class HermesTurnEngine {
       return
     }
     if (outcome.acknowledgement === "accepted") {
-      // Only a queued admission puts this turn behind another one, so its first
-      // frame is a `message.start`, not the current turn's idle boundary; an
-      // in-place `steered`/`redirected` prompt joins the turn already running.
-      if (outcome.status === "queued") active.awaitingStart = true
-      // A prompt is answered once Hermes proves it stored: by this answer's
-      // row, or failing that by the completion receipt of the turn it runs.
-      if (active.promptMessageId && !outcome.completion)
+      if (outcome.resent) active.resent = outcome.resent
+      // Hermes queues every prompt as an admission and runs it as an
+      // execution whose frames carry the admission's id: the turn is the one
+      // whose `message.start` names it, which may have streamed already.
+      if (outcome.admissionId !== undefined) {
+        active.admissionId = outcome.admissionId
+        active.followed.add(outcome.admissionId)
+        active.awaitingStart = active.startedAdmission !== outcome.admissionId
+        // The prompt is known by its admission, live and in history, and the
+        // turn's model responses number from it, as history numbers them.
+        if (active.responses === 0)
+          active.messageBase = hermesAdmissionMessageId(outcome.admissionId)
+      }
+      // A prompt is answered once Hermes proves it stored: its gateway's
+      // admission is durable, so the answer naming one is that proof.
+      if (active.promptMessageId && !outcome.completion) {
         active.stored = storageReceipt()
-      // Hermes saves the prompt before the turn runs, so its row stands even
-      // when the turn is stopped, fails, or compacts and proves nothing more.
-      // The turn's model responses number from it, as history numbers them.
-      if (outcome.userRowId !== undefined) {
-        active.messageBase = hermesRowMessageId(outcome.userRowId)
-        active.stored?.resolve(active.messageBase)
+        if (outcome.admissionId !== undefined)
+          active.stored.resolve(hermesAdmissionMessageId(outcome.admissionId))
       }
       if (!outcome.completion) return
       if (outcome.completion.output) {
@@ -884,7 +919,7 @@ export class HermesTurnEngine {
     active: ActiveTurn,
     { requestId, text }: Readonly<{ requestId: string; text: string }>
   ) {
-    // Only the prompt Hermes stored opens the turn history can find it by.
+    // Only the prompt Hermes admitted opens the turn history finds it in.
     const anchor = active.messageBase
     if (anchor === undefined) return
     const key = sessionKey(active.scope)
@@ -917,10 +952,10 @@ export class HermesTurnEngine {
       stop: () => stopTurn(this.#host, active),
       stopChild: (childSessionId) =>
         stopChild(this.#host, active, childSessionId),
-      // Gap: Hermes answers `session.redirect` with `{status, text}` alone
-      // (tui_gateway/methods_session.py:2171 at v2026.9.24) and no push names
-      // the correction's row, so a live steer keeps its `requestId` while a
-      // reload shows the stored row's id; a rewind finds the row by its turn.
+      // Gap: Hermes answers `session.redirect` with `{status, ...}` alone and
+      // no push names the correction's row, so a live steer keeps its
+      // `requestId` while a reload shows the stored row's id; a rewind finds
+      // the row by its turn.
       steer: async (request) => {
         const status = await steerTurn(this.#host, active, request.text)
         if (status === "steered") this.#rememberCorrection(active, request)
@@ -932,6 +967,7 @@ export class HermesTurnEngine {
           lastSeen: active.lastSeen,
         }),
       ...(active.stored ? { stored: active.stored.promise } : {}),
+      ...(active.resent ? { resentAttachments: active.resent } : {}),
       wait: {
         continue: (turnId) => {
           active.turnId = turnId
@@ -956,19 +992,46 @@ export class HermesTurnEngine {
       observeSettling(this.#host, active, value)
       return
     }
-    if (nativeEventSessionId(value) !== active.liveSessionId) return
+    const sessionId = active.scope.providerSessionId
+    if (nativeEventSessionId(value) !== sessionId) return
     if (boundedNativeBytes(value, MAX_NATIVE_EVENT_BYTES) === undefined) {
       this.#overflow(active)
       return
     }
     const event = nativeEvent(value)
-    if (!event || event.session_id !== active.liveSessionId) return
+    if (!event || event.session_id !== sessionId) return
     if (
       event.seq !== undefined &&
       !this.#advance(active, event.seq, value, replayed)
     )
       return
+    // A turn this engine did not send is the admission its first stamped
+    // frame names: its messages take that admission's ids, as history gives
+    // them, and the turn's own frames are the ones it follows.
+    if (active.adoptsAdmission && event.admission_id !== undefined)
+      adoptAdmission(active, event.admission_id)
+    // Another prompt's execution, such as the one this turn queued behind:
+    // nothing of it is this run's, though its end seals what streamed before
+    // the run knew its own admission.
+    if (this.#foreign(active, event)) {
+      if (event.type === "message.complete") this.#sealGeneration(active)
+      return
+    }
+    if (event.execution_generation !== undefined)
+      active.executionGeneration = event.execution_generation
     this.#dispatch(active, event, payloadOf(event))
+  }
+
+  /**
+   * The frame belongs to an admission this run never followed. A frame or a
+   * run naming none, as before Hermes answered the submit, is the run's.
+   */
+  #foreign(active: ActiveTurn, event: HermesNativeEvent) {
+    return (
+      active.admissionId !== undefined &&
+      event.admission_id !== undefined &&
+      !active.followed.has(event.admission_id)
+    )
   }
 
   /** Whether this sequence is the frame the run must deliver next. */
@@ -1009,6 +1072,15 @@ export class HermesTurnEngine {
         if (payload.running === false) settleFrom(this.#host, active, "idle")
         return
       case "message.start": {
+        active.startedAdmission = event.admission_id
+        // A turn this run followed before (the one a queued correction waits
+        // behind) runs on; only the admission it follows now starts it.
+        if (
+          active.awaitingStart &&
+          event.admission_id !== undefined &&
+          event.admission_id !== active.admissionId
+        )
+          return
         // A native turn is running again, so no earlier outcome describes this
         // run any more, including an error the superseded turn left behind.
         active.awaitingStart = false
@@ -1072,8 +1144,11 @@ export class HermesTurnEngine {
       case "status.update":
         return this.#acceptStatus(active, payload)
       case "subagent.start":
+      case "subagent.thinking":
+      case "subagent.tool":
+      case "subagent.progress":
       case "subagent.complete":
-        return this.#acceptSubagent(active, event.type, payload)
+        return this.#acceptSubagent(active.scope, active, event.type, payload)
       case "error": {
         // Hermes also uses `error` for advisory failures (a rejected pending
         // model switch): reconcile liveness before any terminal turn event.
@@ -1087,10 +1162,16 @@ export class HermesTurnEngine {
         return
       }
       case "message.complete":
-        return this.#acceptComplete(active, payload)
-      // A request timed out or was interrupted: the turn runs on without it.
+        return this.#acceptComplete(active, event, payload)
+      // A held request timed out or was interrupted: the turn runs on
+      // without it.
       case "request.cancel":
         return this.#withdrawn(active, stableNativeId(payload.id))
+      // A prompt ended, answered by another viewer, timed out or interrupted;
+      // one this run answered is no longer waited on.
+      case "clarify.settled":
+      case "approval.settled":
+        return this.#withdrawn(active, stableNativeId(payload.prompt_id))
     }
   }
 
@@ -1272,9 +1353,9 @@ export class HermesTurnEngine {
       ...(this.#terminals.get(key)?.keys() ?? []),
       ...(this.#active.get(key)?.terminals.keys() ?? []),
     ])
-    const { liveSessionId } = await this.#native.resume(scope)
+    await this.#native.resume(scope)
     const listed = new Map(
-      (await this.#native.processes(liveSessionId)).map(
+      (await this.#native.processes(scope)).map(
         (process) => [process.processId, process] as const
       )
     )
@@ -1349,8 +1430,8 @@ export class HermesTurnEngine {
       ...(this.#active.get(key)?.terminals ?? []),
     ].find(([, terminal]) => terminal.terminalId === terminalId)
     if (!held) return
-    const { liveSessionId } = await this.#native.resume(scope)
-    await this.#native.killProcess(liveSessionId, held[0])
+    await this.#native.resume(scope)
+    await this.#native.killProcess(scope, held[0])
   }
 
   /**
@@ -1360,7 +1441,7 @@ export class HermesTurnEngine {
    * `compacting` (a threshold notice on a Session's first turn), and Hermes'
    * own client clears that indicator when the turn ends. Hermes names no
    * compaction, so one is named as history names the carrier it stores: by
-   * the prompt's row, where Hermes named it, and its count within the turn.
+   * the prompt's admission, where the run has one, and its count in the turn.
    */
   #acceptStatus(active: ActiveTurn, payload: Record<string, unknown>) {
     const { compaction } = active
@@ -1419,25 +1500,37 @@ export class HermesTurnEngine {
 
   /**
    * Hermes ends the turn a queued prompt waits behind before it reports idle, so
-   * a completion arriving before this run's turn started describes the
-   * superseded turn: neither its text, its usage nor its outcome is this run's.
+   * a completion of another admission, or one arriving before this run's turn
+   * started, describes the superseded turn: neither its text, its usage nor
+   * its outcome is this run's.
    */
-  #acceptComplete(active: ActiveTurn, payload: Record<string, unknown>) {
-    if (active.awaitingStart) return this.#sealGeneration(active)
+  #acceptComplete(
+    active: ActiveTurn,
+    event: HermesNativeEvent,
+    payload: Record<string, unknown>
+  ) {
+    // A completion naming the admission the run follows is its turn's own,
+    // even one Hermes retired before it ever started.
+    const own =
+      event.admission_id !== undefined &&
+      event.admission_id === active.admissionId
+    if (active.awaitingStart && !own) return this.#sealGeneration(active)
+    active.awaitingStart = false
     this.#acceptUsage(active, payload.usage)
     // Hermes ended the turn; how it ended decides what settlement does.
-    active.turn = turnOutcome(payload.status)
+    active.turn = turnOutcome(payload)
     if (active.turn === "failed") active.failure = nativeFailure(payload)
     const redirecting = active.redirect.chain || active.redirect.pending
     // An acknowledged correction sealed the message the run was streaming, so
     // a completion before the corrected turn streams belongs to the turn it
-    // superseded, not to this run.
-    if (redirecting && active.messageId === undefined) return
-    const userRow = active.promptMessageId
-      ? persistedTurnRows(payload.persisted_turn)
-      : undefined
-    if (userRow !== undefined)
-      active.stored?.resolve(hermesRowMessageId(userRow))
+    // superseded, not to this run, unless it names this run's admission.
+    if (
+      redirecting &&
+      active.messageId === undefined &&
+      (active.admissionId === undefined ||
+        event.admission_id !== active.admissionId)
+    )
+      return
     const finalText = boundedText(payload.text)
     // A failed turn's `text` is the model's own prose only while `partial` marks
     // it as such. Without that flag Hermes composed the copy explaining the
@@ -1533,8 +1626,8 @@ export class HermesTurnEngine {
    * The message prose or thought streams into. Hermes names no message on its
    * frames, so a model response is known by what it streams: prose or thought
    * after one of its calls finished is the next response. Each is born as the
-   * prompt row's `-<n>`, the id history gives the n-th response; a run whose
-   * prompt row Hermes never named numbers from its turn instead.
+   * prompt's `-<n>`, the id history gives the n-th response; a run whose
+   * prompt Hermes admitted no admission for numbers from its turn instead.
    */
   #responseId(active: ActiveTurn) {
     if (active.messageId !== undefined && !active.toolsDone)
@@ -1745,8 +1838,23 @@ export class HermesTurnEngine {
     active.detached = true
     active.catchUp = undefined
     active.queue.close()
+    this.#endWait(active)
     safelyUnsubscribe(active.unsubscribe)
-    releaseChildren(active)
+    releaseChildren(this.#host, active)
+  }
+
+  /**
+   * A run that ends while its turn waits on a request ends that wait too:
+   * its reader, paused on the wait, reads on to how the run ended, and the
+   * requests it showed close with the turn. A Hermes restart or a lost link
+   * ends a turn that way, and its reset is then read at once.
+   */
+  #endWait(active: ActiveTurn) {
+    if (!active.waitingOn) return
+    const resumed = active.resumed
+    active.waitingOn = undefined
+    active.resumed = undefined
+    resumed?.()
   }
 
   /** A public failure, on the model the Session last reported. */
@@ -1808,9 +1916,10 @@ export class HermesTurnEngine {
     // Session idle; without one nothing observes this Session any more.
     if (this.#settling.get(sessionKey(active.scope))?.active !== active)
       safelyUnsubscribe(active.unsubscribe)
-    if (!active.outlives) releaseChildren(active)
+    if (!active.outlives) releaseChildren(this.#host, active)
     this.#outliveTerminals(active)
     active.queue.close()
+    this.#endWait(active)
     active.resolveSettled()
     const key = sessionKey(active.scope)
     if (this.#active.get(key) === active) this.#active.delete(key)
@@ -1827,9 +1936,10 @@ export class HermesTurnEngine {
    * activity, as ACP's idle state allows.
    */
   #endChildren(active: ActiveTurn) {
-    if (childrenAtWork(active) && this.#listenersOf(active.scope).size > 0)
+    if (childrenAtWork(active) && this.#listenersOf(active.scope).size > 0) {
+      concludeChildren(this.#host, active)
       active.outlives = true
-    else abandonChildren(this.#host, active)
+    } else abandonChildren(this.#host, active)
   }
 
   #beginBackground(active: ActiveTurn) {
@@ -1849,7 +1959,7 @@ export class HermesTurnEngine {
     const turns = this.#backgroundTurns.get(key)
     turns?.delete(active)
     if (turns?.size === 0) this.#backgroundTurns.delete(key)
-    releaseChildren(active)
+    releaseChildren(this.#host, active)
     const past = this.#pastChildren.get(key) ?? new Set<string>()
     for (const subagentId of active.children.keys()) past.add(subagentId)
     this.#pastChildren.set(key, past)
@@ -1864,26 +1974,38 @@ export class HermesTurnEngine {
 
   /**
    * A `subagent.*` frame, for the turn that spawned its child: the live one,
-   * or one whose child outlived it.
+   * or one whose child outlived it. With neither, nothing follows the child
+   * any more, as once the watch that followed it past its turn left; how
+   * Hermes completed one it announced is still the final state a reload
+   * replays.
    */
   #acceptSubagent(
+    scope: HermesTurnScope,
     active: ActiveTurn | undefined,
     type: string,
-    payload: Record<string, unknown>,
-    key = active && sessionKey(active.scope)
+    payload: Record<string, unknown>
   ) {
-    if (key === undefined) return
+    const key = sessionKey(scope)
     const outlived = this.#backgroundTurnFor(key, payload)
     if (outlived) {
       acceptSubagent(this.#host, outlived, type, payload)
-      if (!childrenAtWork(outlived)) this.#endBackground(outlived)
       return
     }
     const past = this.#pastChildren.get(key)
     const reported = [payload.subagent_id, payload.parent_id]
     if (reported.some((id) => past?.has(stableNativeId(id) ?? "") === true))
       return
-    if (active) acceptSubagent(this.#host, active, type, payload)
+    if (active) {
+      acceptSubagent(this.#host, active, type, payload)
+      return
+    }
+    const completed =
+      type === "subagent.complete" ? completedChild(payload) : undefined
+    if (
+      completed &&
+      this.#childSessions?.knows(scope, completed.childSessionId) === true
+    )
+      this.#childSessions.record(scope, completed)
   }
 
   /** Stops a child an ended turn delegated to, through `subagent.interrupt`. */

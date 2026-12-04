@@ -35,7 +35,10 @@ function harness(
   options: Partial<HermesGatewayOptions> & {
     autoOpen?: boolean
     autoReply?: boolean
-    /** Announce a replay epoch on open, the way a live Hermes does. */
+    /**
+     * Send the ready frame on open, naming the socket the session authority
+     * with a replay epoch, the way Hermes' gateway does.
+     */
     autoReady?: boolean
   } = {}
 ): Harness {
@@ -44,7 +47,7 @@ function harness(
   const control = {
     autoOpen: autoOpen ?? true,
     autoReply: autoReply ?? false,
-    autoReady: autoReady ?? false,
+    autoReady: autoReady ?? true,
   }
   const factory = vi.fn(() => {
     const socket = new FakeSocket()
@@ -233,6 +236,158 @@ describe("Hermes gateway dial and authentication", () => {
     expect(factory).toHaveBeenLastCalledWith(
       "ws://127.0.0.1:9119/api/ws?token=tok-test-2"
     )
+    await gateway.close()
+  })
+
+  it("writes nothing to a dashboard, whose ready frame names no session authority, and serves the gateway a redial reaches", async () => {
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0.5)
+    const { gateway, sockets, log } = harness({
+      autoOpen: false,
+      autoReply: true,
+    })
+    const parked = gateway
+      .request("session.resume", { session_id: "stored", profile: "writer" })
+      .catch((error: unknown) => error)
+    await vi.advanceTimersByTimeAsync(0)
+    sockets[0]!.open()
+    // Asked while the socket still owes its ready frame.
+    const early = gateway
+      .request("session.create", { profile: "writer", source: "acp" })
+      .catch((error: unknown) => error)
+    await vi.advanceTimersByTimeAsync(0)
+
+    sockets[0]!.deliverReady(
+      { heartbeat: true, replay_epoch: "e1" },
+      { sessionAuthority: false }
+    )
+
+    await expect(parked).resolves.toBeInstanceOf(HermesUnavailableError)
+    await expect(early).resolves.toBeInstanceOf(HermesUnavailableError)
+    await expect(
+      gateway.request("session.resume", { session_id: "stored" })
+    ).rejects.toBeInstanceOf(HermesUnavailableError)
+    expect(sockets[0]!.sent).toEqual([])
+    expect(sockets[0]!.readyState).toBe(3)
+    expect(log.warn).toHaveBeenCalledWith(
+      { reason: "not_session_authority" },
+      "hermes.gateway.dial_failed"
+    )
+
+    await vi.advanceTimersByTimeAsync(150)
+    sockets[1]!.open()
+    sockets[1]!.deliverReady()
+    await expect(
+      gateway.request("session.resume", { session_id: "stored" })
+    ).resolves.toEqual({ profiles: [] })
+    await gateway.close()
+  })
+
+  it("ends a Session call on a refused token as an authentication failure, writing no Session call and logging no token", async () => {
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0.5)
+    const lines: string[] = []
+    const log = createGatewayLogger({
+      level: "debug",
+      credentials: new CredentialValues(),
+      destination: { write: (line) => void lines.push(line) },
+    })
+    const { gateway, sockets } = harness({ autoOpen: false, log })
+    const call = gateway
+      .request("session.resume", { session_id: "stored", profile: "writer" })
+      .catch((error: unknown) => error)
+    await vi.advanceTimersByTimeAsync(0)
+
+    // Hermes' gateway closes a socket whose token it refuses with 4401.
+    sockets[0]!.open()
+    sockets[0]!.close(4401)
+    await vi.advanceTimersByTimeAsync(1_000)
+
+    await expect(call).resolves.toBeInstanceOf(HermesAuthenticationError)
+    expect(
+      sockets.flatMap((socket) =>
+        socket.requests().filter(({ method }) => method !== "gateway.ping")
+      )
+    ).toEqual([])
+    expect(lines.length).toBeGreaterThan(0)
+    expect(lines.join("")).not.toContain(TOKEN)
+    await gateway.close()
+  })
+
+  // Hermes refuses a token at the upgrade with an HTTP 403: the socket closes
+  // unopened, with no close code of Hermes' own, so only its REST answer for
+  // the same token says whether the token or the gateway is at fault.
+  it.each([
+    ["refuses it", 401, HermesAuthenticationError],
+    ["takes it", 200, HermesUnavailableError],
+  ])(
+    "reports an upgrade refused while Hermes' REST %s as the answer it gives, and every call on at once",
+    async (_case, status, refusal) => {
+      const clock = useFakeClock()
+      vi.spyOn(Math, "random").mockReturnValue(0.5)
+      const fetcher = vi.fn(async () =>
+        status === 401
+          ? new Response(null, { status })
+          : Response.json({ sessions: [] })
+      )
+      const { gateway, sockets } = harness({
+        autoOpen: false,
+        fetcher: asFetch(fetcher),
+      })
+
+      const dial = gateway.connect()
+      await clock.advance(0)
+      sockets[0]!.close(1006)
+
+      await expect(dial).rejects.toBeInstanceOf(refusal)
+      expect(fetcher).toHaveBeenCalledWith(
+        expect.stringMatching(/\/api\/sessions\?/u),
+        expect.objectContaining({
+          headers: expect.objectContaining({ "X-Hermes-Session-Token": TOKEN }),
+        })
+      )
+      // A call made while the link is known down is answered now, not after
+      // the wait a socket would get.
+      const call = gateway
+        .request("profiles.list", {})
+        .catch((error: unknown) => error)
+      await clock.advance(0)
+      await expect(call).resolves.toBeInstanceOf(refusal)
+      // The link says why it is lost: a refused credential, or nothing known.
+      expect(gateway.link.failure?.()).toBe(
+        status === 401 ? "runtime_authentication_required" : undefined
+      )
+      await gateway.close()
+    }
+  )
+
+  it("stops reporting a refused credential once a new token is read", async () => {
+    const clock = useFakeClock()
+    vi.spyOn(Math, "random").mockReturnValue(0.5)
+    let token = TOKEN
+    const { gateway, sockets } = harness({
+      autoOpen: false,
+      credentials: async () => ({ "X-Hermes-Session-Token": token }),
+      // Hermes refuses the old token and takes the new one.
+      fetcher: asFetch(
+        vi.fn(async (_url: string | URL | Request, init?: RequestInit) =>
+          new Headers(init?.headers).get("X-Hermes-Session-Token") === TOKEN
+            ? new Response(null, { status: 401 })
+            : Response.json({ sessions: [] })
+        )
+      ),
+    })
+
+    const dial = gateway.connect().catch(() => undefined)
+    await clock.advance(0)
+    sockets[0]!.close(1006)
+    await dial
+    expect(gateway.link.failure?.()).toBe("runtime_authentication_required")
+
+    token = `${TOKEN}-rotated`
+    await clock.advance(60_000)
+    expect(sockets.length).toBeGreaterThan(1)
+    expect(gateway.link.failure?.()).toBeUndefined()
     await gateway.close()
   })
 
@@ -529,8 +684,8 @@ describe("Hermes gateway response bounds", () => {
   it("faults the socket on an unreadable frame and leaves observers silent", async () => {
     const { gateway, sockets, factory } = harness()
     const observed = vi.fn()
-    gateway.subscribeEvents(observed)
     await gateway.connect()
+    gateway.subscribeEvents(observed)
 
     const pending = gateway.request("profiles.list", {})
     await vi.waitFor(() => expect(sockets[0]!.sent).toHaveLength(2))
@@ -589,7 +744,11 @@ describe("Hermes gateway event fan-out", () => {
       if (generation < 2) sockets[generation]!.close(1006)
     }
 
-    expect(observed).toHaveBeenCalledTimes(3)
+    expect(
+      observed.mock.calls.filter(
+        ([event]) => (event as { type?: unknown }).type === "message.delta"
+      )
+    ).toHaveLength(3)
     await gateway.close()
   })
 
@@ -597,10 +756,10 @@ describe("Hermes gateway event fan-out", () => {
     const { gateway, sockets } = harness()
     const turn = nativeTurn("live-a")
     const observed: unknown[] = []
+    await gateway.connect()
     gateway.subscribeEvents((event) => {
       observed.push(event)
     })
-    await gateway.connect()
 
     const first = turn.delta("first")
     const second = turn.delta("second")
@@ -776,7 +935,7 @@ describe("Hermes gateway heartbeat and redial", () => {
       vi.spyOn(Math, "random").mockReturnValue(0.5)
       const epochChanged = vi.fn()
       const restored = vi.fn()
-      const { gateway, sockets } = harness()
+      const { gateway, sockets } = harness({ autoReady: false })
       gateway.subscribeConnection({ restored, epochChanged })
       await gateway.connect()
       sockets[0]!.deliverReady({ replay_epoch: "e1" })
@@ -795,19 +954,26 @@ describe("Hermes gateway heartbeat and redial", () => {
     }
   )
 
-  it("reports restored when no ready frame announces an epoch in time", async () => {
+  it("refuses a socket that sends no ready frame in time and dials again", async () => {
     vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0.5)
     const epochChanged = vi.fn()
     const restored = vi.fn()
-    const { gateway } = harness()
+    const { gateway, sockets, factory, control } = harness({
+      autoReady: false,
+    })
     gateway.subscribeConnection({ restored, epochChanged })
-    await gateway.connect()
+    const parked = gateway.request("profiles.list", {}).catch((e: unknown) => e)
     await flush()
-
-    expect(restored).not.toHaveBeenCalled()
 
     await vi.advanceTimersByTimeAsync(2_000)
 
+    await expect(parked).resolves.toBeInstanceOf(HermesUnavailableError)
+    expect(sockets[0]!.sent).toEqual([])
+    expect(sockets[0]!.readyState).toBe(3)
+    control.autoReady = true
+    await vi.advanceTimersByTimeAsync(150)
+    expect(factory).toHaveBeenCalledTimes(2)
     expect(restored).toHaveBeenCalledTimes(1)
     expect(epochChanged).not.toHaveBeenCalled()
     await gateway.close()
@@ -822,7 +988,10 @@ describe("Hermes gateway heartbeat and redial", () => {
       if (attempts === 1) throw new Error("socket refused")
       const socket = new FakeSocket()
       sockets.push(socket)
-      queueMicrotask(() => socket.open())
+      queueMicrotask(() => {
+        socket.open()
+        socket.deliverReady()
+      })
       return socket
     })
     const gateway = new HermesGateway({

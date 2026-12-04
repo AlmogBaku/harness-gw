@@ -18,6 +18,13 @@ export type LinkState = "ready" | "lost"
 export type ServerLink = {
   state(): LinkState
   subscribe(listener: (state: LinkState) => void): () => void
+  /**
+   * The kind of the failure that holds the link lost, where the runtime
+   * knows it, such as `runtime_authentication_required` for a credential it
+   * refused; `undefined` while the link is ready. Absent for a link that
+   * knows no kinds.
+   */
+  failure?(): PublicFailure["kind"] | undefined
 }
 
 /** A link that is always up, for a runtime that owns none of its own. */
@@ -78,6 +85,8 @@ export type LinkOptions = {
 }
 
 export type Link = ServerLink & {
+  /** The kind of the failure it last met while it is lost. */
+  failure(): PublicFailure["kind"] | undefined
   /**
    * Whether the breaker holds the dials now, from the failure that opened it
    * until its half-open trial: a caller waiting for the link waits for no dial.
@@ -292,6 +301,7 @@ export function createLink({
   })
   return {
     state: () => state,
+    failure: () => (state === "lost" ? reported : undefined),
     held: () => held,
     subscribe(listener) {
       listeners.add(listener)

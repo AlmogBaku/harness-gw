@@ -11,6 +11,7 @@ import { CredentialValues } from "../../redaction"
 import type { RuntimeServices } from "../create-runtime"
 import { createHermesRuntime } from "./factory"
 import type { HermesGatewayOptions } from "./gateway"
+import { gatewaySession } from "./test-utils/rpc-router"
 
 describe("Hermes runtime shutdown", () => {
   const temporaryDirectories: string[] = []
@@ -48,8 +49,8 @@ describe("Hermes runtime shutdown", () => {
   }
 
   /**
-   * The review deployment's state at restart: one durable Session bound to a
-   * live Hermes Session, nobody retaining it, its idle close armed.
+   * The review deployment's state at restart: one durable Session attached
+   * to this socket, nobody retaining it, its idle release armed.
    */
   async function resumedRuntime(
     clock: ReturnType<typeof useFakeClock>,
@@ -74,7 +75,7 @@ describe("Hermes runtime shutdown", () => {
         return transport
       },
     })
-    // Trigger a session.resume so close() later sends the courtesy session.close.
+    // Trigger a session.resume so close() later sends the courtesy session.detach.
     const providerSessionId = runtime.runtime.resolveProviderSessionId(
       "researcher",
       "stored"
@@ -98,8 +99,8 @@ describe("Hermes runtime shutdown", () => {
     const { runtime, transport } = await resumedRuntime(
       clock,
       async (method) => {
-        if (method === "session.resume") return { session_id: "live-stored" }
-        // Hermes never answers the courtesy close: the socket is going away.
+        if (method === "session.resume") return gatewaySession("stored")
+        // Hermes never answers the courtesy detach: the socket is going away.
         return new Promise(() => undefined)
       }
     )
@@ -154,17 +155,19 @@ describe("Hermes runtime shutdown", () => {
     await runtime.close()
   })
 
-  it("closes at once when Hermes answers the courtesy close", async () => {
+  it("closes at once when Hermes answers the courtesy detach", async () => {
     const { runtime, transport } = await resumedRuntime(
       useFakeClock(),
       async (method) =>
-        method === "session.resume" ? { session_id: "live-stored" } : {}
+        method === "session.resume" ? gatewaySession("stored") : {}
     )
 
     await expect(runtime.close()).resolves.toBeUndefined()
 
-    expect(transport.request).toHaveBeenCalledWith("session.close", {
-      session_id: "live-stored",
+    expect(transport.request).toHaveBeenCalledWith("session.detach", {
+      session_id: "stored",
+      profile: "researcher",
+      subscription_id: "sub-stored",
     })
     expect(transport.close).toHaveBeenCalledOnce()
     expect(vi.getTimerCount()).toBe(0)

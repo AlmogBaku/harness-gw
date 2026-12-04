@@ -14,7 +14,10 @@ publicOrigin: http://127.0.0.1:3000
 runtime:
   id: hermes-default
   kind: hermes
-  baseUrl: http://host.docker.internal:9119
+  # Hermes binds its Webapp to loopback and accepts only a loopback Host or its
+  # webapp.public_url host, so a container reaches it by that public host
+  # (never host.docker.internal). On host networking use http://127.0.0.1:9119.
+  baseUrl: https://hermes.example.test
   tokenFile: /run/secrets/hermes-token
   sessionIdleMs: 300000
 guest:

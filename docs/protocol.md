@@ -197,6 +197,13 @@ The `initialize` response's `_meta.hgw` (`HgwInitializeMetaSchema`):
 A client advertises what it supports in `clientCapabilities._meta.hgw`
 (`HgwClientCapabilitiesMetaSchema`), today only `historyPages`.
 
+On the operator listener, which authenticates the WebSocket upgrade and has no
+ACP authentication, `initialize` answers whatever state the runtime is in: a
+runtime it cannot read, such as one refusing the gateway's credential, leaves
+`info.title` out, and each later request answers for itself. The runtime's
+own state is `GET /api/v1/runtime`'s, and `/api/v1/healthz` names a lost
+link's failure kind.
+
 `auth/login` on the guest listener uses `methodId: "hgw-invite"`
 (`HGW_AUTH_METHOD_INVITE`) and carries the invitation token in
 `_meta.hgw.token` (`HgwLoginMetaSchema`).
@@ -418,18 +425,15 @@ other runtime), the gateway discards it in one checked step: it reads the mark
 and that no member, joining or joined, of either listener, is on the Session,
 and takes it as discarding in the same turn. From then on a resume or a prompt
 of it answers `-32002`, and a client that still wants it creates a new one. The
-runtime then frees it (`discardSession`): Hermes, which lists no Session before
-its first turn, closes its live Session, and deletes the empty row a resume of
-its key may have written; OpenCode and OpenClaw delete it only
-after their own read shows no message and no running turn, and keep any other,
-which is listed again. A Session the runtime already reports gone counts as
+runtime then frees it (`discardSession`): Hermes, OpenCode and OpenClaw delete
+it only after their own read shows no message and no running turn, and keep any
+other, which is listed again. A Session the runtime already reports gone counts as
 discarded. Once the discard settles the mark ends. A discarded Session, and
 an unprompted one deleted, stays `-32002` here however long after, among the
 last 4096 the gateway discarded or deleted so (`DISCARDED_REFUSALS`), and out
 of every list: OpenCode and OpenClaw answer
-not found for it themselves, but Hermes makes a server-minted draft anew for
-any resume of its key, so the gateway's own answer is what keeps a client
-that held one from bringing it back. A discard that fails for any other
+not found for it themselves, and the gateway's own answer keeps a client
+that held one from bringing it back on any runtime. A discard that fails for any other
 reason leaves the Session marked for its next idle window, three attempts in all
 (`DISCARD_ATTEMPTS`), after which the gateway leaves it be and lists it. A
 gateway restart forgets every mark, so it can leave a Session behind, never
@@ -542,8 +546,13 @@ with the turns, such as restored files, is the runtime's. As ACP allows no empty
 `prompt`, a rewind resends the blocks of the message it replaces, an Edit with
 its new text in place of the old. Its files are the replaced row's, which the
 runtime re-attaches where it can, so a rewind takes no `resource_link` but
-those into a stage its `attachmentStageId` names, and one left with no text is
-a Retry. `clientId` becomes the turn's `turnId`; a retry with the same
+those into a stage its `attachmentStageId` names (`hgw-attachment:<stageId>/…`),
+and one left with no text is a Retry. Its echo, the `user_message` each member
+is shown, follows its own blocks with what the runtime reports it re-attached
+(`ServerTurnHandle.resentAttachments`): an image as the `artifact://` link its
+history replays as, and a file as a `resource_link` with its `name` and
+`mimeType` under an `hgw-attachment:` link no stage names.
+`clientId` becomes the turn's `turnId`; a retry with the same
 `clientId` returns the first answer unchanged. The response carries the minted
 user-message id as the top-level `messageId` field (SDK 1.5.0
 `PromptResponse`). As ACP reads an error answer
@@ -562,10 +571,20 @@ An unanswered start then reports the
 Only a turn its adapter knows stored nothing is answered with an error.
 A `$/cancel_request` for the prompt answers `-32800` only while the start has
 not reached the runtime. From then on the prompt may stand, so its answer
-follows the rules above, and only `session/cancel` stops its turn.
+follows the rules above, and only `session/cancel` stops its turn. A
+`session/cancel` that comes before the start reached the runtime, while its
+attachments are prepared or it waits its turn, refuses the prompt the same
+way; one that comes while the start awaits the runtime's answer, or while the
+turn is `unknown`, is held, and stops the turn as soon as it lands.
 Attachment content referenced by
 `resource_link` blocks uses the `hgw-attachment:` URI scheme
-(`HGW_ATTACHMENT_URI_SCHEME`, `protocol/acp.ts`).
+(`HGW_ATTACHMENT_URI_SCHEME`, `protocol/acp.ts`). History shows each file a
+stored user message attached (`SessionMessage.attachments`) as one
+`resource_link` after the message's text blocks, in its stored order, with
+its `name` and, where stored, its `mimeType`, under `hgw-attachment:` and the
+URI-encoded attachment id: a link no stage names and the gateway serves no
+bytes of, which it never writes into a prompt's text and drops from a
+rewind's resent blocks.
 
 A prompt carries `text` and `resource_link` blocks. The gateway advertises no
 prompt capability, so an `image`, `audio` or `resource` block answers `-32602`
@@ -708,7 +727,10 @@ Message ids are set where the message is born and are the same live and after a
 reload. One prompt produces one turn: the state sequence is `running` →
 `requires_action`? → `running`? → one `idle`. Stop (`session/cancel`) sends the
 stop signal to the runtime; the turn continues until the runtime confirms it
-ended.
+ended. A Stop that finds no turn to stop yet, while a prompt, an answer, or a
+recover is on its way to the runtime, or while the turn is `unknown`, is held
+for the turn that lands, which it stops as soon as it does; `session/close`
+and `session/delete` wait for that turn as they wait for any other.
 
 On reconnect (session/resume with replay) a client with a pending prompt
 receives history first, then the live turn's buffered events up to the
@@ -865,7 +887,9 @@ client to word: `HGW_COMMAND_WITH_ATTACHMENTS` ("Slash commands cannot be sent
 with attachments.") for a Hermes command sent with file or image attachments,
 and `HGW_COMMAND_UNSUPPORTED` ("This command is not available here.") for a
 Hermes command Hermes reserves for other clients: one it marks with any desktop
-reason other than hidden, or one of the TUI's own commands.
+reason other than hidden, one of the TUI's own commands, or one its catalog marks
+`slash_exec: false` that the gateway does not run itself (it runs `/branch` and
+`/compress` itself).
 
 A turn the gateway can no longer observe, after a lost connection or an
 uncertain send, Stop or answer, reports ACP's `state_update { state: "unknown"
@@ -1348,6 +1372,12 @@ Session.
 | `DELETE` | `/api/v1/push/subscriptions`                                        | operator | Remove a push device                                        |
 
 On the guest listener the operator-only routes answer 404.
+
+`/api/v1/healthz` lists each native link as `{ name, state, failure? }`:
+`state` is `ready` or `lost`, and a lost link names the kind of failure that
+holds it down where its runtime knows it, `runtime_authentication_required`
+for a credential the runtime refused. A lost link makes `status` `degraded`,
+never the answer's code.
 
 MCP App views sit below a Session, at
 `/api/v1/agents/:agentId/sessions/:sessionId/tool-calls/:toolCallId/app` for a

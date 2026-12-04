@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto"
+
 import type {
   SessionChildActivityMessage,
   SessionCompactionActivityMessage,
@@ -9,6 +11,8 @@ import type { SessionNotice } from "../../core/member"
 import type { JsonValue } from "../json-value"
 import {
   isRecord as isNativeRecord,
+  nativeId,
+  parseJson,
   rowText,
   timestamp,
   timestampMs,
@@ -16,10 +20,13 @@ import {
   utf8BytesWithin,
 } from "./native"
 import {
+  extensionMediaType,
   projectHermesAttachedImages,
   projectHermesMediaText,
   type HermesMediaOptions,
 } from "./media-artifacts"
+import { isSetupEnvelopeRow } from "./guest-setup"
+import { nativeFailure, publicTurnFailure } from "./run-failures"
 import { classifyHermesRow } from "./scaffolding"
 import {
   canonicalToolName,
@@ -108,19 +115,32 @@ function safeAttachmentName(reference: string) {
     : undefined
 }
 
-function attachmentMime(context: string, reference: string) {
+/**
+ * The type Hermes' expansion of a reference names: a file it shows only on
+ * disk leads with it (`📎 @file:… (application/pdf, 12 KB)`, `agent/
+ * context_references.py` `_binary_reference_block`); one it inlines names
+ * only its size (`📄 @file:… (7 tokens)`, `_read_file_reference`), and reads as
+ * its extension's type, where the adapter knows one.
+ */
+function attachmentMime(context: string, reference: string, name: string) {
   const line = context
     .split(/\r?\n/u)
     .find((candidate) => candidate.includes(reference))
   const mime = line
     ?.slice(line.indexOf(reference) + reference.length)
     .match(/^\s+\(([^,\s()]+),/u)?.[1]
-  return mime && SAFE_MIME.test(mime) ? mime : undefined
+  return mime && SAFE_MIME.test(mime) ? mime : extensionMediaType(name)
 }
 
+/**
+ * A sent row's prose, the files it attached and the `@file:` lines that
+ * attached them: a send appends Hermes' own `ref_text` of each `file.attach`
+ * after the prose (`gateway/session_ancillary.py` `attach_file`), and Hermes
+ * expands each into the context block it stores after them.
+ */
 function projectHermesFileReferences(text: string, messageId: string) {
   const marker = text.match(HERMES_CONTEXT_MARKER)
-  if (!marker || marker.index === undefined) return { text }
+  if (!marker || marker.index === undefined) return { text, references: [] }
   const context = text.slice(marker.index)
   const lines = text.slice(0, marker.index).trimEnd().split(/\r?\n/u)
   const references: string[] = []
@@ -133,7 +153,7 @@ function projectHermesFileReferences(text: string, messageId: string) {
   const attachments = references.flatMap((reference, index) => {
     const name = safeAttachmentName(reference)
     if (!name) return []
-    const contentType = attachmentMime(context, reference)
+    const contentType = attachmentMime(context, reference, name)
     return [
       {
         id: `${messageId}:attachment:${index}`,
@@ -145,7 +165,7 @@ function projectHermesFileReferences(text: string, messageId: string) {
       },
     ]
   })
-  return { text: lines.join("\n").trim(), attachments }
+  return { text: lines.join("\n").trim(), attachments, references }
 }
 
 /**
@@ -179,7 +199,8 @@ const STOP_REASONS: Record<string, StopReason> = {
 /**
  * The boundary rows `agent/turn_failure_copy.py` has Hermes append when a turn
  * ends with no assistant reply of its own. Hermes writes them for a stopped
- * turn and a failed one alike, so a failure reads as stopped once reloaded.
+ * turn and a failed one alike, so a failure that showed something reads as
+ * stopped once reloaded, and one that showed nothing as failed.
  */
 const FAILED_TURN_NOTICES: readonly string[] = [
   "Your request was not processed. Send it again if you still want me to carry it out.",
@@ -194,6 +215,44 @@ const FAILED_TURN_NOTICES: readonly string[] = [
  * closes a turn the same way. Either is Hermes' record that the turn ended
  * early, not assistant prose.
  */
+/** `messages.display_kind` of the boundary row a failed turn closes with. */
+const FAILED_TURN_DISPLAY_KIND = "failed_turn"
+
+/**
+ * How a message restores whose turn Hermes closed with a failed-turn row that
+ * names its error (`agent/conversation_loop.py` `_failed_turn_display_metadata`:
+ * `error` and `error_surface`), as a retained failed turn restored on the old
+ * wire. Hermes writes the same row, with no error, for a turn stopped or lost
+ * before any reply, which reads as stopped where its turn showed something.
+ */
+function failedTurnOutcome(value: JsonRecord) {
+  const metadata = isRecord(value.display_metadata)
+    ? value.display_metadata
+    : parseJson(value.display_metadata)
+  if (
+    !isRecord(metadata) ||
+    (metadata.error === undefined && metadata.error_surface === undefined)
+  )
+    return undefined
+  return failureOutcome(metadata)
+}
+
+/**
+ * A restored failure as the turn-failure catalogue names what Hermes stored
+ * of it, its own error text, if any, after the headline.
+ */
+function failureOutcome(metadata: Record<string, unknown>) {
+  const { code, message } = publicTurnFailure(nativeFailure(metadata))
+  return {
+    status: {
+      type: "incomplete" as const,
+      reason: "error" as const,
+      error: message,
+    },
+    turnErrorCode: code,
+  }
+}
+
 function isInterruptMarker(value: JsonRecord, text: string): boolean {
   return (
     value.finish_reason == null &&
@@ -203,20 +262,102 @@ function isInterruptMarker(value: JsonRecord, text: string): boolean {
   )
 }
 
-/** The id history gives the message a durable row opens. */
+/**
+ * The id history gives the message a durable row opens, where Hermes' gateway
+ * did not send it: a row the old dashboard wrote, or one before any prompt.
+ */
 export function hermesRowMessageId(rowId: number) {
   return `hermes-row-${rowId}`
+}
+
+/** An admission id usable as an id component as it is: a send's own token. */
+const PLAIN_ADMISSION = /^[A-Za-z0-9_-]{1,128}$/u
+
+/**
+ * The id of the message a gateway send made, live and in history: its
+ * admission's. Hermes stamps the admission on the prompt's row
+ * (`platform_message_id`) and keeps it when a compaction rewrites the row
+ * under a new id, so it is the prompt's one stable identity. A turn Hermes
+ * starts on its own names a structured admission (a JSON array such as
+ * `["async_delegation","deleg_…",""]`), which stands as its SHA-256 digest:
+ * well formed, and the same live and in history.
+ */
+export function hermesAdmissionMessageId(admissionId: string) {
+  const component = PLAIN_ADMISSION.test(admissionId)
+    ? admissionId
+    : `h${createHash("sha256").update(admissionId).digest("hex").slice(0, 32)}`
+  return `hermes-admission-${component}`
 }
 
 /**
  * The id of a turn's `count`-th compaction, named after the message its turn
  * opened with. Hermes names neither the compaction nor the summary carrier it
- * stores while the turn runs, but it does name the prompt's row on admission,
- * so live and history agree on this one where they agree on the turn's
+ * stores while the turn runs, but a send's admission names its turn from the
+ * start, so live and history agree on this one where they agree on the turn's
  * messages.
  */
 export function hermesCompactionId(turnBase: string, count: number) {
   return `${turnBase}:compaction:${count}`
+}
+
+/**
+ * The id of the `count`-th correction steered into a turn a gateway send
+ * opened. Hermes names no correction, and a compaction moves its row, so it
+ * is named after its turn and its place in it.
+ */
+export function hermesCorrectionId(turnBase: string, count: number) {
+  return `${turnBase}:correction:${count}`
+}
+
+/** The admission Hermes' gateway sent a stored row as, if it did. */
+function rowAdmission(value: JsonRecord) {
+  return nativeId(value.platform_message_id, 256)
+}
+
+/** A row a compaction or a rewind took out of the live transcript. */
+function inactiveRow(value: JsonRecord) {
+  return value.active === 0 || value.active === false
+}
+
+/** The stored row id of a durable row, if it carries one. */
+function storedRowId(value: JsonRecord) {
+  const positive = (rowId: unknown) =>
+    typeof rowId === "number" && Number.isSafeInteger(rowId) && rowId > 0
+      ? rowId
+      : undefined
+  return positive(value.row_id ?? value._row_id) ?? positive(value.id)
+}
+
+/**
+ * The row each admission's message is read from: the prompt a gateway send
+ * stored, its live copy over one a compaction archived. Any other row naming
+ * the same admission keeps its own row's id, so no two messages share one.
+ */
+function admissionRows(rows: readonly unknown[]) {
+  const owners = new Map<string, number>()
+  rows.forEach((value, index) => {
+    if (
+      !isRecord(value) ||
+      trimmedText(value.role) !== "user" ||
+      value._compressed_summary === true
+    )
+      return
+    const admission = rowAdmission(value)
+    if (!admission) return
+    const { kind } = classifyHermesRow(
+      value,
+      rowText(value, parseRowJson(value.content))
+    )
+    if (kind !== "prompt" && kind !== "automation") return
+    const owner = owners.get(admission)
+    const kept = owner === undefined ? undefined : rows[owner]
+    if (
+      owner === undefined ||
+      (isRecord(kept) && inactiveRow(kept) && !inactiveRow(value))
+    )
+      owners.set(admission, index)
+  })
+  return owners
 }
 
 /** A stored row of Session activity the projection places among messages. */
@@ -265,6 +406,33 @@ export function hermesTurnStart(rows: readonly unknown[]) {
   })
 }
 
+/**
+ * The indexes of the rows an invited Session's setup reply spans: everything
+ * after its envelope, up to the next user row Hermes shows, is the Agent's
+ * reply to the instruction, which no reader is shown. The dashboard planted
+ * no reply a reader sees, so a Session it planted keeps its first real
+ * answer. Only an `invited` Session has a setup: anywhere else a row that
+ * reads as an envelope is a message somebody sent, and its reply is theirs.
+ */
+export function hermesSetupReply(rows: readonly unknown[], invited: boolean) {
+  const reply = new Set<number>()
+  if (!invited) return reply
+  let open = false
+  rows.forEach((value, index) => {
+    if (!isRecord(value)) return
+    if (trimmedText(value.role) !== "user") {
+      if (open) reply.add(index)
+    } else if (isSetupEnvelopeRow(value)) open = true
+    // A hidden row neither ends the reply nor opens anything.
+    else if (
+      classifyHermesRow(value, rowText(value, parseRowJson(value.content)))
+        .kind !== "skip"
+    )
+      open = false
+  })
+  return reply
+}
+
 /** The notice an automation turn's first message leads with, if it has one. */
 function leadOf(
   opening: { notice?: SessionNotice } | undefined
@@ -291,7 +459,11 @@ function isCopiedReply(value: JsonRecord, prose: boolean) {
  * Converts provider-native durable rows into the strict public history shape.
  * `branched`: the rows are a fork's, whose copied replies each stand alone.
  * `children`: the child Sessions a call spawned, each placed after the message
- * that made the call.
+ * that made the call. `rowIds` is filled with the live row each user message
+ * is read from, by message id: the row a rewind of it names. `fileReferences`
+ * is filled with the `@file:` lines each user message attached files by, as
+ * a resend of it carries them again. `invited`: the rows are an invited
+ * Session's, whose setup reply no reader is shown (`hermesSetupReply`).
  */
 export function projectHermesHistory(
   rows: readonly unknown[],
@@ -300,11 +472,19 @@ export function projectHermesHistory(
   {
     branched = false,
     children,
+    rowIds,
+    fileReferences,
+    invited = false,
   }: {
     branched?: boolean
     children?: (toolCallId: string) => readonly SessionChildActivityMessage[]
+    rowIds?: Map<string, number>
+    fileReferences?: Map<string, readonly string[]>
+    invited?: boolean
   } = {}
 ): HermesHistoryMessage[] {
+  const admitted = admissionRows(rows)
+  const setupReply = hermesSetupReply(rows, invited)
   const messages: SessionMessage[] = []
   /** Activity rows, each after the messages that preceded it. */
   const activities: { before: number; message: HermesActivityMessage }[] = []
@@ -312,17 +492,21 @@ export function projectHermesHistory(
   /** The newest row time each merged message was built from, in epoch ms. */
   const completions = new Map<number, number>()
   /**
-   * The turn the rows are in: the prompt row its model responses number from,
-   * as live numbers them, and how many it opened. Rows before any prompt keep
+   * The turn the rows are in: the prompt its model responses number from, as
+   * live numbers them, and how many it opened. Rows before any prompt keep
    * their own row ids.
    */
   let turn: {
     base?: string
+    /** A gateway send opened it, so its base is the send's admission. */
+    admitted?: true
     responses: number
     index: number
     /** The summary carriers read since the turn opened. */
     compactions: number
-  } = { responses: 0, index: -1, compactions: 0 }
+    /** The corrections steered into it so far. */
+    corrections: number
+  } = { responses: 0, index: -1, compactions: 0, corrections: 0 }
   /** The model response the next assistant row may continue. */
   let response: number | undefined
   /** A call finished since that response opened. */
@@ -339,7 +523,7 @@ export function projectHermesHistory(
   }
 
   rows.forEach((value, index) => {
-    if (!isRecord(value)) return
+    if (!isRecord(value) || setupReply.has(index)) return
     const role = trimmedText(value.role)
     if (role === "tool") {
       if (trimmedText(value.display_kind)) return
@@ -386,32 +570,32 @@ export function projectHermesHistory(
     }
 
     if (role !== "user" && role !== "assistant" && role !== "system") return
-    const rowId = value.row_id ?? value._row_id
-    const rowMessageId =
-      typeof rowId === "number" && Number.isSafeInteger(rowId) && rowId > 0
+    const rowId = storedRowId(value)
+    const admission = role === "user" ? rowAdmission(value) : undefined
+    const sent = admission !== undefined && admitted.get(admission) === index
+    const rowMessageId = sent
+      ? hermesAdmissionMessageId(admission)
+      : rowId !== undefined
         ? hermesRowMessageId(rowId)
-        : typeof value.id === "number" &&
-            Number.isSafeInteger(value.id) &&
-            value.id > 0
-          ? hermesRowMessageId(value.id)
-          : (trimmedText(value.id) ?? `hermes-history-${index}`)
+        : (trimmedText(value.id) ?? `hermes-history-${index}`)
     // A summary carrier is where Hermes compacted the context: it is stored as
     // that compaction, with no summary because no live compaction carries one,
     // and whatever the carrier still shows follows it.
     if (value._compressed_summary === true) {
       turn.compactions += 1
+      const compactionId =
+        turn.base === undefined
+          ? rowMessageId
+          : hermesCompactionId(turn.base, turn.compactions)
       activities.push({
         before: messages.length,
         message: {
-          id: rowMessageId,
+          // A compaction rewrites the carrier's row, so a turn a send opened
+          // names it as its own, as it names the turn's other messages.
+          id: turn.admitted ? compactionId : rowMessageId,
           role: "activity",
           activityType: "COMPACTION",
-          content: {
-            compactionId:
-              turn.base === undefined
-                ? rowMessageId
-                : hermesCompactionId(turn.base, turn.compactions),
-          },
+          content: { compactionId },
         },
       })
     }
@@ -420,20 +604,49 @@ export function projectHermesHistory(
     // carrier, so provider-only fields cannot replace a Session's durable
     // transcript content. The artifact reader derives a row's text the same way,
     // so an attachment it resolves is the one the operator was shown.
-    const row = classifyHermesRow(value, rowText(value, rawContent))
+    // An invited Session's envelope reads as it was sent, whether Hermes
+    // stored it hidden (a gateway send) or not (the dashboard's plant); who
+    // sees it is the reader's rule.
+    const envelope = invited && role === "user" && isSetupEnvelopeRow(value)
+    // The boundary Hermes closes a turn with that ended without a reply, a
+    // killed one included (`agent/turn_failure_copy.py`
+    // `FAILED_TURN_DISPLAY_KIND`): no prose of the model's, but the turn's
+    // failure, which a reload shows as the live turn's was shown.
+    const failedTurn =
+      role === "assistant" && value.display_kind === FAILED_TURN_DISPLAY_KIND
+    const row =
+      envelope || failedTurn
+        ? { kind: "prompt" as const, text: rowText(value, rawContent) }
+        : classifyHermesRow(value, rowText(value, rawContent))
     // A hidden row neither splits the reply around it nor shifts its id.
     if (row.kind === "skip") return
     const text = row.text
-    const interrupted = role === "assistant" && isInterruptMarker(value, text)
+    const failure = failedTurn ? failedTurnOutcome(value) : undefined
+    const interrupted =
+      role === "assistant" &&
+      (failedTurn ? !failure : isInterruptMarker(value, text))
+    const boundary = interrupted || failedTurn
     const correction = row.kind === "correction"
     if (role !== "assistant") {
       response = undefined
       if (role === "user" && !correction) {
-        turn = { base: rowMessageId, responses: 0, index, compactions: 0 }
+        turn = {
+          base: rowMessageId,
+          ...(sent ? { admitted: true as const } : {}),
+          responses: 0,
+          index,
+          compactions: 0,
+          corrections: 0,
+        }
         toolSince = false
         automated = undefined
       }
     }
+    // A correction of a turn a send opened is named after that turn.
+    const messageId =
+      correction && turn.admitted && turn.base !== undefined
+        ? hermesCorrectionId(turn.base, ++turn.corrections)
+        : rowMessageId
     // An automation row opens its turn but shows nothing of its own: the
     // turn's first message opens it in the thread, led by its notice.
     if (row.kind === "automation") {
@@ -441,12 +654,12 @@ export function projectHermesHistory(
       return
     }
     const userContent =
-      role === "user" ? projectHermesUserContent(text, rowMessageId) : undefined
+      role === "user" ? projectHermesUserContent(text, messageId) : undefined
     const assistantContent =
-      role === "assistant" && !interrupted
+      role === "assistant" && !boundary
         ? projectHermesMediaText(text, media)
         : undefined
-    const visibleText = interrupted
+    const visibleText = boundary
       ? ""
       : (assistantContent?.text ?? userContent?.text ?? text)
     const reasoning =
@@ -465,7 +678,7 @@ export function projectHermesHistory(
       !(branched && isCopiedReply(value, prose))
         ? messages[response]
         : undefined
-    let id = rowMessageId
+    let id = messageId
     /** The automation turn this row's first new message opens. */
     let opening =
       role === "assistant" && !previousAssistant ? automated : undefined
@@ -559,18 +772,36 @@ export function projectHermesHistory(
     // Only an assistant message spans more than one row, so only its end is
     // worth recording: every other role completed where it was created.
     if (role === "assistant") contributed(messageIndex, value)
+    // A turn Hermes closed before it showed anything, a killed one's above
+    // all, would replay as nothing: it ends as the failure the catalogue
+    // names, the one shape a reload shows a reply-less turn in. Hermes'
+    // notice is its record of the end, never the Agent's words.
+    const outcome =
+      failure ??
+      (interrupted && content.length === 0 ? failureOutcome({}) : undefined)
     // A message's newest row says how it stopped.
-    const stopReason = interrupted
-      ? StopReason.Cancelled
-      : role === "assistant"
-        ? STOP_REASONS[String(value.finish_reason)]
-        : undefined
+    const stopReason = outcome
+      ? undefined
+      : interrupted
+        ? StopReason.Cancelled
+        : role === "assistant"
+          ? STOP_REASONS[String(value.finish_reason)]
+          : undefined
     if (previousAssistant) {
-      const merged: SessionMessage = { ...previousAssistant, content }
+      const merged: SessionMessage = {
+        ...previousAssistant,
+        content,
+        ...outcome,
+      }
       if (stopReason) merged.stopReason = stopReason
       else delete merged.stopReason
       messages[messageIndex] = merged
     } else {
+      // The live row a rewind of this message takes back from.
+      if (role === "user" && rowId !== undefined && !inactiveRow(value))
+        rowIds?.set(id, rowId)
+      if (userContent?.references.length)
+        fileReferences?.set(id, userContent.references)
       messages.push({
         id,
         role,
@@ -584,6 +815,7 @@ export function projectHermesHistory(
         // flag lets a from-start replay announce it once.
         ...(correction ? { correction: true as const } : {}),
         ...(opening ? { opensTurn: true as const } : {}),
+        ...outcome,
       })
     }
   })

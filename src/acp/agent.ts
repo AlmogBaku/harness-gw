@@ -60,6 +60,7 @@ import {
   isUnadvertisedBlock,
   promptParts,
   promptText,
+  resentParts,
   withoutResentLinks,
 } from "./prompt-content"
 import {
@@ -559,7 +560,10 @@ export const createHgwAcpAgent = ((context: AcpConnectionContext): AgentApp => {
             }
           },
         },
-        () => echoedParts(command.content, stage?.artifactIds?.() ?? []),
+        (resent) => [
+          ...echoedParts(command.content, stage?.artifactIds?.() ?? []),
+          ...resentParts(resent),
+        ],
         { quota: command.quota, signal }
       )
       readState?.reexpose(scope.agentId, scope.sessionId)
@@ -579,12 +583,15 @@ export const createHgwAcpAgent = ((context: AcpConnectionContext): AgentApp => {
       (["form", "url"] as const).filter((mode) => elicitation?.[mode] != null)
     )
     // A connection still to authenticate learns nothing about the deployment
-    // it reached.
+    // it reached. The handshake answers whatever state the runtime is in, as
+    // the operator listener has no ACP authentication: a runtime it cannot
+    // read leaves its title out, and each later request answers for itself.
     const { authentication } = context
     const info = authentication
       ? undefined
-      : await catalog.info().catch((cause: unknown) => {
-          throw publicRequestError(context.publicError, cause)
+      : await catalog.info().catch((err: unknown) => {
+          context.logger.warn({ err }, "acp.initialize.runtime_unreadable")
+          return undefined
         })
     return {
       protocolVersion: ACP_PROTOCOL_VERSION,
@@ -848,10 +855,7 @@ export const createHgwAcpAgent = ((context: AcpConnectionContext): AgentApp => {
       const blocks =
         meta.rewindSourceId === undefined
           ? params.prompt
-          : withoutResentLinks(
-              params.prompt,
-              meta.attachmentStageId !== undefined
-            )
+          : withoutResentLinks(params.prompt, meta.attachmentStageId)
       const text = promptText(blocks)
       // A turn of attachments alone carries no text: its stage supplies the turn,
       // or, for a rewind, the turn it replaces.

@@ -4,7 +4,7 @@ import { StopReason, ToolKind } from "../../../protocol"
 import { projectOpenCodeHistory } from "./history"
 
 describe("OpenCode history projection", () => {
-  it("accepts pinned-v2 message envelopes including all tool states and data-uri image attachments", () => {
+  it("accepts pinned-v2 message envelopes including all tool states, data-uri images and other files by name", () => {
     const result = projectOpenCodeHistory({
       messages: [
         {
@@ -78,7 +78,10 @@ describe("OpenCode history projection", () => {
           type: "user",
           text: "See image",
           time: { created: 1_000 },
-          files: [{ uri: "data:image/png;base64,YQ==", name: "plot.png" }],
+          files: [
+            { uri: "data:image/png;base64,YQ==", name: "plot.png" },
+            { uri: "data:application/pdf;base64,JVBERi0=", name: "brief.pdf" },
+          ],
         },
         {
           id: "compaction-1",
@@ -103,6 +106,16 @@ describe("OpenCode history projection", () => {
             type: "image",
             image: "data:image/png;base64,YQ==",
             filename: "plot.png",
+          },
+        ],
+        attachments: [
+          {
+            id: "user-1:attachment:1",
+            type: "file",
+            name: "brief.pdf",
+            contentType: "application/pdf",
+            status: { type: "complete" },
+            content: [],
           },
         ],
       },
@@ -174,6 +187,7 @@ describe("OpenCode history projection", () => {
       },
     ])
     expect(JSON.stringify(result)).not.toContain("/private")
+    expect(JSON.stringify(result)).not.toContain("JVBERi0")
     expect(JSON.stringify(result)).not.toContain("providerID")
     expect(JSON.stringify(result)).not.toContain("private recent data")
   })

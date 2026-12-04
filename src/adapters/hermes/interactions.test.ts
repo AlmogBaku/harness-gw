@@ -7,48 +7,139 @@ import {
   HermesInteractions,
   type HermesInteractionScope,
 } from "./interactions"
-import { serverRequests } from "./test-utils/server-requests"
+import {
+  gatewayRefusal,
+  gatewaySession,
+  rpcRouter,
+} from "./test-utils/rpc-router"
+
+const STORED = "stored-1"
+const EPOCH = "e1"
+const GENERATION = 3
 
 const scope: HermesInteractionScope = {
   agentId: "research",
-  providerSessionId: "session-1",
-  sessionId: "session-1",
+  providerSessionId: STORED,
+  sessionId: STORED,
+}
+const other: HermesInteractionScope = {
+  agentId: "research",
+  providerSessionId: "stored-2",
+  sessionId: "stored-2",
 }
 
-const LIVE = "live-private"
+type Kind = "clarify" | "approval"
+
+/** The choices Hermes offers an ordinary approval (`PendingControls.register`). */
+const APPROVAL_CHOICES = ["once", "deny", "session", "always"]
 
 /**
- * One answering surface over the vendored request channel. `bind` stands in for
- * a completed `session.resume`: the registry knows which durable Session a live
- * Hermes Session id belongs to only once it has resumed it.
+ * One answering surface over a Hermes gateway that holds the prompts of the
+ * Sessions it serves, as `PendingControls` does: `raise` opens one with its
+ * request event, a resume answer lists the open ones in `prompts`, and a
+ * respond call settles one, publishing its settle event. `scope` and `other`
+ * are bound, as their resumes bound them; `resumed` stands in for the adapter
+ * handing every resume answer to `reconcile`.
  */
 function harness(
-  options: {
-    live?: string
-    running?: boolean
-    /** Result whose `open_requests` a resume re-delivers before it resolves. */
-    resumeResult?: unknown
-    log?: HermesLog
-    answerRetryMs?: number
-  } = {}
+  options: { running?: boolean; log?: HermesLog; answerRetryMs?: number } = {}
 ) {
-  const requests = serverRequests()
-  const bound = new Map<string, HermesInteractionScope>()
-  const live = options.live ?? LIVE
-  const ensure = vi.fn(async (target: HermesInteractionScope) => {
-    if (options.resumeResult !== undefined)
-      requests.deliverOpen(options.resumeResult)
-    bound.set(live, { ...target })
-    return { liveSessionId: live, running: options.running ?? false }
+  const open = new Map<string, Array<Record<string, unknown>>>()
+  let seq = 0
+  let raised = 0
+  const openOf = (sessionId: string) => open.get(sessionId) ?? []
+  const publish = (
+    sessionId: string,
+    type: string,
+    payload: Record<string, unknown>
+  ) =>
+    router.publish({
+      type,
+      session_id: sessionId,
+      seq: ++seq,
+      replay_epoch: EPOCH,
+      payload,
+    })
+  const drop = (sessionId: string, promptId: string) => {
+    const prompt = openOf(sessionId).find(
+      ({ prompt_id }) => prompt_id === promptId
+    )
+    open.set(
+      sessionId,
+      openOf(sessionId).filter((listed) => listed !== prompt)
+    )
+    return prompt
+  }
+  const settle = (sessionId: string, promptId: string) => {
+    const prompt = drop(sessionId, promptId)
+    if (!prompt) return false
+    publish(sessionId, `${String(prompt.kind)}.settled`, {
+      prompt_id: promptId,
+      execution_generation: prompt.execution_generation,
+    })
+    return true
+  }
+  const respond = vi.fn(async (params: Readonly<Record<string, unknown>>) => ({
+    status: settle(String(params.session_id), String(params.prompt_id))
+      ? "resolved"
+      : "already_resolved",
+    prompt_id: params.prompt_id,
+  }))
+  const router = rpcRouter({
+    "clarify.respond": respond,
+    "approval.respond": respond,
   })
+  const bound = new Map([
+    [STORED, scope],
+    [other.providerSessionId, other],
+  ])
+  const resumed = (
+    target: HermesInteractionScope,
+    fields: Record<string, unknown> = {}
+  ) => {
+    bound.set(target.providerSessionId, target)
+    interactions.reconcile(
+      target,
+      gatewaySession(target.providerSessionId, {
+        running: options.running ?? false,
+        last_sequence: seq,
+        replay_epoch: EPOCH,
+        prompts: openOf(target.providerSessionId),
+        ...fields,
+      })
+    )
+  }
+  // As the registry: a refresh, or a Session not bound on this socket, is
+  // resumed; a bound one answers from its binding.
+  const ensure = vi.fn(
+    async (
+      target: HermesInteractionScope,
+      resume: { refresh?: boolean } = {}
+    ) => {
+      if (resume.refresh || !bound.has(target.providerSessionId))
+        resumed(target)
+      return { running: options.running ?? false }
+    }
+  )
   const release = vi.fn()
   const retain = vi.fn(async () => release)
+  const updateNumbers = vi.fn()
+  const invalidate = vi.fn((target: HermesInteractionScope) =>
+    bound.delete(target.providerSessionId)
+  )
   const interactions = new HermesInteractions(
-    requests.transport,
+    {
+      subscribeRequests: (handler) => router.subscribeRequests!(handler),
+      subscribeEvents: (listener) => router.subscribeEvents!(listener),
+      connected: () => router.connected!(),
+      request: (method, params) => router.request(method, params),
+    },
     {
       ensure,
       retain,
-      scopeFor: (liveSessionId: string) => bound.get(liveSessionId),
+      scopeFor: (sessionId: string) => bound.get(sessionId),
+      updateNumbers,
+      invalidate,
     },
     {
       ...(options.log ? { log: options.log } : {}),
@@ -57,25 +148,72 @@ function harness(
         : {}),
     }
   )
+  const prompt = (kind: Kind, fields: Record<string, unknown>) => ({
+    kind,
+    prompt_id: `prompt-${++raised}`,
+    execution_generation: GENERATION,
+    ...(kind === "clarify"
+      ? { choices: [], multi_select: false }
+      : { choices: APPROVAL_CHOICES }),
+    timeout_s: 60,
+    ...fields,
+  })
+  const opened = (
+    target: HermesInteractionScope,
+    value: Record<string, unknown>
+  ) =>
+    open.set(target.providerSessionId, [
+      ...openOf(target.providerSessionId),
+      value,
+    ])
   return {
-    requests,
+    router,
     interactions,
+    respond,
     ensure,
     retain,
     release,
-    bind(liveSessionId = live, target = scope) {
-      bound.set(liveSessionId, { ...target })
+    updateNumbers,
+    invalidate,
+    /** The calls a respond method received, as their params. */
+    responses: (kind: Kind) =>
+      router.calls(`${kind}.respond`).map(({ params }) => params),
+    /** The sequence of the last frame Hermes published. */
+    sequence: () => seq,
+    /** Hermes opens a prompt and publishes its request event. */
+    raise(
+      kind: Kind,
+      fields: Record<string, unknown>,
+      target: HermesInteractionScope = scope
+    ) {
+      const value = prompt(kind, fields)
+      opened(target, value)
+      publish(target.providerSessionId, `${kind}.request`, value)
+      return value.prompt_id
     },
+    /** Hermes opens a prompt while this socket is away: no event reaches it. */
+    raiseUnseen(kind: Kind, fields: Record<string, unknown>) {
+      const value = prompt(kind, fields)
+      opened(scope, value)
+      return value.prompt_id
+    },
+    /** Another viewer answers the prompt, or Hermes stops waiting on it. */
+    settle: (promptId: string, target: HermesInteractionScope = scope) =>
+      settle(target.providerSessionId, promptId),
+    /** Hermes ends the prompt while this socket is away. */
+    drop: (promptId: string) => drop(STORED, promptId),
+    /** A resume answer no `resume()` asked for, as a heal's rebind. */
+    heal: (fields: Record<string, unknown> = {}) => resumed(scope, fields),
   }
 }
 
-describe("HermesInteractions server requests", () => {
-  it("presents a single clarify request as the existing question interrupt", () => {
-    const { requests, interactions, bind } = harness()
-    bind()
+describe("HermesInteractions prompts", () => {
+  it("presents a clarify.request event as the question interrupt and answers it once with clarify.respond on the prompt's own generation", async () => {
+    const { interactions, raise, responses, updateNumbers } = harness()
+    const notified = vi.fn()
+    interactions.subscribePendingRequests(scope, notified)
 
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
+    const id = raise("clarify", {
       question: "Which region?",
       choices: ["eu", "us"],
     })
@@ -94,18 +232,7 @@ describe("HermesInteractions server requests", () => {
         },
       ],
     })
-    expect(JSON.stringify(request)).not.toContain(LIVE)
-    expect(requests.frames()).toEqual([])
-  })
-
-  it("answers a single clarify once, on the request Hermes is waiting on", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-      choices: ["eu", "us"],
-    })
+    expect(notified).toHaveBeenCalledExactlyOnceWith(request)
 
     await expect(
       interactions.respond(scope, {
@@ -115,24 +242,173 @@ describe("HermesInteractions server requests", () => {
       })
     ).resolves.toEqual({ status: "resolved" })
 
-    expect(requests.answer(id)).toEqual({ answer: "eu" })
-    expect(requests.frames()).toHaveLength(1)
+    expect(responses("clarify")).toEqual([
+      {
+        session_id: STORED,
+        profile: scope.agentId,
+        execution_generation: GENERATION,
+        prompt_id: id,
+        answer: "eu",
+      },
+    ])
+    // The receipt moves the Session's numbers like any write's.
+    expect(updateNumbers).toHaveBeenCalledWith(scope, {
+      status: "resolved",
+      prompt_id: id,
+    })
+    expect(interactions.pending(scope)).toEqual([])
+    expect(notified).toHaveBeenCalledOnce()
+  })
+
+  it("expires a question another viewer answered, and reports it to a later response without answering it", async () => {
+    const { interactions, raise, settle, responses } = harness()
+    const id = raise("clarify", { question: "Which region?" })
+
+    settle(id)
+
+    expect(interactions.pending(scope)).toEqual([])
+    await expect(
+      interactions.respond(scope, {
+        requestId: id,
+        status: "resolved",
+        payload: { answers: [["eu"]] },
+      })
+    ).resolves.toEqual({ status: "expired" })
+    expect(responses("clarify")).toEqual([])
+  })
+
+  it("re-reads prompts on every resume: one still listed stays shown once, one first listed there is raised once, and one no longer listed expires", async () => {
+    const { interactions, raise, raiseUnseen, drop, heal } = harness()
+    const notified = vi.fn()
+    interactions.subscribePendingRequests(scope, notified)
+    const kept = raise("clarify", { question: "Which region?" })
+    const ended = raise("approval", { command: "deploy" })
+
+    // While the socket was away, Hermes ended one prompt and opened another;
+    // the heal's resume lists what is open now.
+    drop(ended)
+    const missed = raiseUnseen("clarify", { question: "Which checks?" })
+    heal()
+
+    expect(
+      interactions.pending(scope).map(({ requestId }) => requestId)
+    ).toEqual([kept, missed])
+    expect(notified.mock.calls.map(([request]) => request.requestId)).toEqual([
+      kept,
+      ended,
+      missed,
+    ])
+
+    heal()
+    expect(interactions.pending(scope)).toHaveLength(2)
+    expect(notified).toHaveBeenCalledTimes(3)
+    await expect(
+      interactions.respond(scope, {
+        requestId: ended,
+        status: "resolved",
+        payload: "once",
+      })
+    ).resolves.toEqual({ status: "expired" })
+  })
+
+  it("rebuilds pending prompts from a resume's listing, hands them to its caller alone, and answers none", async () => {
+    const { interactions, raiseUnseen, responses } = harness({ running: true })
+    const id = raiseUnseen("approval", {
+      command: "restart deployment",
+      choices: ["once", "deny"],
+    })
+    const notified = vi.fn()
+    interactions.subscribePendingRequests(scope, notified)
+
+    await expect(interactions.resume(scope)).resolves.toEqual({
+      running: true,
+      status: "waiting-for-input",
+      requests: [
+        {
+          requestId: id,
+          kind: PendingRequestKind.Permission,
+          message: "restart deployment",
+          responseSchema: { type: "string", enum: ["once", "deny"] },
+        },
+      ],
+    })
+    await interactions.resume(scope)
+
+    expect(interactions.pending(scope)).toHaveLength(1)
+    expect(notified).not.toHaveBeenCalled()
+    expect(responses("approval")).toEqual([])
+  })
+
+  it("keeps a prompt raised after the snapshot a resume answered with, and expires one that snapshot left out", () => {
+    const { interactions, raise, heal, sequence } = harness()
+    raise("clarify", { question: "Which region?" })
+    const raisedAt = sequence()
+
+    heal({ prompts: [], last_sequence: raisedAt - 1 })
+    expect(interactions.pending(scope)).toHaveLength(1)
+
+    heal({ prompts: [], last_sequence: raisedAt })
     expect(interactions.pending(scope)).toEqual([])
   })
 
-  it("answers a single multi-select clarify with every selected value", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
+  it("presents an approval carrying a file-edit proposal as an approval, with its path and the start of its text, and answers it with approval.respond", async () => {
+    const { interactions, raise, responses } = harness()
+    const path = "/srv/research/notes.txt"
+    const text = "Quarterly figures\n".repeat(400)
+
+    const id = raise("approval", {
+      command: `Edit ${path}`,
+      description: "Approve proposed file change",
+      choices: ["once", "deny"],
+      edit: {
+        tool_name: "write_file",
+        path,
+        old_text: null,
+        new_text: text,
+        arguments: { path, content: text },
+        paths: [],
+      },
+    })
+
+    const preview = text.slice(0, HERMES_INTERACTION_LIMITS.maxEditPreviewChars)
+    expect(interactions.pending(scope)).toEqual([
+      {
+        requestId: id,
+        kind: PendingRequestKind.Permission,
+        message: `Approve proposed file change\n\n${preview}…`,
+        responseSchema: {
+          type: "string",
+          enum: ["once", "deny"],
+          title: `Edit ${path}`,
+        },
+      },
+    ])
+    await expect(
+      interactions.respond(scope, {
+        requestId: id,
+        status: "resolved",
+        payload: "once",
+      })
+    ).resolves.toEqual({ status: "resolved" })
+    expect(responses("approval")).toEqual([
+      {
+        session_id: STORED,
+        profile: scope.agentId,
+        execution_generation: GENERATION,
+        prompt_id: id,
+        choice: "once",
+      },
+    ])
+  })
+
+  it("answers a multi-select question with every selected value, typed text, and each value once, as Hermes parses it", async () => {
+    const { interactions, raise, responses } = harness()
+    const id = raise("clarify", {
       question: "Which checks?",
       choices: ["smoke", "e2e", "unit"],
       multi_select: true,
     })
 
-    // The interrupt offers the whole selection, so the answer must carry it:
-    // Hermes parses a single multi-select answer as a JSON array
-    // (`tools/clarify_tool.py` `_parse_multi_select_response`).
     expect(interactions.pending(scope)[0]?.questions).toEqual([
       {
         text: "Which checks?",
@@ -141,132 +417,63 @@ describe("HermesInteractions server requests", () => {
         custom: true,
       },
     ])
-
-    await expect(
-      interactions.respond(scope, {
-        requestId: id,
-        status: "resolved",
-        payload: { answers: [["smoke", "e2e"]] },
-      })
-    ).resolves.toEqual({ status: "resolved" })
-
-    expect(requests.answer(id)).toEqual({ answer: '["smoke","e2e"]' })
-    expect(requests.frames()).toHaveLength(1)
-  })
-
-  it("presents a clarify batch as one interrupt and answers every question id", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      questions: [
-        {
-          qid: "q0",
-          question: "Which region?",
-          choices: ["eu", "us"],
-          multi_select: false,
-        },
-        {
-          qid: "q1",
-          question: "Which checks?",
-          choices: ["smoke", "e2e"],
-          multi_select: true,
-        },
-      ],
-    })
-
-    const pending = interactions.pending(scope)
-    expect(pending).toHaveLength(1)
-    expect(pending[0]).toMatchObject({
+    await interactions.respond(scope, {
       requestId: id,
-      kind: PendingRequestKind.Elicitation,
-      message: "2 questions require answers",
-      questions: [
-        { text: "Which region?", choices: ["eu", "us"], multiple: false },
-        { text: "Which checks?", choices: ["smoke", "e2e"], multiple: true },
-      ],
+      status: "resolved",
+      payload: { answers: [["smoke", "e2e", "soak", "smoke"]] },
     })
-    expect(JSON.stringify(pending)).not.toContain("q0")
 
-    await expect(
-      interactions.respond(scope, {
-        requestId: id,
-        status: "resolved",
-        payload: { answers: [["eu"], ["smoke", "e2e"]] },
-      })
-    ).resolves.toEqual({ status: "resolved" })
-
-    expect(requests.answer(id)).toEqual({
-      answers: { q0: "eu", q1: '["smoke","e2e"]' },
-    })
-    expect(requests.frames()).toHaveLength(1)
+    // `tools/clarify_tool.py` `_clean_answer` reads a multi-select answer as
+    // a JSON array.
+    expect(responses("clarify")[0]?.answer).toBe('["smoke","e2e","soak"]')
   })
 
-  it("uses Hermes' own cancellation semantics for a single question and a batch", async () => {
-    const single = harness()
-    single.bind()
-    const singleId = single.requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
-    await expect(
-      single.interactions.respond(scope, {
-        requestId: singleId,
-        status: "cancelled",
-      })
-    ).resolves.toEqual({ status: "resolved" })
-    expect(single.requests.answer(singleId)).toEqual({ answer: "" })
+  it("uses Hermes' own cancellation: an empty answer skips a question and deny refuses an approval", async () => {
+    const { interactions, raise, responses } = harness()
+    const question = raise("clarify", { question: "Which region?" })
+    const approval = raise("approval", { command: "rm -rf /srv/scratch" })
 
-    const batch = harness()
-    batch.bind()
-    const batchId = batch.requests.deliver("clarify", {
-      session_id: LIVE,
-      questions: [
-        { qid: "q0", question: "Which region?", multi_select: false },
-        { qid: "q1", question: "Which checks?", multi_select: false },
-      ],
-    })
-    await batch.interactions.respond(scope, {
-      requestId: batchId,
-      status: "cancelled",
-    })
-    expect(batch.requests.answer(batchId)).toEqual({})
+    for (const requestId of [question, approval])
+      await expect(
+        interactions.respond(scope, { requestId, status: "cancelled" })
+      ).resolves.toEqual({ status: "resolved" })
+
+    expect(responses("clarify")[0]?.answer).toBe("")
+    expect(responses("approval")[0]?.choice).toBe("deny")
   })
 
-  it("presents an approval with its native choice scopes and answers the choice", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("approval", {
-      session_id: LIVE,
-      request_id: "approval-1",
+  it("offers an approval's known choices once each, and answers with the choice alone", async () => {
+    const { interactions, raise, responses } = harness()
+    const id = raise("approval", {
       command: "deploy production",
-      choices: ["once", "deny", "always"],
-      allow_permanent: false,
+      choices: ["once", "deny", "always", "later", "once"],
     })
 
     expect(interactions.pending(scope)[0]).toEqual({
       requestId: id,
       kind: PendingRequestKind.Permission,
       message: "deploy production",
-      responseSchema: { type: "string", enum: ["once", "deny"] },
+      responseSchema: { type: "string", enum: ["once", "deny", "always"] },
     })
-
-    await expect(
-      interactions.respond(scope, {
-        requestId: id,
-        status: "resolved",
-        payload: "once",
-      })
-    ).resolves.toEqual({ status: "resolved" })
-    expect(requests.answer(id)).toEqual({ choice: "once" })
+    await interactions.respond(scope, {
+      requestId: id,
+      status: "resolved",
+      payload: "always",
+    })
+    expect(responses("approval")).toEqual([
+      {
+        session_id: STORED,
+        profile: scope.agentId,
+        execution_generation: GENERATION,
+        prompt_id: id,
+        choice: "always",
+      },
+    ])
   })
 
   it("explains an approval with its description and names it with its command", () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    requests.deliver("approval", {
-      session_id: LIVE,
-      request_id: "approval-1",
+    const { interactions, raise } = harness()
+    raise("approval", {
       command: "<write to AGENTS.md>",
       description: "Write to protected agent-instruction file(s): AGENTS.md.",
       choices: ["once", "deny"],
@@ -282,16 +489,12 @@ describe("HermesInteractions server requests", () => {
   // answers and approves what Hermes wrote.
   it("shows a question and an approval in the words Hermes wrote", () => {
     const token = ["token", "abcdefgh1234"].join("=")
-    const { requests, interactions, bind } = harness()
-    bind()
-    requests.deliver("clarify", {
-      session_id: LIVE,
+    const { interactions, raise } = harness()
+    raise("clarify", {
       question: `Use ${token} or the other one?`,
       choices: [token, "neither"],
     })
-    requests.deliver("approval", {
-      session_id: LIVE,
-      request_id: "approval-1",
+    raise("approval", {
       command: `deploy --${token}`,
       description: `Run deploy --${token}`,
       choices: ["once", "deny"],
@@ -314,344 +517,119 @@ describe("HermesInteractions server requests", () => {
     ])
   })
 
-  it("answers a session or permanent approval choice with the all flag", async () => {
-    for (const choice of ["session", "always"] as const) {
-      const { requests, interactions, bind } = harness()
-      bind()
-      const id = requests.deliver("approval", {
-        session_id: LIVE,
-        request_id: `approval-${choice}`,
-        description: "Write to the repository",
-      })
+  it("holds a server request AOS cannot answer instead of cancelling it, a question or approval among them", () => {
+    const { router, interactions } = harness()
 
-      expect(interactions.pending(scope)[0]?.responseSchema).toMatchObject({
-        enum: ["once", "session", "always", "deny"],
+    for (const method of ["sudo", "clarify", "approval"]) {
+      const id = router.requests.deliver(method, {
+        session_id: STORED,
+        question: "Which region?",
+        command: "sudo apt install",
       })
-
-      await interactions.respond(scope, {
-        requestId: id,
-        status: "resolved",
-        payload: choice,
-      })
-      expect(requests.answer(id)).toEqual({ choice, all: true })
+      // Hermes raised this prompt on a Session the gateway may share with its
+      // own renderer, and `-32601` would cancel it there: the gateway claims
+      // the request, answers nothing, and presents nothing.
+      expect(router.requests.refusal(id)).toBeUndefined()
     }
-  })
-
-  it("denies a cancelled approval", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("approval", {
-      session_id: LIVE,
-      request_id: "approval-1",
-      command: "rm -rf /",
-    })
-
-    await interactions.respond(scope, { requestId: id, status: "cancelled" })
-
-    expect(requests.answer(id)).toEqual({ choice: "deny" })
-  })
-
-  it("holds a server request AOS cannot answer instead of cancelling it", () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-
-    const id = requests.deliver("sudo", {
-      session_id: LIVE,
-      command: "sudo apt install",
-    })
-
-    // Hermes raised this prompt on a Session the gateway may share with its own
-    // renderer, and `-32601` would cancel it there: the gateway claims the request,
-    // answers nothing, and presents nothing.
-    expect(requests.refusal(id)).toBeUndefined()
-    expect(requests.frames()).toEqual([])
+    expect(router.requests.frames()).toEqual([])
     expect(interactions.pending(scope)).toEqual([])
   })
 
-  it("writes nothing when a resume re-delivers an unsupported open request", () => {
-    const { requests, interactions, bind } = harness({
-      resumeResult: {
-        open_requests: [
-          {
-            id: "srq-00000000000f",
-            method: "vault.code",
-            params: { session_id: LIVE },
-          },
-        ],
-      },
-    })
-    bind()
+  it("leaves a prompt past the pending cap unshown and unanswered", () => {
+    const { interactions, raise, responses } = harness()
+    for (
+      let index = 0;
+      index < HERMES_INTERACTION_LIMITS.maxPending;
+      index += 1
+    )
+      raise("clarify", { question: `Which region ${index}?` })
 
-    // Every reconnect re-delivers what is still open, so answering once would
-    // cancel the same prompt on every heal or reload.
-    return expect(interactions.resume(scope))
-      .resolves.toMatchObject({ status: "idle" })
-      .then(() => {
-        expect(requests.frames()).toEqual([])
-        expect(interactions.pending(scope)).toEqual([])
-      })
+    raise("clarify", { question: "Which region now?" })
+
+    expect(interactions.pending(scope)).toHaveLength(
+      HERMES_INTERACTION_LIMITS.maxPending
+    )
+    expect(responses("clarify")).toEqual([])
   })
 
-  it("declines a request addressed to a live Session AOS has not bound", () => {
-    const { requests, interactions } = harness()
-
-    const id = requests.deliver("clarify", {
-      session_id: "live-unknown",
-      question: "Which region?",
-    })
-
-    expect(requests.refusal(id)).toMatchObject({ code: -32601 })
-    expect(interactions.pending(scope)).toEqual([])
-  })
-
-  it("claims a recognized request AOS has no room for", () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    for (let index = 0; index < 64; index += 1)
-      requests.deliver("clarify", {
-        session_id: LIVE,
-        question: `Which region ${index}?`,
-      })
-    expect(interactions.pending(scope)).toHaveLength(64)
-
-    const overflowing = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region now?",
-    })
-
-    // A full gateway may not answer for the user: `-32601` would cancel this prompt
-    // for every renderer of a shared Session.
-    expect(requests.refusal(overflowing)).toBeUndefined()
-    expect(requests.frames()).toEqual([])
-    expect(interactions.pending(scope)).toHaveLength(64)
-  })
-
-  it("logs a declined and a claimed request of the same method apart", () => {
+  it("holds back a malformed or oversized prompt, answers nothing, and tells the turn it waits on it once", async () => {
     const warn = vi.fn()
-    const { requests, bind } = harness({ log: { warn } })
+    const { interactions, raise, responses } = harness({ log: { warn } })
+    const held = vi.fn()
+    interactions.subscribePendingRequests(scope, vi.fn(), held)
 
-    requests.deliver("clarify", {
-      session_id: "live-unknown",
-      question: "Which region?",
-    })
-    bind()
-    for (let index = 0; index < 65; index += 1)
-      requests.deliver("clarify", {
-        session_id: LIVE,
-        question: `Which region ${index}?`,
-      })
-
-    expect(warn.mock.calls).toEqual([
-      [{ method: "clarify" }, "hermes.interactions.request_declined"],
-      [{ method: "clarify" }, "hermes.interactions.request_unanswered"],
-    ])
-  })
-
-  it("declines a malformed or oversized recognized request payload", () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-
-    const malformed = requests.deliver("clarify", {
-      session_id: LIVE,
-      questions: [{ qid: "q0", question: { path: "/etc/shadow" } }],
-    })
-    const oversized = requests.deliver("clarify", {
-      session_id: LIVE,
+    raise("clarify", { question: { path: "/etc/shadow" } })
+    raise("clarify", {
       question: "x".repeat(HERMES_INTERACTION_LIMITS.maxNativePayloadBytes),
     })
     // A command that cannot be shown is never approved unseen.
-    const unshowable = requests.deliver("approval", {
-      session_id: LIVE,
-      request_id: "approval-unshowable",
-      command: { argv: ["rm", "-rf", "/"] },
-    })
-    const duplicated = requests.deliver("clarify", {
-      session_id: LIVE,
-      questions: [
-        { qid: "q0", question: "One?", multi_select: false },
-        { qid: "q0", question: "Two?", multi_select: false },
-      ],
-    })
-
-    for (const id of [malformed, oversized, unshowable, duplicated])
-      expect(requests.refusal(id)).toMatchObject({ code: -32601 })
-    expect(interactions.pending(scope)).toEqual([])
-  })
-
-  it("expires a request Hermes cancelled and reports it to a later response", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
-
-    requests.emit({
-      type: "request.cancel",
-      session_id: LIVE,
-      seq: 7,
-      payload: { id, method: "clarify", reason: "timeout" },
-    })
+    raise("approval", { command: { argv: ["rm", "-rf", "/"] } })
+    raise("approval", { command: "deploy", choices: ["later"] })
+    raise("clarify", { question: "Which?", execution_generation: "3" })
 
     expect(interactions.pending(scope)).toEqual([])
-    await expect(
-      interactions.respond(scope, {
-        requestId: id,
-        status: "resolved",
-        payload: { answers: [["eu"]] },
-      })
-    ).resolves.toEqual({ status: "expired" })
-    expect(requests.frames()).toEqual([])
-  })
-
-  it("ignores a cancellation addressed to another live Session", () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    bind("live-other", { ...scope, providerSessionId: "session-2" })
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
-
-    requests.emit({
-      type: "request.cancel",
-      session_id: "live-other",
-      payload: { id, method: "clarify", reason: "timeout" },
-    })
-
-    expect(interactions.pending(scope)).toHaveLength(1)
-  })
-
-  it("rebuilds a pending interaction from a resume re-delivery without answering it", async () => {
-    const resumeResult = {
-      session_id: LIVE,
-      running: true,
-      open_requests: [
-        {
-          id: "srq-00000000000a",
-          method: "approval",
-          params: {
-            session_id: LIVE,
-            request_id: "approval-restored",
-            command: "restart deployment",
-          },
-        },
-      ],
-    }
-    const { requests, interactions } = harness({
-      running: true,
-      resumeResult,
-    })
-    const notified = vi.fn()
-    interactions.subscribePendingRequests(scope, notified)
-
-    const snapshot = await interactions.resume(scope)
-
-    expect(snapshot).toMatchObject({
-      running: true,
-      status: "waiting-for-input",
-      requests: [
-        { requestId: "srq-00000000000a", kind: PendingRequestKind.Permission },
-      ],
-    })
-    expect(JSON.stringify(snapshot)).not.toContain(LIVE)
-    expect(notified).not.toHaveBeenCalled()
-    expect(requests.frames()).toEqual([])
-
-    // A second re-delivery replaces the handle without a duplicate interrupt.
+    expect(held).toHaveBeenCalledTimes(5)
+    // Listed again, none is held twice.
     await interactions.resume(scope)
-    expect(interactions.pending(scope)).toHaveLength(1)
-    expect(notified).not.toHaveBeenCalled()
-
-    await interactions.respond(scope, {
-      requestId: "srq-00000000000a",
-      status: "resolved",
-      payload: "once",
-    })
-    expect(requests.answer("srq-00000000000a")).toEqual({ choice: "once" })
+    expect(held).toHaveBeenCalledTimes(5)
+    expect([...responses("clarify"), ...responses("approval")]).toEqual([])
+    expect(warn.mock.calls).toEqual([
+      [{ kind: "clarify" }, "hermes.interactions.prompt_unusable"],
+      [{ kind: "approval" }, "hermes.interactions.prompt_unusable"],
+    ])
   })
 
-  it("notifies the run when a heal re-delivers a request it has not seen", () => {
-    const { requests, interactions, bind } = harness()
-    bind()
+  it("notifies only the run of the addressed Session, and a prompt or settle of another Session leaves this one's alone", () => {
+    const { router, interactions, raise } = harness()
     const notified = vi.fn()
+    const otherNotified = vi.fn()
     interactions.subscribePendingRequests(scope, notified)
+    interactions.subscribePendingRequests(other, otherNotified)
+    const id = raise("clarify", { question: "Which region?" })
 
-    // A `clarify` frame written while the socket was detached reaches the gateway only
-    // as an `open_requests` re-delivery of the heal that rebound the Session.
-    const redelivered = {
-      open_requests: [
-        {
-          id: "srq-00000000000f",
-          method: "clarify",
-          params: { session_id: LIVE, question: "Which region?" },
-        },
-      ],
-    }
-    requests.deliverOpen(redelivered)
+    raise("clarify", { question: "Which checks?" }, other)
+    raise(
+      "clarify",
+      { question: "Which branch?" },
+      { ...other, providerSessionId: "stored-unbound" }
+    )
+    // A settle of the same prompt id on another Session.
+    router.publish({
+      type: "clarify.settled",
+      session_id: other.providerSessionId,
+      seq: 99,
+      payload: { prompt_id: id, execution_generation: GENERATION },
+    })
 
-    expect(interactions.pending(scope)).toHaveLength(1)
-    expect(notified).toHaveBeenCalledTimes(1)
-    expect(notified).toHaveBeenCalledWith(interactions.pending(scope)[0])
-
-    // A later re-delivery of the same request only replaces its handle.
-    requests.deliverOpen(redelivered)
-    expect(interactions.pending(scope)).toHaveLength(1)
-    expect(notified).toHaveBeenCalledTimes(1)
+    expect(notified).toHaveBeenCalledOnce()
+    expect(otherNotified).toHaveBeenCalledOnce()
+    expect(
+      interactions.pending(scope).map(({ requestId }) => requestId)
+    ).toEqual([id])
+    expect(interactions.pending(other)).toHaveLength(1)
   })
 
-  it("notifies an active run once per live interrupt until it unsubscribes", () => {
-    const { requests, interactions, bind } = harness()
-    bind()
+  it("notifies an active run once per prompt until it unsubscribes", () => {
+    const { interactions, raise } = harness()
     const notified = vi.fn()
     const stop = interactions.subscribePendingRequests(scope, notified)
 
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
-
-    expect(notified).toHaveBeenCalledTimes(1)
+    const id = raise("clarify", { question: "Which region?" })
+    expect(notified).toHaveBeenCalledOnce()
     expect(notified.mock.calls[0]?.[0]).toMatchObject({
       requestId: id,
       kind: PendingRequestKind.Elicitation,
     })
 
     stop()
-    requests.deliver("clarify", { session_id: LIVE, question: "Another?" })
-    expect(notified).toHaveBeenCalledTimes(1)
+    raise("clarify", { question: "Another?" })
+    expect(notified).toHaveBeenCalledOnce()
   })
 
-  it("notifies only the run bound to the addressed Session", () => {
-    const { requests, interactions, bind } = harness()
-    const other = {
-      ...scope,
-      providerSessionId: "session-2",
-      sessionId: "session-2",
-    }
-    bind()
-    bind("live-other", other)
-    const notified = vi.fn()
-    const otherNotified = vi.fn()
-    interactions.subscribePendingRequests(scope, notified)
-    interactions.subscribePendingRequests(other, otherNotified)
-
-    requests.deliver("clarify", { session_id: "live-other", question: "?" })
-
-    expect(notified).not.toHaveBeenCalled()
-    expect(otherNotified).toHaveBeenCalledTimes(1)
-    expect(interactions.pending(scope)).toEqual([])
-    expect(interactions.pending(other)).toHaveLength(1)
-  })
-
-  it("holds an answer the connection cannot carry and sends it when Hermes re-lists the request", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
-    requests.disconnect()
+  it("holds an answer the connection cannot carry and sends it when Hermes lists the prompt again", async () => {
+    const { router, interactions, raise, heal, responses } = harness()
+    const id = raise("clarify", { question: "Which region?" })
+    router.requests.disconnect()
 
     await expect(
       interactions.respond(scope, {
@@ -664,37 +642,24 @@ describe("HermesInteractions server requests", () => {
     // Answered as far as anyone can see, so nothing asks it again, and the
     // answer is on its way for this Session alone.
     expect(interactions.pending(scope)).toEqual([])
-    expect(requests.frames()).toEqual([])
+    expect(responses("clarify")).toEqual([])
     expect(interactions.answering(scope)).toBe(true)
-    expect(
-      interactions.answering({ ...scope, providerSessionId: "session-2" })
-    ).toBe(false)
+    expect(interactions.answering(other)).toBe(false)
 
-    // The reconnect re-delivers what Hermes still waits on, and the held
-    // answer goes with no second response.
-    requests.reconnect()
-    requests.deliver(
-      "clarify",
-      { session_id: LIVE, question: "Which region?" },
-      { id, replayed: true }
-    )
-    await vi.waitFor(() =>
-      expect(requests.answer(id)).toEqual({ answer: "eu" })
-    )
-    // Settled once Hermes acknowledges it.
+    // The heal's resume lists what Hermes still waits on, and the held answer
+    // goes with no second response.
+    router.requests.reconnect()
+    heal()
     await vi.waitFor(() => expect(interactions.answering(scope)).toBe(false))
-    expect(requests.frames()).toHaveLength(1)
+    expect(responses("clarify")).toEqual([
+      expect.objectContaining({ prompt_id: id, answer: "eu" }),
+    ])
     expect(interactions.pending(scope)).toEqual([])
   })
 
   it("makes a repeated identical response idempotent and rejects a changed one", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("approval", {
-      session_id: LIVE,
-      request_id: "approval-1",
-      command: "deploy",
-    })
+    const { interactions, raise, responses } = harness()
+    const id = raise("approval", { command: "deploy" })
     const response = {
       requestId: id,
       status: "resolved" as const,
@@ -710,48 +675,47 @@ describe("HermesInteractions server requests", () => {
     await expect(
       interactions.respond(scope, { ...response, payload: "deny" })
     ).rejects.toMatchObject({ code: "HGW_INVALID_INTERACTION" })
-    expect(requests.frames()).toHaveLength(1)
+    expect(responses("approval")).toHaveLength(1)
   })
 
-  it("does not reopen a completed interaction from a duplicate live request", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("approval", {
-      session_id: LIVE,
-      request_id: "approval-1",
-      command: "deploy",
-    })
+  it("never reopens an answered prompt from a repeated event or a resume written before its answer", async () => {
+    const { router, interactions, raise, heal, responses } = harness()
+    const notified = vi.fn()
+    interactions.subscribePendingRequests(scope, notified)
+    const id = raise("approval", { command: "deploy", choices: ["once"] })
     await interactions.respond(scope, {
       requestId: id,
       status: "resolved",
       payload: "once",
     })
 
-    requests.deliver(
-      "approval",
-      { session_id: LIVE, request_id: "approval-1", command: "deploy" },
-      { id }
-    )
+    const listed = {
+      kind: "approval",
+      prompt_id: id,
+      execution_generation: GENERATION,
+      command: "deploy",
+      choices: ["once"],
+    }
+    router.publish({
+      type: "approval.request",
+      session_id: STORED,
+      seq: 1,
+      payload: listed,
+    })
+    heal({ prompts: [listed], last_sequence: 1 })
 
     expect(interactions.pending(scope)).toEqual([])
-    expect(requests.frames()).toHaveLength(1)
+    expect(notified).toHaveBeenCalledOnce()
+    expect(responses("approval")).toHaveLength(1)
   })
 
   it("rejects cross-Agent and cross-Session interaction substitution", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("approval", {
-      session_id: LIVE,
-      request_id: "approval-1",
-      command: "deploy",
-    })
+    const { interactions, raise, responses } = harness()
+    const id = raise("approval", { command: "deploy" })
 
-    // A Hermes Session carries exactly one thread, so Agent and Session are the
-    // two dimensions an answer may not cross.
-    for (const foreign of [
-      { ...scope, agentId: "other" },
-      { ...scope, providerSessionId: "session-2" },
-    ])
+    // A Hermes Session carries exactly one thread, so Agent and Session are
+    // the two dimensions an answer may not cross.
+    for (const foreign of [{ ...scope, agentId: "other" }, other])
       await expect(
         interactions.respond(foreign, {
           requestId: id,
@@ -759,20 +723,19 @@ describe("HermesInteractions server requests", () => {
           payload: "once",
         })
       ).rejects.toMatchObject({ code: "HGW_INTERACTION_NOT_FOUND" })
-    expect(requests.frames()).toEqual([])
+    expect(responses("approval")).toEqual([])
   })
 
   it("rejects a malformed answer without answering Hermes", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
+    const { interactions, raise, responses } = harness()
+    const id = raise("clarify", {
       question: "Which region?",
       choices: ["eu", "us"],
     })
 
-    // An answer the choices never offered is free text, not a malformed answer:
-    // only the shape, the question count and the value count are rejected here.
+    // An answer the choices never offered is free text, not a malformed
+    // answer: only the shape, the question count and the value count are
+    // rejected here.
     for (const payload of [
       { answers: [] },
       { answers: [["eu"], ["us"]] },
@@ -794,148 +757,48 @@ describe("HermesInteractions server requests", () => {
         extra: true,
       })
     ).rejects.toMatchObject({ code: "HGW_INVALID_INTERACTION" })
-    expect(requests.frames()).toEqual([])
+    expect(responses("clarify")).toEqual([])
   })
 
-  it("preserves exact native choices and free-text answer whitespace", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      questions: [
-        {
-          qid: "q0",
-          question: "Which region?",
-          choices: ["  eu-west  ", "us"],
-          multi_select: false,
-        },
-        { qid: "q1", question: "Notes?", choices: null, multi_select: false },
-      ],
+  it("answers a displayed choice and typed text verbatim, whitespace and all", async () => {
+    const { interactions, raise, responses } = harness()
+    const choice = raise("clarify", {
+      question: "Which script?",
+      choices: ["  /home/operator/run.sh  ", "skip"],
     })
-
-    await interactions.respond(scope, {
-      requestId: id,
-      status: "resolved",
-      payload: { answers: [["  eu-west  "], ["  keep  spacing  "]] },
-    })
-
-    expect(requests.answer(id)).toEqual({
-      answers: { q0: "  eu-west  ", q1: "  keep  spacing  " },
-    })
-  })
-
-  it("answers a displayed choice natively and free text as the user typed it", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      questions: [
-        {
-          qid: "q0",
-          question: "Which script?",
-          choices: ["/home/operator/run.sh", "skip"],
-          multi_select: false,
-        },
-        {
-          qid: "q1",
-          question: "Which region?",
-          choices: ["eu", "us"],
-          multi_select: false,
-        },
-      ],
-    })
+    const typed = raise("clarify", { question: "Notes?" })
     const displayed = interactions.pending(scope)[0]!.questions![0]!.choices[0]!
 
-    // Hermes always offers "Other (type your answer)" beside the choices it
-    // lists (`MAX_CHOICES` in `tools/clarify_tool.py`), so an answer that is
-    // none of them is the user's own text and is answered verbatim.
-    await expect(
-      interactions.respond(scope, {
-        requestId: id,
-        status: "resolved",
-        payload: { answers: [[displayed], ["ap-southeast"]] },
-      })
-    ).resolves.toEqual({ status: "resolved" })
-
-    expect(requests.answer(id)).toEqual({
-      answers: { q0: "/home/operator/run.sh", q1: "ap-southeast" },
-    })
-  })
-
-  it("answers a multi-select with every choice, typed text, and each value once", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which checks?",
-      choices: ["smoke", "e2e"],
-      multi_select: true,
-    })
-
-    await expect(
-      interactions.respond(scope, {
-        requestId: id,
-        status: "resolved",
-        payload: { answers: [["smoke", "e2e", "soak", "smoke"]] },
-      })
-    ).resolves.toEqual({ status: "resolved" })
-
-    expect(requests.answer(id)).toEqual({ answer: '["smoke","e2e","soak"]' })
-  })
-
-  it("accepts a locked free-text answer to a question that offered choices", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      questions: [
-        {
-          qid: "q0",
-          question: "Which region?",
-          choices: ["eu", "us"],
-          multi_select: false,
-        },
-      ],
-      answers: { q0: "ap-southeast" },
-    })
-
     await interactions.respond(scope, {
-      requestId: id,
+      requestId: choice,
       status: "resolved",
-      payload: { answers: [["ap-southeast"]] },
+      payload: { answers: [[displayed]] },
+    })
+    await interactions.respond(scope, {
+      requestId: typed,
+      status: "resolved",
+      payload: { answers: [["  keep  spacing  "]] },
     })
 
-    expect(requests.answer(id)).toEqual({ answers: { q0: "ap-southeast" } })
+    expect(responses("clarify").map(({ answer }) => answer)).toEqual([
+      "  /home/operator/run.sh  ",
+      "  keep  spacing  ",
+    ])
   })
 
-  it("enforces the question count, and takes an answer as long as it is written", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-
-    const tooMany = requests.deliver("clarify", {
-      session_id: LIVE,
-      questions: Array.from({ length: 33 }, (_, index) => ({
-        qid: `q${index}`,
-        question: `Question ${index}?`,
-        multi_select: false,
-      })),
-    })
-    expect(requests.refusal(tooMany)).toMatchObject({ code: -32601 })
-
-    // A typed explanation is as long as the one asked writes it.
+  it("takes an answer as long as it is written", async () => {
+    const { interactions, raise, responses } = harness()
     const explanation = "המשמרת כוללת את ימי ההכנה. ".repeat(400)
-    const long = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Notes?",
-    })
+    const id = raise("clarify", { question: "Notes?" })
+
     await expect(
       interactions.respond(scope, {
-        requestId: long,
+        requestId: id,
         status: "resolved",
         payload: { answers: [[explanation]] },
       })
     ).resolves.toEqual({ status: "resolved" })
-    expect(requests.answer(long)).toEqual({ answer: explanation })
+    expect(responses("clarify")[0]?.answer).toBe(explanation)
   })
 
   const longChoice = "כן — ".repeat(800)
@@ -943,38 +806,42 @@ describe("HermesInteractions server requests", () => {
   it.each([
     ["a choice", "clarify", { question: "Which?", choices: [longChoice] }],
     ["an approval command", "approval", { command: longCommand }],
-  ])("presents %s longer than 4 KB whole", (_name, method, params) => {
-    const { requests, interactions, bind } = harness()
-    bind()
+  ] as const)("presents %s longer than 4 KB whole", (_name, kind, fields) => {
+    const { interactions, raise } = harness()
 
-    const id = requests.deliver(method, {
-      session_id: LIVE,
-      request_id: "approval-long",
-      ...params,
-    })
+    raise(kind, fields)
 
-    expect(requests.refusal(id)).toBeUndefined()
     expect(JSON.stringify(interactions.pending(scope))).toContain(
-      method === "clarify" ? longChoice : longCommand
+      kind === "clarify" ? longChoice : longCommand
     )
   })
 
-  it("expires a pending interaction Hermes rebound to another live Session", async () => {
-    const { requests, interactions, bind } = harness({ live: "live-run-2" })
-    bind("live-run-1")
-    const id = requests.deliver("approval", {
-      session_id: "live-run-1",
-      request_id: "approval-run-1",
-      command: "hold",
-    })
-    expect(interactions.pending(scope)).toHaveLength(1)
+  it("reports a prompt Hermes had already settled as expired", async () => {
+    const { interactions, raise, drop } = harness()
+    const id = raise("clarify", { question: "Which region?" })
+    // Settled while its settle never reached this socket: Hermes answers the
+    // respond `already_resolved`.
+    drop(id)
 
-    await expect(interactions.resume(scope)).resolves.toEqual({
-      running: false,
-      status: "idle",
-    })
-
+    await expect(
+      interactions.respond(scope, {
+        requestId: id,
+        status: "resolved",
+        payload: { answers: [["eu"]] },
+      })
+    ).resolves.toEqual({ status: "expired" })
     expect(interactions.pending(scope)).toEqual([])
+  })
+
+  it("expires a prompt whose execution ended, and moves the Session's numbers by the refusal", async () => {
+    const { interactions, raise, respond, updateNumbers } = harness()
+    const id = raise("approval", { command: "deploy" })
+    const refusal = gatewayRefusal("stale_generation", {
+      revision: 9,
+      execution_generation: GENERATION + 1,
+    })
+    respond.mockRejectedValueOnce(refusal)
+
     await expect(
       interactions.respond(scope, {
         requestId: id,
@@ -982,64 +849,15 @@ describe("HermesInteractions server requests", () => {
         payload: "once",
       })
     ).resolves.toEqual({ status: "expired" })
-  })
 
-  it("reports a request Hermes no longer holds open as expired", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
-    // `request.answer` answers `{status: "expired"}` for a request timed out,
-    // cancelled, answered elsewhere or owned by another process alike.
-    requests.expireAnswers()
-
-    await expect(
-      interactions.respond(scope, {
-        requestId: id,
-        status: "resolved",
-        payload: { answers: [["eu"]] },
-      })
-    ).resolves.toEqual({ status: "expired" })
-
-    expect(requests.answer(id)).toBeUndefined()
     expect(interactions.pending(scope)).toEqual([])
+    expect(updateNumbers).toHaveBeenCalledWith(scope, refusal.data)
   })
 
-  it("expires a request its own live Session stopped listing", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
-    expect(interactions.pending(scope)).toHaveLength(1)
-
-    // The same live Session no longer lists the request and never cancelled it.
-    await expect(interactions.resume(scope)).resolves.toEqual({
-      running: false,
-      status: "idle",
-    })
-
-    await expect(
-      interactions.respond(scope, {
-        requestId: id,
-        status: "resolved",
-        payload: { answers: [["eu"]] },
-      })
-    ).resolves.toEqual({ status: "expired" })
-  })
-
-  it("reports a Hermes without an answer method as unavailable", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    requests.withoutAnswerMethod()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-      choices: ["eu", "us"],
-    })
+  it("reports an answer Hermes refuses as unavailable and keeps the question open", async () => {
+    const { interactions, raise, respond } = harness()
+    const id = raise("clarify", { question: "Which region?" })
+    respond.mockRejectedValueOnce(gatewayRefusal("invalid_params"))
 
     await expect(
       interactions.respond(scope, {
@@ -1049,24 +867,47 @@ describe("HermesInteractions server requests", () => {
       })
     ).rejects.toMatchObject({ code: "HGW_PROVIDER_UNAVAILABLE" })
 
-    expect(requests.answer(id)).toBeUndefined()
     expect(interactions.pending(scope)).toHaveLength(1)
+  })
+
+  it("resumes a Session Hermes no longer counts this socket a viewer of, and sends the answer again", async () => {
+    vi.useFakeTimers()
+    try {
+      const { interactions, raise, respond, invalidate, responses } = harness({
+        answerRetryMs: 1_000,
+      })
+      const id = raise("clarify", { question: "Which region?" })
+      respond.mockRejectedValueOnce(gatewayRefusal("permission_denied"))
+
+      await expect(
+        interactions.respond(scope, {
+          requestId: id,
+          status: "resolved",
+          payload: { answers: [["eu"]] },
+        })
+      ).resolves.toEqual({ status: "held" })
+      expect(invalidate).toHaveBeenCalledWith(scope)
+
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(responses("clarify")).toHaveLength(2)
+      expect(interactions.answering(scope)).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("resends an answer whose acknowledgement was lost until Hermes takes it", async () => {
     vi.useFakeTimers()
     try {
       const warn = vi.fn()
-      const { requests, interactions, bind } = harness({
+      const { interactions, raise, respond, responses } = harness({
         answerRetryMs: 1_000,
         log: { warn },
       })
-      bind()
-      requests.breakAnswers()
-      const id = requests.deliver("clarify", {
-        session_id: LIVE,
-        question: "Which region?",
-      })
+      const id = raise("clarify", { question: "Which region?" })
+      respond
+        .mockRejectedValueOnce(new Error("acknowledgement lost"))
+        .mockRejectedValueOnce(new Error("acknowledgement lost"))
 
       await expect(
         interactions.respond(scope, {
@@ -1078,105 +919,70 @@ describe("HermesInteractions server requests", () => {
       expect(interactions.pending(scope)).toEqual([])
 
       await vi.advanceTimersByTimeAsync(1_000)
-      expect(requests.answer(id)).toBeUndefined()
-
-      requests.repairAnswers()
+      expect(interactions.answering(scope)).toBe(true)
       await vi.advanceTimersByTimeAsync(1_000)
-      expect(requests.answer(id)).toEqual({ answer: "eu" })
+      expect(interactions.answering(scope)).toBe(false)
       // Settled: nothing is sent again, and the wait was logged once.
       await vi.advanceTimersByTimeAsync(5_000)
-      expect(requests.frames()).toHaveLength(1)
+      expect(responses("clarify")).toHaveLength(3)
       expect(warn.mock.calls).toEqual([
-        [{ method: "clarify" }, "hermes.interactions.answer_held"],
+        [{ kind: "clarify" }, "hermes.interactions.answer_held"],
       ])
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it("keeps an answer in flight its own when a reconciliation stops listing the request", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
+  it("keeps an answer in flight its own when a reconciliation stops listing the prompt", async () => {
+    const { interactions, raise, respond, drop } = harness()
+    const id = raise("clarify", { question: "Which region?" })
+    let release!: () => void
+    respond.mockImplementationOnce(async () => {
+      // Hermes applied the answer, so it no longer lists the prompt, and its
+      // acknowledgement is lost.
+      drop(id)
+      await new Promise<void>((resolve) => {
+        release = resolve
+      })
+      throw new Error("acknowledgement lost")
     })
-    const release = requests.deferAnswers()
 
     const answering = interactions.respond(scope, {
       requestId: id,
       status: "resolved",
       payload: { answers: [["eu"]] },
     })
-    // Another tab reconciles while the answer is in flight; Hermes has
-    // applied it, so it no longer lists the request.
+    await vi.waitFor(() => expect(respond).toHaveBeenCalledOnce())
+    // Another tab reconciles while the answer is in flight.
     await interactions.resume(scope)
     release()
 
     await expect(answering).resolves.toEqual({ status: "already-resolved" })
-    expect(requests.answer(id)).toEqual({ answer: "eu" })
-  })
-
-  it("keeps an acknowledged answer settled when a resume written before it lists the request", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    const notified = vi.fn()
-    interactions.subscribePendingRequests(scope, notified)
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
-    await interactions.respond(scope, {
-      requestId: id,
-      status: "resolved",
-      payload: { answers: [["eu"]] },
-    })
-
-    requests.deliver(
-      "clarify",
-      { session_id: LIVE, question: "Which region?" },
-      { id, replayed: true }
-    )
-
-    expect(interactions.pending(scope)).toEqual([])
-    expect(notified).toHaveBeenCalledTimes(1)
-    expect(requests.frames()).toHaveLength(1)
   })
 
   it("logs a held answer Hermes went on without", async () => {
     const warn = vi.fn()
-    const { requests, interactions, bind } = harness({ log: { warn } })
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
-    requests.disconnect()
+    const { router, interactions, raise, settle } = harness({ log: { warn } })
+    const id = raise("clarify", { question: "Which region?" })
+    router.requests.disconnect()
     await interactions.respond(scope, {
       requestId: id,
       status: "resolved",
       payload: { answers: [["eu"]] },
     })
 
-    requests.emit({
-      type: "request.cancel",
-      session_id: LIVE,
-      payload: { id, method: "clarify", reason: "timeout" },
-    })
+    router.requests.reconnect()
+    settle(id)
 
     expect(warn.mock.calls).toEqual([
-      [{ method: "clarify" }, "hermes.interactions.answer_held"],
-      [{ method: "clarify" }, "hermes.interactions.held_answer_expired"],
+      [{ kind: "clarify" }, "hermes.interactions.answer_held"],
+      [{ kind: "clarify" }, "hermes.interactions.held_answer_expired"],
     ])
   })
 
-  it("answers a request it holds even when reconciling with Hermes fails first", async () => {
-    const { requests, interactions, bind, ensure } = harness()
-    bind()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
+  it("answers a prompt it holds even when reconciling with Hermes fails first", async () => {
+    const { interactions, raise, ensure, responses } = harness()
+    const id = raise("clarify", { question: "Which region?" })
     ensure.mockRejectedValueOnce(new Error("Hermes refused the resume"))
 
     await expect(
@@ -1184,17 +990,13 @@ describe("HermesInteractions server requests", () => {
         { requestId: id, status: "resolved", payload: { answers: [["eu"]] } },
       ])
     ).resolves.toEqual([{ status: "resolved" }])
-    expect(requests.answer(id)).toEqual({ answer: "eu" })
+    expect(responses("clarify")[0]?.answer).toBe("eu")
   })
 
   it("does not blame another user for an answer of its own that lost its acknowledgement", async () => {
-    const { requests, interactions, bind } = harness()
-    bind()
-    requests.breakAnswers()
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
+    const { interactions, raise, respond, drop } = harness()
+    const id = raise("clarify", { question: "Which region?" })
+    respond.mockRejectedValueOnce(new Error("acknowledgement lost"))
     await expect(
       interactions.respond(scope, {
         requestId: id,
@@ -1203,7 +1005,8 @@ describe("HermesInteractions server requests", () => {
       })
     ).resolves.toEqual({ status: "held" })
 
-    // Hermes stopped listing the request because that very answer settled it.
+    // Hermes stopped listing the prompt because that very answer settled it.
+    drop(id)
     await expect(interactions.resume(scope)).resolves.toEqual({
       running: false,
       status: "idle",
@@ -1219,14 +1022,10 @@ describe("HermesInteractions server requests", () => {
   })
 
   it("projects a resume outage as a safe typed error", async () => {
-    const requests = serverRequests()
-    const interactions = new HermesInteractions(requests.transport, {
-      ensure: async () => {
-        throw new Error("token=secret https://hermes.internal /home/operator")
-      },
-      retain: async () => () => {},
-      scopeFor: () => undefined,
-    })
+    const { interactions, ensure } = harness()
+    ensure.mockRejectedValueOnce(
+      new Error("token=secret https://hermes.internal /home/operator")
+    )
 
     await expect(interactions.resume(scope)).rejects.toMatchObject({
       code: "HGW_PROVIDER_UNAVAILABLE",
@@ -1251,50 +1050,38 @@ describe("HermesInteractions server requests", () => {
 
   it("logs a bounded, truncated set of unanswerable server-request methods", () => {
     const warn = vi.fn()
-    const { requests, bind } = harness({ log: { warn } })
-    bind()
+    const { router } = harness({ log: { warn } })
 
     const long = `sudo.${"x".repeat(200)}`
-    requests.deliver(long, { session_id: LIVE })
+    router.requests.deliver(long, { session_id: STORED })
     expect(warn).toHaveBeenCalledWith(
       { method: long.slice(0, 64) },
       "hermes.interactions.request_unanswered"
     )
-    // Hermes owns the method text and the volume: one line per distinct method,
-    // truncated, and the remembered set is capped.
-    requests.deliver(long, { session_id: LIVE })
+    // Hermes owns the method text and the volume: one line per distinct
+    // method, truncated, and the remembered set is capped.
+    router.requests.deliver(long, { session_id: STORED })
     expect(warn).toHaveBeenCalledTimes(1)
     for (let index = 0; index < 64; index += 1)
-      requests.deliver(`vault.code.${index}`, { session_id: LIVE })
+      router.requests.deliver(`vault.code.${index}`, { session_id: STORED })
     expect(warn).toHaveBeenCalledTimes(32)
   })
 
   it("releases both subscriptions on close", () => {
-    const { requests, interactions, bind } = harness()
-    bind()
+    const { router, interactions, raise } = harness()
     interactions.close()
 
-    const id = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
+    raise("clarify", { question: "Which region?" })
+    const id = router.requests.deliver("sudo", { session_id: STORED })
 
-    expect(requests.refusal(id)).toMatchObject({ code: -32601 })
     expect(interactions.pending(scope)).toEqual([])
+    expect(router.requests.refusal(id)).toMatchObject({ code: -32601 })
   })
 
-  it("retains the attachment while a request waits and releases it after", async () => {
-    const { requests, interactions, retain, release, bind } = harness()
-    bind()
-    const first = requests.deliver("clarify", {
-      session_id: LIVE,
-      question: "Which region?",
-    })
-    const second = requests.deliver("approval", {
-      session_id: LIVE,
-      request_id: "approval-1",
-      command: "deploy",
-    })
+  it("retains the attachment while a prompt waits and releases it after", async () => {
+    const { interactions, raise, retain, release } = harness()
+    const first = raise("clarify", { question: "Which region?" })
+    const second = raise("approval", { command: "deploy" })
 
     expect(retain).toHaveBeenCalledExactlyOnceWith(scope, "interaction")
 
@@ -1303,7 +1090,7 @@ describe("HermesInteractions server requests", () => {
       status: "resolved",
       payload: { answers: [["eu"]] },
     })
-    // One request is still waiting on this Session.
+    // One prompt is still waiting on this Session.
     expect(release).not.toHaveBeenCalled()
 
     await interactions.respond(scope, {

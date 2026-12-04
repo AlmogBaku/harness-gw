@@ -182,6 +182,61 @@ describe("translateHistory", () => {
     )
   })
 
+  it("replays each file a user turn attached as a link after its text, as its echo showed it", () => {
+    const outbound = translateHistory({
+      ...history,
+      messages: [
+        {
+          id: "u9",
+          role: "user",
+          content: [{ type: "text", text: "Read these" }],
+          attachments: [
+            {
+              id: "u9:attachment:0",
+              type: "file",
+              name: "notes.txt",
+              contentType: "text/plain",
+              status: { type: "complete" },
+              content: [],
+            },
+            {
+              id: "u9:attachment:1",
+              type: "file",
+              name: "report",
+              status: { type: "complete" },
+              content: [],
+            },
+          ],
+          createdAt: "2026-09-19T09:00:03.000Z",
+        },
+      ],
+    })
+
+    expect(outbound).toEqual([
+      {
+        kind: "update",
+        update: {
+          sessionUpdate: "user_message",
+          messageId: "u9",
+          content: [
+            { type: "text", text: "Read these" },
+            {
+              type: "resource_link",
+              uri: "hgw-attachment:u9%3Aattachment%3A0",
+              name: "notes.txt",
+              mimeType: "text/plain",
+            },
+            {
+              type: "resource_link",
+              uri: "hgw-attachment:u9%3Aattachment%3A1",
+              name: "report",
+            },
+          ],
+        },
+      },
+    ])
+  })
+
   it("starts each agent message from empty content, and replays no past state", () => {
     // A view rebuilt in place already holds these messages; each upsert
     // empties one before its chunks, so it shows once. No stored turn's
