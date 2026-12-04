@@ -177,7 +177,8 @@ bun run build       # the SDK's dist/
 
 Releases are cut by release-please (`release-please.yml`). It keeps a release
 pull request open that raises `package.json`'s version and `CHANGELOG.md` from
-the Conventional Commits merged since the last release. Merging it tags
+the Conventional Commits merged since the last release (it starts once `v1.0.0`,
+the first release, is tagged by hand). Merging it tags
 `v<version>` and starts `release.yml` on that tag. After the protected
 `release` environment is approved, `release.yml` publishes `@harness-gw/sdk` to
 npm with provenance and pushes a multi-arch image to GHCR, tagged with the
