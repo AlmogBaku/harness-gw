@@ -11,6 +11,8 @@ type Server = {
   stop(closeActiveConnections?: boolean): Promise<void> | void
   /** Bun's in-flight request count; absent when a caller fakes the listener. */
   readonly pendingRequests?: number
+  /** The port Bun bound, which the OS assigns for port 0. */
+  readonly port?: number
 }
 
 /** How often shutdown re-reads the listener's in-flight request count. */
@@ -154,6 +156,13 @@ export type StartGatewayServerOptions<
   app: { fetch: FetchHandler }
   /** The browser origins this listener serves, checked before any socket or route. */
   origins: OriginPolicy
+  /**
+   * Checks who sent each request once its origin passed and before any socket
+   * or route reads it: a response refuses the request, `undefined` serves it.
+   * Only the operator tailnet endpoint has one; every other listener reads no
+   * identity header.
+   */
+  identify?: (request: Request) => Response | undefined
   /** WebSocket mounts hosted beside the HTTP app, each with its own peer budget. */
   sockets?: readonly GatewaySocketMount<Upgrade>[]
   host: string
@@ -325,7 +334,11 @@ export function startGatewayServer<
     return options.app.fetch(request, rawServer)
   }
   const fetch: FetchHandler = (request, rawServer) =>
-    guardOrigins(options.origins, request, () => dispatch(request, rawServer))
+    guardOrigins(
+      options.origins,
+      request,
+      () => options.identify?.(request) ?? dispatch(request, rawServer)
+    )
   const server = (options.serve ?? bunServe())({
     hostname: options.host,
     port: options.port,

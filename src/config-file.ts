@@ -279,9 +279,10 @@ export type GatewayEnvOverride = {
 
 /**
  * One row per scalar leaf of the schema, so the overrides are a list an
- * operator can read rather than a schema walk. `version` has no row, arrays and
- * the whole `mcpApps` block are file-only, and `HARNESS_GW_CONFIG_FILE` names
- * the file itself.
+ * operator can read rather than a schema walk. `version` has no row, arrays,
+ * the whole `mcpApps` block, and the `tailscale` block's node name, operator
+ * capability and listener modes are file-only, and `HARNESS_GW_CONFIG_FILE`
+ * names the file itself.
  */
 export const GATEWAY_ENV_OVERRIDES: readonly GatewayEnvOverride[] = [
   { path: ["deploymentId"], suffix: "DEPLOYMENT_ID", type: "string" },
@@ -423,6 +424,16 @@ export const GATEWAY_ENV_OVERRIDES: readonly GatewayEnvOverride[] = [
   {
     path: ["push", "apns", "topic"],
     suffix: "PUSH_APNS_TOPIC",
+    type: "string",
+  },
+  {
+    path: ["tailscale", "stateDir"],
+    suffix: "TAILSCALE_STATE_DIR",
+    type: "string",
+  },
+  {
+    path: ["tailscale", "authKeyFile"],
+    suffix: "TAILSCALE_AUTH_KEY_FILE",
     type: "string",
   },
   {

@@ -77,16 +77,12 @@ export type GatewayAppOptions = {
   }
   /** Absent means this listener serves no MCP App files. */
   files?: AppFileOptions
-}
-
-/**
- * Which principal a trusted operator request belongs to. The operator surface is
- * single-tenant, so every request is the one operator principal: this is the one
- * seam a deployment with several operators would resolve an identity at.
- */
-function resolvePrincipal(request: Request) {
-  void request
-  return OPERATOR_PRINCIPAL
+  /**
+   * Which principal an operator request belongs to: the operator the tailnet
+   * endpoint identified, else the shared operator. Absent, every request is the
+   * shared operator.
+   */
+  principalOf?: (request: Request) => string
 }
 
 /**
@@ -196,7 +192,11 @@ export function createGatewayApp(options: GatewayAppOptions) {
     requireScopedSession
   )
   registerMcpAppRoutes(app, options, requireRuntime, requireScopedSession)
-  registerPushRoutes(app, options, resolvePrincipal)
+  registerPushRoutes(
+    app,
+    options,
+    options.principalOf ?? (() => OPERATOR_PRINCIPAL)
+  )
   if (options.guestInvitations)
     registerInvitationRoutes(app, {
       guestPublicOrigin: options.guestInvitations.publicOrigin,

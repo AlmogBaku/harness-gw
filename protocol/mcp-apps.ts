@@ -67,7 +67,7 @@ export const McpUiPermissionsSchema = z.object({
 export type McpUiPermissions = z.infer<typeof McpUiPermissionsSchema>
 
 /**
- * The files a view may read: a relative address, carrying its own pass, per
+ * The files a view may read: a relative address, carrying its own token, per
  * tool argument that names a file, and when the addresses expire. `open`
  * carries it only for a call with such an argument, whose path it withholds
  * from `toolInput`; `addresses` is empty where the role may read no files.
@@ -178,7 +178,7 @@ export const MAX_MCP_APP_FILE_BYTES = 64 * 1024 * 1024
 
 /**
  * Why a view's read of its own file address failed, as the gateway answers
- * it: the file route refused the pass (`denied`), the file is past
+ * it: the file route refused the token (`denied`), the file is past
  * `MAX_MCP_APP_FILE_BYTES` (`tooLarge`), the view's server could not reach
  * the file route, or the read found no turn on the listener or outlasted
  * it (`unreachable`), or the gateway could not forward the read
@@ -225,7 +225,7 @@ export type McpAppSandboxPolicyInput = {
   sandboxOrigin: string
   /** The view's declared `_meta.ui.csp`. */
   csp?: McpUiCsp | undefined
-  /** The call's absolute file addresses; no pass is written. */
+  /** The call's absolute file addresses; no token is written. */
   fileLocations?: readonly string[] | undefined
 }
 
@@ -333,7 +333,7 @@ export function appliedMcpAppCsp({
 /**
  * A file location as a policy names it: its origin, one of `origins`, and its
  * path with every segment percent-encoded, a quote too, so no CSP syntax
- * reaches the header; without the query that carries its pass. `undefined` for
+ * reaches the header; without the query that carries its token. `undefined` for
  * anything but an `http(s)` URL on one of `origins`, and for a path ending in
  * `/`, which would name every path below it.
  */

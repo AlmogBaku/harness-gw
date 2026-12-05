@@ -7,18 +7,18 @@ import { guardOrigins, type OriginPolicy } from "./origins"
 const OPERATOR = "https://aos.example.test"
 const GUEST = "https://guest.example.test"
 const FOREIGN = "https://attacker.example.test"
-/** Each lane's policy, as the composition builds it. */
-const LANES: Record<"operator" | "guest", OriginPolicy> = {
+/** Each listener's policy, as the composition builds it. */
+const LISTENERS: Record<"operator" | "guest", OriginPolicy> = {
   operator: { allowedOrigins: [OPERATOR] },
   guest: { allowedOrigins: [GUEST] },
 }
 
 function request(
-  lane: keyof typeof LANES,
+  listener: keyof typeof LISTENERS,
   path: string,
   init: { method?: string; origin?: string; headers?: Record<string, string> }
 ) {
-  const base = lane === "operator" ? OPERATOR : GUEST
+  const base = listener === "operator" ? OPERATOR : GUEST
   return new Request(`${base}${path}`, {
     method: init.method ?? "GET",
     headers: {
@@ -29,13 +29,17 @@ function request(
 }
 
 async function served(
-  lane: keyof typeof LANES,
+  listener: keyof typeof LISTENERS,
   ...args: Parameters<typeof request> extends [unknown, ...infer Rest]
     ? Rest
     : never
 ) {
   const next = vi.fn(() => new Response(null, { status: 204 }))
-  const response = await guardOrigins(LANES[lane], request(lane, ...args), next)
+  const response = await guardOrigins(
+    LISTENERS[listener],
+    request(listener, ...args),
+    next
+  )
   return { response, reached: next.mock.calls.length > 0 }
 }
 
@@ -48,22 +52,22 @@ describe("origin guard", () => {
     ["guest", GUEST],
   ] as const)(
     "on the %s listener admits a state change or upgrade from a listed page or from no page",
-    async (lane, own) => {
-      const other = lane === "operator" ? GUEST : OPERATOR
+    async (listener, own) => {
+      const other = listener === "operator" ? GUEST : OPERATOR
       const outcomes: Record<string, number | "reached"> = {}
       for (const [name, origin] of [
         ["own", own],
         ["missing", undefined],
         ["null", "null"],
         ["foreign", FOREIGN],
-        ["other lane", other],
+        ["other listener", other],
       ] as const)
         for (const [kind, init] of [
           ["post", { method: "POST" }],
           ["upgrade", { headers: UPGRADE }],
         ] as const) {
           const path = kind === "post" ? STAGE : "/api/v1/acp"
-          const { response, reached } = await served(lane, path, {
+          const { response, reached } = await served(listener, path, {
             ...init,
             ...(origin === undefined ? {} : { origin }),
           })
@@ -79,8 +83,8 @@ describe("origin guard", () => {
         "upgrade null": 403,
         "post foreign": 403,
         "upgrade foreign": 403,
-        "post other lane": 403,
-        "upgrade other lane": 403,
+        "post other listener": 403,
+        "upgrade other listener": 403,
       })
     }
   )

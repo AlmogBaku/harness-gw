@@ -67,8 +67,6 @@ export type PushDispatcherOptions = {
   presence: PresenceRegistry
   /** A device whose transport has no sender here is stored, never sent to. */
   senders: PushSenders
-  /** Which principal one Agent's events notify. */
-  principalOf(agentId: string): string
   /** What a push needs to know of its Agent; never rejects. */
   agentFacts?: (agentId: string) => Promise<AgentFacts>
   logger?: Logger
@@ -81,9 +79,12 @@ export interface PushDispatcher {
 }
 
 /**
- * Turns the coordinator's execution events into device pushes: one window per
- * principal and category, gated by what the workspace already shows, then one
- * push per Session to every device that asked for that category. A quiet
+ * Turns the coordinator's execution events into device pushes. The workspace
+ * is one, shared by every operator, so each event is for every principal that
+ * holds a device: the shared `operator` and each `operator:<login>`, each
+ * told only through its own devices. Then one window per principal and
+ * category, gated by what that principal's workspace already shows, and one
+ * push per Session to every device of it that asked for that category. A quiet
  * Agent, muted or hidden, sends none. A device registered
  * in the last 30 days is also told the Agent's name, the Session's title, and
  * what is asked; the lines this writes name none of them, and no Agent,
@@ -95,14 +96,15 @@ export function createPushDispatcher({
   registrations,
   presence,
   senders,
-  principalOf,
   agentFacts = async () => ({ quiet: false }),
   logger,
   now = Date.now,
   schedule = defaultSchedule,
 }: PushDispatcherOptions): PushDispatcher {
-  /** The newest event each Session was last pushed about. */
+  /** The newest event each Session was last pushed about, per principal. */
   const lastSent = new Map<string, number>()
+  const sentKey = (principalId: string, session: CoalescedSession) =>
+    JSON.stringify([principalId, sessionKey(session)])
 
   /**
    * One line for Sessions a window held back: a count, the reason, and for a
@@ -181,13 +183,14 @@ export function createPushDispatcher({
    * a later-closing window of another category must not tell a device about
    * an event older than one it was already told about.
    */
-  const unsent = (sessions: CoalescedSession[]) => {
+  const unsent = (principalId: string, sessions: CoalescedSession[]) => {
     for (const [key, newestAtMs] of lastSent)
       if (newestAtMs < now() - LAST_SENT_TTL_MS) lastSent.delete(key)
     return sessions.filter((session) => {
-      const sentAtMs = lastSent.get(sessionKey(session))
+      const key = sentKey(principalId, session)
+      const sentAtMs = lastSent.get(key)
       if (sentAtMs !== undefined && session.newestAtMs <= sentAtMs) return false
-      lastSent.set(sessionKey(session), session.newestAtMs)
+      lastSent.set(key, session.newestAtMs)
       return true
     })
   }
@@ -255,7 +258,7 @@ export function createPushDispatcher({
     const heard = candidates.filter(({ agentId }) => !facts.get(agentId)?.quiet)
     if (heard.length < candidates.length)
       suppressed(category, "quiet", candidates.length - heard.length)
-    const sessions = unsent(heard)
+    const sessions = unsent(principalId, heard)
     if (sessions.length < heard.length)
       suppressed(category, "stale", heard.length - sessions.length)
     if (sessions.length === 0) return
@@ -352,15 +355,16 @@ export function createPushDispatcher({
     // A timestamp the provider left unreadable must not silence a notification.
     const parsedMs = Date.parse(event.occurredAt)
     const occurredAtMs = Number.isNaN(parsedMs) ? now() : parsedMs
-    coalescer.add(principalOf(event.agentId), category, {
-      agentId: event.agentId,
-      sessionId: event.sessionId,
-      occurredAtMs,
-      newestAtMs: occurredAtMs,
-      ...(event.kind === "attention-requested"
-        ? { request: event.request }
-        : {}),
-    })
+    for (const principalId of registrations.principals())
+      coalescer.add(principalId, category, {
+        agentId: event.agentId,
+        sessionId: event.sessionId,
+        occurredAtMs,
+        newestAtMs: occurredAtMs,
+        ...(event.kind === "attention-requested"
+          ? { request: event.request }
+          : {}),
+      })
   })
 
   return {

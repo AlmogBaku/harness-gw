@@ -10,15 +10,15 @@ import {
   type McpUiCsp,
 } from "./mcp-apps"
 
-const LANE = "https://aos.example.invalid"
-const LOOPBACK_LANE = "http://127.0.0.1:3000"
+const PAGE = "https://aos.example.invalid"
+const LOOPBACK_PAGE = "http://127.0.0.1:3000"
 const SANDBOX = "https://sandbox.example.invalid"
-/** A lane reached by name and on loopback, and its sandbox origin. */
+/** A page origin reached by name and on loopback, and its sandbox origin. */
 const ORIGINS = {
-  frameAncestors: [LANE, LOOPBACK_LANE],
+  frameAncestors: [PAGE, LOOPBACK_PAGE],
   sandboxOrigin: SANDBOX,
 }
-const FILE = `${LANE}/api/v1/agents/a/sessions/s/tool-calls/c/app/files/path`
+const FILE = `${PAGE}/api/v1/agents/a/sessions/s/tool-calls/c/app/files/path`
 const DIRECTIVES = [
   "default-src",
   "script-src",
@@ -54,7 +54,7 @@ describe("MCP App sandbox policy", () => {
           connectDomains: ["https://api.example.invalid"],
           resourceDomains: ["https://cdn.example.invalid"],
         },
-        fileLocations: [`${FILE}?pass=p`],
+        fileLocations: [`${FILE}?token=p`],
       })
     ).toBe(
       [
@@ -70,19 +70,19 @@ describe("MCP App sandbox policy", () => {
         "base-uri 'none'",
         "object-src 'none'",
         "form-action 'none'",
-        `frame-ancestors ${LANE} ${LOOPBACK_LANE}`,
+        `frame-ancestors ${PAGE} ${LOOPBACK_PAGE}`,
       ].join("; ")
     )
   })
 
   it.each([
-    ["a second directive", `${LANE}; frame-ancestors *`],
-    ["a second source", `${LANE} https://evil.example.invalid`],
+    ["a second directive", `${PAGE}; frame-ancestors *`],
+    ["a second source", `${PAGE} https://evil.example.invalid`],
     ["a quoted keyword", "'self'"],
-    ["a quoted origin", `"${LANE}"`],
-    ["a path", `${LANE}/workspace`],
-    ["a trailing slash", `${LANE}/`],
-    ["a default port", `${LANE}:443`],
+    ["a quoted origin", `"${PAGE}"`],
+    ["a path", `${PAGE}/workspace`],
+    ["a trailing slash", `${PAGE}/`],
+    ["a default port", `${PAGE}:443`],
     ["capitals", "https://AOS.example.invalid"],
     ["a host URL admits but CSP cannot name", "https://aos;x.example.invalid"],
     ["an IPv6 literal", "http://[::1]:3000"],
@@ -106,18 +106,18 @@ describe("MCP App sandbox policy", () => {
     expect(isMcpAppPolicyOrigin(origin)).toBe(false)
     expect(() =>
       mcpAppSandboxPolicy({
-        frameAncestors: [LANE, origin],
+        frameAncestors: [PAGE, origin],
         sandboxOrigin: SANDBOX,
       })
     ).toThrow(origin)
     expect(() =>
-      mcpAppSandboxPolicy({ frameAncestors: [LANE], sandboxOrigin: origin })
+      mcpAppSandboxPolicy({ frameAncestors: [PAGE], sandboxOrigin: origin })
     ).toThrow(origin)
   })
 
   it("lets the bundled pages' origin frame the sandbox and nothing more: no sandbox, file location, or host of its own", () => {
     const origins = {
-      frameAncestors: [LANE, MCP_APP_BUNDLED_PAGE_ORIGIN],
+      frameAncestors: [PAGE, MCP_APP_BUNDLED_PAGE_ORIGIN],
       sandboxOrigin: SANDBOX,
     }
     // `URL` reads the bundled origin's host as `localhost`, which it is not.
@@ -128,7 +128,7 @@ describe("MCP App sandbox policy", () => {
         ...origins,
         csp,
         fileLocations: [
-          `${FILE}?pass=p`,
+          `${FILE}?token=p`,
           `${MCP_APP_BUNDLED_PAGE_ORIGIN}/a.pdf`,
         ],
       })
@@ -142,7 +142,7 @@ describe("MCP App sandbox policy", () => {
     expect(appliedMcpAppCsp({ ...origins, csp })).toEqual(csp)
     expect(() =>
       mcpAppSandboxPolicy({
-        frameAncestors: [LANE],
+        frameAncestors: [PAGE],
         sandboxOrigin: MCP_APP_BUNDLED_PAGE_ORIGIN,
       })
     ).toThrow(MCP_APP_BUNDLED_PAGE_ORIGIN)
@@ -182,7 +182,7 @@ describe("MCP App sandbox policy", () => {
         "https://cdn.example.invalid/scripts",
         SANDBOX,
       ],
-      frameDomains: [LANE],
+      frameDomains: [PAGE],
       baseUriDomains: [`${SANDBOX}:443`],
     }
 
@@ -209,42 +209,42 @@ describe("MCP App sandbox policy", () => {
     expect(policy["frame-src"]).toEqual(["'none'"])
     expect(policy["base-uri"]).toEqual(["'none'"])
     expect(
-      appliedMcpAppCsp({ ...ORIGINS, csp: { frameDomains: [LANE] } })
+      appliedMcpAppCsp({ ...ORIGINS, csp: { frameDomains: [PAGE] } })
     ).toBeUndefined()
   })
 
   it("names a file only by its exact path on a framing page's origin, CSP syntax encoded, and drops every other location", () => {
     const kept = [
       FILE,
-      `${LOOPBACK_LANE}/files/r%C3%A9sum%C3%A9.pdf`,
-      `${LANE}/files/a%2Fb.pdf`,
+      `${LOOPBACK_PAGE}/files/r%C3%A9sum%C3%A9.pdf`,
+      `${PAGE}/files/a%2Fb.pdf`,
       `${FILE}%3B%20frame-ancestors%20*`,
       `${FILE}%20https%3A//evil.example.invalid`,
       `${FILE}%2C`,
-      `${LANE}/files/it%27s.pdf`,
-      `${LANE}/files/%22q%22.pdf`,
+      `${PAGE}/files/it%27s.pdf`,
+      `${PAGE}/files/%22q%22.pdf`,
     ]
 
     const policy = mcpAppSandboxPolicy({
       ...ORIGINS,
       fileLocations: [
-        `${FILE}?pass=p#page=2`,
-        `${LOOPBACK_LANE}/files/résumé.pdf`,
-        `${LANE}/files/a%2Fb.pdf`,
+        `${FILE}?token=p#page=2`,
+        `${LOOPBACK_PAGE}/files/résumé.pdf`,
+        `${PAGE}/files/a%2Fb.pdf`,
         // CSP syntax, which reaches the header only encoded.
         `${FILE}; frame-ancestors *`,
         `${FILE} https://evil.example.invalid`,
         `${FILE},`,
-        `${LANE}/files/it's.pdf`,
-        `${LANE}/files/"q".pdf`,
+        `${PAGE}/files/it's.pdf`,
+        `${PAGE}/files/"q".pdf`,
         // No file on a framing page's origin.
         "https://files.invalid/report.pdf",
         `${SANDBOX}/report.pdf`,
-        `${LANE}/`,
-        `${LANE}/files/`,
-        `blob:${LANE}/1f0c`,
+        `${PAGE}/`,
+        `${PAGE}/files/`,
+        `blob:${PAGE}/1f0c`,
         "/api/v1/agents/a/sessions/s/tool-calls/c/app/files/path",
-        `${LANE}/files/%E0%A4%A.pdf`,
+        `${PAGE}/files/%E0%A4%A.pdf`,
       ],
     })
 

@@ -64,7 +64,7 @@ const RegistrationFileSchema = z.strictObject({
 /** Thrown when a principal already holds every device it is allowed. */
 export class PushRegistrationLimitError extends Error {
   constructor() {
-    super("Too many push registrations for this principal")
+    super("Too many push subscriptions for this principal")
     this.name = "PushRegistrationLimitError"
   }
 }
@@ -84,6 +84,8 @@ export type PushRegistrationsOptions = {
  * half-written state.
  */
 export interface PushRegistrations {
+  /** Every principal that holds at least one device. */
+  principals(): string[]
   list(principalId: string): StoredRegistration[]
   /** Replaces the same device, by endpoint or token; throws past the limit. */
   put(principalId: string, registration: PushRegistration): Promise<void>
@@ -191,6 +193,10 @@ export async function openPushRegistrations({
   await prune()
 
   return {
+    principals() {
+      return [...principals.keys()]
+    },
+
     list(principalId) {
       return [...(principals.get(principalId) ?? [])]
     },

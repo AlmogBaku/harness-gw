@@ -2,6 +2,7 @@ import type { ConfiguredGatewayDependencies } from "../composition"
 import type { GatewayLogLevel } from "../config"
 import type { GatewayConfigFileAccess } from "../config-file"
 import type { startGatewayServer } from "../server"
+import type { TailscaleLibrary } from "../tailscale/library"
 
 export type GatewayCliDependencies = Omit<
   ConfiguredGatewayDependencies,
@@ -13,6 +14,8 @@ export type GatewayCliDependencies = Omit<
       level: GatewayLogLevel
     ) => ConfiguredGatewayDependencies["logger"]
     start?: typeof startGatewayServer
+    /** Opens libtailscale; tests hand in a fake node library. */
+    tailscaleLibrary?: () => TailscaleLibrary | Promise<TailscaleLibrary>
     /**
      * Required: the only `process.env`-backed reader is built in `cli.ts`, so a
      * test can never discover the operator's own configuration file.

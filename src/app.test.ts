@@ -24,7 +24,10 @@ import {
   fakeHermes,
   fakeHermesGateway,
 } from "./adapters/hermes/test-utils/fake-hermes"
-import { createFilePassService, type FilePassScope } from "./auth/file-pass"
+import {
+  createFileAccessTokenService,
+  type FileAccessScope,
+} from "./auth/file-access-token"
 import { createAppFileCalls } from "./core/app-files"
 import { AttachmentStageRegistry } from "./core/attachment-stages"
 import {
@@ -513,9 +516,9 @@ async function observed(response: Response) {
   }
 }
 
-/** The pass an offered address carries. */
-function passOf(address: string) {
-  return new URL(address, origin).searchParams.get("pass") ?? ""
+/** The token an offered address carries. */
+function tokenOf(address: string) {
+  return new URL(address, origin).searchParams.get("token") ?? ""
 }
 
 /** A stable origin the runtime verified the viewer's view on. */
@@ -618,9 +621,11 @@ function fileGateway(
   const logs = captureLogs()
   const files: AppFileOptions = {
     ...appFileSettings(undefined),
-    // Passes read one instant, so a renewal gives back its view's own pass
+    // Tokens read one instant, so a renewal gives back its view's own token
     // however slowly the case runs.
-    passes: createFilePassService({ now: () => Date.UTC(2026, 0, 1) }),
+    fileTokens: createFileAccessTokenService({
+      now: () => Date.UTC(2026, 0, 1),
+    }),
     calls: createAppFileCalls(),
     logger: logs.logger,
     ...setup.files,
@@ -669,7 +674,7 @@ describe("MCP App files", () => {
   const offer = {
     addresses: {
       path: expect.stringMatching(
-        /^\/api\/v1\/agents\/researcher\/sessions\/stored\/tool-calls\/call-1\/app\/files\/path\?pass=[\w.-]+$/u
+        /^\/api\/v1\/agents\/researcher\/sessions\/stored\/tool-calls\/call-1\/app\/files\/path\?token=[\w.-]+$/u
       ),
     },
     expiresAt: expect.any(String),
@@ -679,7 +684,7 @@ describe("MCP App files", () => {
     tool: "render_chart",
     input: { series: [1, 2] },
   }
-  const pass: FilePassScope = {
+  const fileScope: FileAccessScope = {
     role: "operator",
     agentId: "researcher",
     sessionId: "stored",
@@ -841,7 +846,7 @@ describe("MCP App files", () => {
     ).toBe(200)
   })
 
-  it("passes on only the runtime headers a file needs, and lets no other origin read the answer, pass or not", async () => {
+  it("passes on only the runtime headers a file needs, and lets no other origin read the answer, token or not", async () => {
     const { gateway, read } = fileGateway({
       call: {
         ...reportCall,
@@ -1037,7 +1042,7 @@ describe("MCP App files", () => {
       expect.any(AbortSignal)
     )
     // The call's server refuses all but its `ui://` resources, as it did.
-    const query = `?pass=${passOf(address)}`
+    const query = `?token=${tokenOf(address)}`
     for (const uri of [
       `${origin}${appPath("stored", "call-2")}/files/path${query}`,
       `${origin}${appPath("other")}/files/path${query}`,
@@ -1055,7 +1060,7 @@ describe("MCP App files", () => {
       "call-1",
       "ui://aos-ui/chart"
     )
-    expect(JSON.stringify(logs.records())).not.toContain(passOf(address))
+    expect(JSON.stringify(logs.records())).not.toContain(tokenOf(address))
   })
 
   it.each<
@@ -1238,7 +1243,7 @@ describe("MCP App files", () => {
     expect((await file()).status).toBe(429)
   })
 
-  it("keeps a call's paths and passes out of its view, its refusals, and the log", async () => {
+  it("keeps a call's paths and tokens out of its view, its refusals, and the log", async () => {
     const { gateway, toolCall, open, read, logs } = fileGateway()
     // Two Sessions whose calls share one id, each naming its own file.
     const paths: Record<string, string> = {
@@ -1269,18 +1274,18 @@ describe("MCP App files", () => {
     await gateway.request(`${origin}${other.files?.addresses.path}`)
     expect(read.mock.lastCall?.[1]).toBe(paths.other)
 
-    // One Session's pass opens no other Session's call.
-    const storedPass = passOf(stored.files?.addresses.path ?? "")
+    // One Session's token opens no other Session's call.
+    const storedToken = tokenOf(stored.files?.addresses.path ?? "")
     expect(
       (
         await gateway.request(
-          `${origin}${appPath("other")}/files/path?pass=${storedPass}`
+          `${origin}${appPath("other")}/files/path?token=${storedToken}`
         )
       ).status
     ).toBe(401)
     // Neither a refusal nor an outage names a path, in its answer or the log.
     const refused = await gateway.request(
-      `${origin}${appPath()}/files/title?pass=${storedPass}`
+      `${origin}${appPath()}/files/title?token=${storedToken}`
     )
     expect(await refused.text()).toBe("")
     read.mockRejectedValueOnce(new Error(`cannot read ${REPORT}`))
@@ -1294,8 +1299,8 @@ describe("MCP App files", () => {
     const logged = JSON.stringify(logs.records())
     for (const secret of [
       "/srv/agent",
-      storedPass,
-      passOf(other.files?.addresses.path ?? ""),
+      storedToken,
+      tokenOf(other.files?.addresses.path ?? ""),
     ])
       expect(logged).not.toContain(secret)
   })
@@ -1304,20 +1309,21 @@ describe("MCP App files", () => {
     [
       "another call's",
       async (files) =>
-        (await files.passes.issue({ ...pass, toolCallId: "call-2" })).pass,
+        (await files.fileTokens.issue({ ...fileScope, toolCallId: "call-2" }))
+          .token,
     ],
     [
       "a guest's",
       async (files) =>
-        (await files.passes.issue({ ...pass, role: "guest" })).pass,
+        (await files.fileTokens.issue({ ...fileScope, role: "guest" })).token,
     ],
-  ])("refuses a %s pass with an empty 401", async (_, forge) => {
+  ])("refuses a %s token with an empty 401", async (_, forge) => {
     const { gateway, read, files } = fileGateway()
     await openView(gateway)
     const forged = await forge(files)
 
     const response = await gateway.request(
-      `${origin}${appPath()}/files/path?pass=${forged}`
+      `${origin}${appPath()}/files/path?token=${forged}`
     )
 
     expect(await observed(response)).toEqual({ status: 401, ...REFUSAL })
@@ -1326,7 +1332,7 @@ describe("MCP App files", () => {
 })
 
 describe("Published Artifact views", () => {
-  const pass: FilePassScope = {
+  const fileScope: FileAccessScope = {
     role: "operator",
     agentId: "researcher",
     sessionId: "stored",
@@ -1360,7 +1366,7 @@ describe("Published Artifact views", () => {
       files: {
         addresses: {
           path: expect.stringMatching(
-            /^\/api\/v1\/agents\/researcher\/sessions\/stored\/artifacts\/artifact-1\/app\/files\/path\?pass=[\w.-]+$/u
+            /^\/api\/v1\/agents\/researcher\/sessions\/stored\/artifacts\/artifact-1\/app\/files\/path\?token=[\w.-]+$/u
           ),
         },
         expiresAt: expect.any(String),
@@ -1415,7 +1421,7 @@ describe("Published Artifact views", () => {
     expect(serverResource).toHaveBeenCalledTimes(reads)
     const renewed = await post(gateway, `${artifactPath()}/files`)
     expect(await renewed.json()).toEqual(view.files)
-    expect(JSON.stringify(logs.records())).not.toContain(passOf(address))
+    expect(JSON.stringify(logs.records())).not.toContain(tokenOf(address))
   })
 
   it("forwards its view's read of its own file address to the viewer, and refuses every other address", async () => {
@@ -1437,7 +1443,7 @@ describe("Published Artifact views", () => {
       own,
       expect.any(AbortSignal)
     )
-    const query = `?pass=${passOf(address)}`
+    const query = `?token=${tokenOf(address)}`
     for (const uri of [
       `${origin}${artifactPath("stored", "artifact-2")}/files/path${query}`,
       `${origin}${artifactPath("other")}/files/path${query}`,
@@ -1530,20 +1536,21 @@ describe("Published Artifact views", () => {
     }
   )
 
-  it.each<[string, Partial<FilePassScope>, string]>([
+  it.each<[string, Partial<FileAccessScope>, string]>([
     ["another Artifact's", { artifactId: "artifact-2" }, artifactPath()],
     ["another Session's", { sessionId: "other" }, artifactPath()],
     ["another Agent's", { agentId: "writer" }, artifactPath()],
     ["a guest's", { role: "guest" }, artifactPath()],
-    ["an Artifact's pass on a tool call", { artifactId: "call-1" }, appPath()],
+    ["an Artifact's token on a tool call", { artifactId: "call-1" }, appPath()],
   ])(
-    "refuses %s pass with an empty 401, no bytes, and no grant",
+    "refuses %s token with an empty 401, no bytes, and no grant",
     async (_, other, path) => {
       const { gateway, files, artifact, read } = fileGateway()
-      const forged = (await files.passes.issue({ ...pass, ...other })).pass
+      const forged = (await files.fileTokens.issue({ ...fileScope, ...other }))
+        .token
 
       const response = await gateway.request(
-        `${origin}${path}/files/path?pass=${forged}`
+        `${origin}${path}/files/path?token=${forged}`
       )
 
       expect(await observed(response)).toEqual({ status: 401, ...REFUSAL })
@@ -1552,20 +1559,20 @@ describe("Published Artifact views", () => {
     }
   )
 
-  it("refuses a tool call's pass on the Artifact of the same id", async () => {
+  it("refuses a tool call's token on the Artifact of the same id", async () => {
     const { gateway, files, artifact } = fileGateway()
-    const { role, agentId, sessionId } = pass
+    const { role, agentId, sessionId } = fileScope
     const forged = (
-      await files.passes.issue({
+      await files.fileTokens.issue({
         role,
         agentId,
         sessionId,
         toolCallId: "artifact-1",
       })
-    ).pass
+    ).token
 
     const response = await gateway.request(
-      `${origin}${artifactPath()}/files/path?pass=${forged}`
+      `${origin}${artifactPath()}/files/path?token=${forged}`
     )
 
     expect(response.status).toBe(401)

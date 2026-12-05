@@ -14,7 +14,7 @@ const PUSH_PATH = "/api/v1/push"
 const SUBSCRIPTIONS_PATH = `${PUSH_PATH}/subscriptions`
 
 /**
- * The operator's own push registrations. A deployment without push answers the
+ * The operator's own push subscriptions. A deployment without push answers the
  * discovery read with `not-configured` so the browser can stay quiet about a
  * capability it does not have, and refuses the writes outright. One with push
  * refuses a write naming a transport it does not send through.

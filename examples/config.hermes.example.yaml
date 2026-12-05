@@ -32,7 +32,8 @@ guest:
         secretFile: /run/secrets/guest-invite-signing-key
     clockSkewSeconds: 0
 # Hermes on the host registers the aos-ui tools as http://127.0.0.1:4110/mcp;
-# the gateway container reaches the same server on the Compose network instead.
+# a gateway that does not share Hermes' loopback reaches the same server at an
+# address of its own instead, here the host name tools-mcp.
 mcpApps:
   fallback:
     servers:

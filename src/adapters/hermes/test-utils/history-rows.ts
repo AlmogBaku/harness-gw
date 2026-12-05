@@ -37,7 +37,7 @@ export type UserRow = {
   role: "user"
   timestamp?: number
   content: string | ContentPart[]
-  /** The provider-only sidecar; a redirect scaffold lives here. */
+  /** The provider-only companion field; a redirect scaffold lives here. */
   api_content?: string
 }
 

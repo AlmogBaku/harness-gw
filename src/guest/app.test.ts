@@ -8,7 +8,10 @@ import { artifactIds } from "../../test/support/history-artifacts"
 import { captureLogs } from "../../test/support/log-capture"
 import { INTERACTION_PROTOCOL } from "../../protocol"
 import type { McpAppFiles, McpAppView } from "../../protocol/mcp-apps"
-import { createFilePassService, type FilePassScope } from "../auth/file-pass"
+import {
+  createFileAccessTokenService,
+  type FileAccessScope,
+} from "../auth/file-access-token"
 import {
   createGuestInvitationService,
   type GuestInvitationService,
@@ -845,7 +848,7 @@ function fileHarness(
 ) {
   const files: AppFileOptions = {
     ...appFileSettings(configured),
-    passes: createFilePassService({ now: () => NOW }),
+    fileTokens: createFileAccessTokenService({ now: () => NOW }),
     calls: createAppFileCalls(),
     logger: captureLogs().logger,
   }
@@ -903,11 +906,11 @@ describe("guest MCP App files", () => {
   const address = (argument: string) =>
     expect.stringMatching(
       new RegExp(
-        `^/api/v1/agents/${AGENT}/sessions/${REF}/tool-calls/call-1/app/files/${argument}\\?pass=[\\w.-]+$`,
+        `^/api/v1/agents/${AGENT}/sessions/${REF}/tool-calls/call-1/app/files/${argument}\\?token=[\\w.-]+$`,
         "u"
       )
     )
-  const pass: FilePassScope = {
+  const fileScope: FileAccessScope = {
     role: "guest",
     agentId: AGENT,
     sessionId: REF,
@@ -958,11 +961,11 @@ describe("guest MCP App files", () => {
     }
   )
 
-  it("lets a pass alone read what an operator may too, until the invitation or its Session ends", async () => {
+  it("lets a token alone read what an operator may too, until the invitation or its Session ends", async () => {
     const subject = fileHarness({
       guest: { agentFolder: true, allow: ["/srv/guest"] },
     })
-    // An invitation that ends sooner than any pass would.
+    // An invitation that ends sooner than any token would.
     const invite = await scopedToken({ exp: NOW / 1_000 + 60 })
     const ends = new Date(NOW + 60_000).toISOString()
 
@@ -1086,16 +1089,16 @@ describe("guest MCP App files", () => {
     expect(subject.fileResource).toHaveBeenCalledTimes(3)
   })
 
-  it("refuses an operator's pass, even beside a valid invitation", async () => {
+  it("refuses an operator's token, even beside a valid invitation", async () => {
     const subject = fileHarness({ guest: { agentFolder: true } })
     const invite = await token(subject.invitationService)
     await openGuestView(subject, invite)
     const forged = (
-      await subject.files.passes.issue({ ...pass, role: "operator" })
-    ).pass
+      await subject.files.fileTokens.issue({ ...fileScope, role: "operator" })
+    ).token
 
     const response = await subject.app.request(
-      `${guestApp()}/files/path?pass=${forged}`,
+      `${guestApp()}/files/path?token=${forged}`,
       { headers: headers(invite) }
     )
 
@@ -1146,7 +1149,7 @@ describe("guest MCP App files", () => {
     expect(subject.artifact).not.toHaveBeenCalled()
   })
 
-  it("opens the invited Session's published Artifact in the viewer, and a pass alone reads its bytes", async () => {
+  it("opens the invited Session's published Artifact in the viewer, and a token alone reads its bytes", async () => {
     const subject = fileHarness({ guest: { agentFolder: true } })
     const invite = await token(subject.invitationService)
 
@@ -1172,10 +1175,10 @@ describe("guest MCP App files", () => {
     expect(new Uint8Array(await bytes.arrayBuffer())).toEqual(
       Uint8Array.of(9, 8, 7)
     )
-    // A call's pass names the call, so it opens no Artifact file.
-    const callPass = (await subject.files.passes.issue(pass)).pass
+    // A call's token names the call, so it opens no Artifact file.
+    const callToken = (await subject.files.fileTokens.issue(fileScope)).token
     const crossed = await subject.app.request(
-      `${guestArtifact("call-1")}/files/path?pass=${callPass}`
+      `${guestArtifact("call-1")}/files/path?token=${callToken}`
     )
     expect(crossed.status).toBe(401)
     expect(await crossed.text()).toBe("")

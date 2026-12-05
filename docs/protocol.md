@@ -74,8 +74,16 @@ WebSocket at:
   exposed publicly.
 
 Which listener a request reaches, never its path, decides whether it is a
-guest's. The operator listener has no authentication of its own: keep it on
-loopback or a trusted private network.
+guest's. The operator listener's direct port has no authentication of its
+own: keep it on loopback or a trusted private network, or put your own
+reverse proxy in front of it. Every request there is the shared principal
+`operator`, and it never reads `Tailscale-*` headers. A deployment whose
+operator listener is on the tailnet also has a tailnet path, where Tailscale
+Serve vouches for the login: a login with the operator app capability is the
+principal `operator:<login>`, a login without it gets HTTP 403 `forbidden`, and
+a request with no login, or any Funnel request, gets HTTP 401
+`unauthenticated` (`/api/v1/healthz` stays open). The wire is the same on both
+paths ([configuration](configuration.md#tailscale)).
 
 A request to a socket path that is not a WebSocket handshake (RFC 6455 §4.2.1)
 gets HTTP 400. An unknown Agent path gets 404; a catalog that cannot answer gets 503.
@@ -898,8 +906,8 @@ alone, with `content: []`, never with the provider's own notice of the end.
 Only a Stop rides a message so; a turn that ended any other way replays its
 parts alone.
 
-Two refusals end a prompt before anything is stored, so `session/prompt` itself
-answers `-32602` with the refusal's code as the error's `data.code`, for the
+Two rejections end a prompt before anything is stored, so `session/prompt` itself
+answers `-32602` with the rejection's code as the error's `data.code`, for the
 client to word: `HGW_COMMAND_WITH_ATTACHMENTS` ("Slash commands cannot be sent
 with attachments.") for a Hermes command sent with file or image attachments,
 and `HGW_COMMAND_UNSUPPORTED` ("This command is not available here.") for a
@@ -1407,7 +1415,7 @@ tool call's view and `…/artifacts/:artifactId/app` for a published Artifact's:
 | `POST` | `/resources/read`          | Read one of the view server's `ui://` resources, or one of the view's own file addresses through that server              |
 | `POST` | `/ui/update-model-context` | A tool call's view sets what the model reads of it (see [A view's context for the model](#a-views-context-for-the-model)) |
 | `POST` | `/files`                   | Renew the view's file addresses                                                                                           |
-| `GET`  | `/files/:argument?pass=…`  | Read the file an argument names, with the pass its address holds                                                          |
+| `GET`  | `/files/:argument?token=…` | Read the file an argument names, with the token its address holds                                                         |
 
 ### Hosting MCP App views
 
@@ -1477,10 +1485,10 @@ location, which is dropped.
 A declared domain `isMcpAppCspDomain` refuses, or one naming the host and port
 of an `http(s)` framing page or the sandbox, is dropped. A file location is kept
 only on an `http(s)` framing page's origin, as that origin and its path without
-the pass, every
+the token, every
 segment percent-encoded with quotes included, so whitespace, `;`, `,` and
 quotes reach the header only encoded; one ending in `/`, which would name every
-path below it, is dropped. Send locations without their passes when they travel
+path below it, is dropped. Send locations without their tokens when they travel
 in a URL.
 
 As the spec's "Host SHOULD log CSP configurations for security review" asks,
@@ -1500,23 +1508,28 @@ like any other, and the gateway forwards it to the view's own server, which
 reads the file route server to server
 (`src/routes/mcp-apps.ts`, `isOwnFileAddress` in `src/routes/app-files.ts`).
 
+Each file address carries a file access token in its `token` query parameter:
+a short-lived HS256 JWT that opens one tool call's files, or one Artifact's
+bytes, for one listener's role. It ends after 10 minutes, or sooner with the
+login or invitation that earned it (`src/auth/file-access-token.ts`).
+
 - **What is forwarded:** a `uri` that is an absolute `http(s)` URL whose path
   is the view's own file route and one argument, encoded as `open` wrote it:
   `/api/v1/agents/:agentId/sessions/:sessionId/tool-calls/:toolCallId/app/files/:argument`
   for a tool call's view, and `…/artifacts/:artifactId/app/files/path` for a
   published Artifact's, with the request's own Agent, Session and subject.
   Only the path is matched: the origin is whatever the browser used, and the
-  query, pass included, goes on unread. A listener serving no files forwards
+  query, token included, goes on unread. A listener serving no files forwards
   none. Any other `uri` keeps the rule above: one of the view server's `ui://`
   resources is read, and anything else answers 403.
 - **Where it goes:** a plain `resources/read` with the same `uri`, to the
   server that owns the view: the call's own, or the configured viewer for an
   Artifact (`ServerMcpApps.fileResource`). The gateway does not judge the
-  pass, and logs the address's path, never its query. The server reaches the
-  lane the address's origin names, at the internal route it is configured
-  with for that origin, sends the pass, refuses an address without one, and
-  answers the bytes as a `blob`. A pass is bound to its listener's role, so
-  an address aimed at the other lane is refused there.
+  token, and logs the address's path, never its query. The server reaches the
+  listener the address's origin names, at the internal route it is configured
+  with for that origin, sends the token, refuses an address without one, and
+  answers the bytes as a `blob`. A token is bound to its listener's role, so
+  an address aimed at the other listener is refused there.
 - **Turns:** each read holds its whole file, so the operator listener
   forwards at most 4 at once, and the guest listener 2, with 1 per invitation
   (`src/routes/file-reads.ts`). A turn covers the read, its parse and its
@@ -1639,7 +1652,7 @@ keeps its sandbox origin.
   client from 0.12.0 or earlier refuses a view that carries `domain`. Upgrade
   the gateway and its clients together.
 
-### Push registrations
+### Push subscriptions
 
 A device registers through one transport, Web Push or APNs, with the shapes in
 `protocol/push.ts`. Each registration carries the same preferences: `locale`
@@ -1827,7 +1840,7 @@ texts as their arguments, and the app ships the strings:
 - **Failures.** A reason that faults the configuration rather than the device
   (`DeviceTokenNotForTopic`, `TopicDisallowed`, `BadTopic`, `MissingTopic`,
   `InvalidProviderToken`) is logged at `error` as `push.apns.misconfigured`
-  with the reason alone. Any other refusal is logged at `warn` as
+  with the reason alone. Any other rejection is logged at `warn` as
   `push.apns.failed` with its status and Apple's reason, and a transport
   failure with its code alone. The device stays either way, and no line names
   the device token or the provider token.

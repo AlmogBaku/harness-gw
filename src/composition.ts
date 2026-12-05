@@ -10,7 +10,7 @@ import {
   type RuntimeFactory,
 } from "./adapters/create-runtime"
 import { createGatewayApp } from "./app"
-import { createFilePassService } from "./auth/file-pass"
+import { createFileAccessTokenService } from "./auth/file-access-token"
 import { createAppFileCalls } from "./core/app-files"
 import { AttachmentStageRegistry } from "./core/attachment-stages"
 import {
@@ -26,7 +26,6 @@ import {
   type VoiceConfig,
 } from "./config"
 import type { McpServerOverrides } from "./mcp-apps/client"
-import { OPERATOR_PRINCIPAL } from "./core/principal"
 import type { RuntimeInstance, SessionScope } from "./core/runtime"
 import { createSessionRows, type SessionRows } from "./core/session-rows"
 import { createGuestAcpService } from "./guest/acp"
@@ -40,6 +39,8 @@ import { openPushRegistrations } from "./push/registrations"
 import { createPushSender } from "./push/sender"
 import { deriveVapidPublicKey } from "./push/vapid"
 import type { OriginPolicy } from "./origins"
+import { createOperatorPrincipals } from "./tailscale/identity"
+import { tailnetOrigins } from "./tailscale/serve-config"
 import { CredentialValues } from "./redaction"
 import { appFileSettings, type AppFileOptions } from "./routes/app-files"
 import {
@@ -213,8 +214,6 @@ async function createPushDelivery(
           }
         : {}),
     },
-    // One operator owns every Agent on this surface.
-    principalOf: () => OPERATOR_PRINCIPAL,
     agentFacts: createAgentFacts({
       catalog,
       logger: dependencies.logger,
@@ -258,6 +257,9 @@ export async function checkConfiguredSecrets(input: unknown) {
     config.push?.vapid &&
       readers.key(config.push.vapid.privateKeyFile).then(deriveVapidPublicKey),
     config.push?.apns && readers.p256Key(config.push.apns.privateKeyFile),
+    config.tailscale?.authKeyFile === undefined
+      ? undefined
+      : readers.secret(config.tailscale.authKeyFile),
   ])
 }
 
@@ -288,26 +290,34 @@ export async function createConfiguredGateway(
     config.mcpApps,
     readers
   )
-  const [nativeInstance, invitationKeys, voiceProviders] = await Promise.all([
-    (dependencies.runtimeFactory ?? createRuntimeInstance)(
-      config.runtime,
-      config.limits,
-      { logger: dependencies.logger, credentials, mcpServerOverrides }
-    ),
-    config.guest
-      ? Promise.all(
-          config.guest.invitations.keys.map(
-            async ({ id, secretFile }): Promise<GuestInvitationKey> => ({
-              id,
-              secret: await readers.key(secretFile),
-            })
+  const [nativeInstance, invitationKeys, voiceProviders, tailscaleAuthKey] =
+    await Promise.all([
+      (dependencies.runtimeFactory ?? createRuntimeInstance)(
+        config.runtime,
+        config.limits,
+        { logger: dependencies.logger, credentials, mcpServerOverrides }
+      ),
+      config.guest
+        ? Promise.all(
+            config.guest.invitations.keys.map(
+              async ({ id, secretFile }): Promise<GuestInvitationKey> => ({
+                id,
+                secret: await readers.key(secretFile),
+              })
+            )
           )
-        )
-      : Promise.resolve(undefined),
-    config.voice
-      ? createVoiceProviders(config.voice, dependencies.fetch ?? fetch, readers)
-      : Promise.resolve(undefined),
-  ])
+        : Promise.resolve(undefined),
+      config.voice
+        ? createVoiceProviders(
+            config.voice,
+            dependencies.fetch ?? fetch,
+            readers
+          )
+        : Promise.resolve(undefined),
+      config.tailscale?.authKeyFile === undefined
+        ? Promise.resolve(undefined)
+        : readers.secret(config.tailscale.authKeyFile),
+    ])
   // Gateway speech sits in front of the adapter for every listener at once, so the
   // wrapped runtime is the only one any listener or ACP service ever sees.
   const runtimeInstance: RuntimeInstance = voiceProviders
@@ -385,12 +395,13 @@ export async function createConfiguredGateway(
       : {}),
   })
   /**
-   * One set of MCP App file settings, pass key, and looked-up calls per
-   * process, which both listeners share: a pass names the role it admits.
+   * One set of MCP App file settings, file access token key, and looked-up
+   * calls per process, which both listeners share: a token names the role it
+   * admits.
    */
   const files: AppFileOptions = {
     ...appFileSettings(config.mcpApps?.files),
-    passes: createFilePassService(clock),
+    fileTokens: createFileAccessTokenService(clock),
     calls: createAppFileCalls(),
     logger: dependencies.logger,
   }
@@ -439,11 +450,17 @@ export async function createConfiguredGateway(
         readers
       )
     : undefined
+  /**
+   * Which operator each request is: the tailnet endpoint records the operator
+   * it identified, and every other request is the shared operator.
+   */
+  const operatorPrincipals = createOperatorPrincipals()
   const acpService = createOperatorAcpService({
     runtimeInstance,
     attachmentStages,
     channels,
     catalog,
+    principalOf: operatorPrincipals.principalOf,
     logger: dependencies.logger,
     ...(push ? { presence: push.presence } : {}),
     ...clock,
@@ -452,6 +469,7 @@ export async function createConfiguredGateway(
     runtimeInstance,
     attachmentStages,
     files,
+    principalOf: operatorPrincipals.principalOf,
     ...(push
       ? {
           push: {
@@ -504,11 +522,17 @@ export async function createConfiguredGateway(
     ...(dependencies.clock === undefined ? {} : { clock: dependencies.clock }),
   })
 
+  /**
+   * Each listener's origins: the configured ones, and once the node runs, its
+   * tailnet origin where the listener is on the tailnet. The policy reads the
+   * list on every request, so an origin added later holds from then on.
+   */
+  const operatorOrigins = [...listenerOrigins(config)]
+  const guestOrigins = config.guest ? [...listenerOrigins(config.guest)] : []
+  const { tailscale } = config
   return {
     app,
-    origins: {
-      allowedOrigins: listenerOrigins(config),
-    } satisfies OriginPolicy,
+    origins: { allowedOrigins: operatorOrigins } satisfies OriginPolicy,
     config,
     runtimeInstance,
     acpService,
@@ -517,11 +541,33 @@ export async function createConfiguredGateway(
       guest && config.guest
         ? {
             ...guest,
-            origins: {
-              allowedOrigins: listenerOrigins(config.guest),
-            } satisfies OriginPolicy,
+            origins: { allowedOrigins: guestOrigins } satisfies OriginPolicy,
           }
         : undefined,
     ...(push ? { push } : {}),
+    ...(tailscale
+      ? {
+          tailnet: {
+            config: tailscale,
+            ...(tailscaleAuthKey === undefined
+              ? {}
+              : { authKey: tailscaleAuthKey }),
+            /** The operator tailnet endpoint's identity check. */
+            identify: operatorPrincipals.identifyTailnet(
+              tailscale.operatorCapability
+            ),
+            /** Adds the node's tailnet origins, once it runs under `dnsName`. */
+            addOrigins(dnsName: string) {
+              const added = tailnetOrigins(tailscale, dnsName)
+              for (const [origins, more] of [
+                [operatorOrigins, added.operator],
+                [guestOrigins, added.guest],
+              ] as const)
+                for (const origin of more)
+                  if (!origins.includes(origin)) origins.push(origin)
+            },
+          },
+        }
+      : {}),
   }
 }

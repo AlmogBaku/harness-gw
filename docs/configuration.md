@@ -52,6 +52,7 @@ files named by the config; `serve` reads those at start.
 | `limits`          | [Limits](#limits)     | see below                     | Concurrency and queue limits.                                                                                                  |
 | `guest`           | [Guest](#guest)       | absent                        | Optional separate guest listener.                                                                                              |
 | `push`            | [Push](#push)         | absent                        | Optional push delivery, through Web Push, APNs, or both.                                                                       |
+| `tailscale`       | [Tailscale](#tailscale) | absent                      | Optional embedded Tailscale node that gives a listener a tailnet path.                                                         |
 | `voice`           | [Voice](#voice)       | absent                        | Optional transcription and speech synthesis.                                                                                   |
 | `mcpApps`         | [McpApps](#mcpapps)   | absent                        | Optional MCP App file rules and fallback server config.                                                                        |
 | `log`             | `{ level }`           | `{ level: "info" }`           | Log level: `debug`, `info`, `warn`, or `error`.                                                                                |
@@ -113,6 +114,10 @@ All fields have defaults and can be overridden with `HARNESS_GW_*` variables.
 | `subscriberEvents`      | `512`     | 1–16384       | Maximum events buffered per connection subscriber.                                         |
 | `subscriberBytes`       | `2097152` | 1024–67108864 | Maximum bytes buffered per connection subscriber (2 MiB default).                          |
 
+`operatorEventPeers` applies to each operator path on its own: with the
+operator on the tailnet, the direct port and the tailnet endpoint each admit up
+to that many connections.
+
 ### Guest
 
 The guest block opens a second listener for invited conversations. It must use
@@ -159,6 +164,68 @@ receives it as sent, including the Agent's name, the Session's title and the
 request preview a device registered in the last 30 days is told. Configuring
 `apns` is the operator's choice to let Apple read them.
 
+### Tailscale
+
+Optional. The gateway runs an embedded Tailscale node (libtailscale, which the
+image ships) and, for each listener whose mode is `serve` or `funnel`, adds a
+tailnet path beside the listener's direct path. See
+[docs/tailscale.md](tailscale.md) for what the tailnet needs.
+
+```yaml
+tailscale:
+  hostname: aos
+  stateDir: /var/lib/harness-gw/tailscale
+  authKeyFile: /run/secrets/tailscale-auth-key
+  operatorCapability: example.com/cap/aos-operator
+  operator: { mode: serve, web: http://web:4200 } # mode: off | serve | funnel
+  guest: { mode: off, web: http://web:4201 }
+```
+
+| Field                | Type   | Description                                                                                                                                                       |
+| -------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hostname`           | string | The node's name on the tailnet, one DNS label: the node is `<hostname>.<tailnet>.ts.net`.                                                                         |
+| `stateDir`           | path   | Absolute path where the node keeps its keys and state. Keep it across restarts, or the node signs in again as a new machine.                                    |
+| `authKeyFile`        | path   | Optional. Absolute path to a Tailscale auth key, read once, used for the node's first sign-in. Without one the gateway logs a sign-in URL (`tailscale.sign_in_required`). |
+| `operatorCapability` | string | The app capability a tailnet login needs to be an operator, a grant's `domain/path` name, such as `example.com/cap/aos-operator`.                                 |
+| `operator.mode`      | enum   | `off` (default), `serve` (the tailnet), or `funnel` (the tailnet and the public internet).                                                                        |
+| `operator.web`       | URL    | The web app Serve sends every path outside `/api/v1/` to, and the MCP App sandbox's upstream. Required when any listener is on the tailnet.                       |
+| `guest.mode`         | enum   | As `operator.mode`; needs the `guest` block.                                                                                                                      |
+| `guest.web`          | URL    | The guest web app. Required when `guest.mode` is not `off`.                                                                                                       |
+
+What the node serves, on `<hostname>.<tailnet>.ts.net`:
+
+| Port    | Served when                    | `/api/v1/`                                     | Everything else  |
+| ------- | ------------------------------ | ---------------------------------------------- | ---------------- |
+| `443`   | `operator.mode` is not `off`   | the operator tailnet endpoint                  | `operator.web`   |
+| `10000` | `guest.mode` is not `off`      | the guest listener's own port                  | `guest.web`      |
+| `8443`  | any listener is on the tailnet | —                                              | `operator.web` (the MCP App sandbox) |
+
+Funnel opens a port only for a listener in `funnel` mode, and the sandbox port
+when any listener is. The serve configuration is set again on every start.
+
+**Identity on the operator listener.** Serve sends operator API requests to an
+internal endpoint on `127.0.0.1`, on a port the OS assigns, which only the
+embedded node can reach. There, and nowhere else, the gateway trusts the
+Tailscale identity headers (the trusted proxy check is that loopback bind): a
+login with `operatorCapability` is the principal `operator:<login>`; a login
+without it is refused 403 `forbidden` (authorization); a request with no login,
+which includes every Funnel request, is refused 401 `unauthenticated`
+(authentication). `/api/v1/healthz` stays open. The listener's direct port
+(`listen`) never reads `Tailscale-*` headers: whoever reaches it is the shared
+`operator`, as before. The guest listener never reads them either; guests use
+invitations on both paths.
+
+**Origins.** A listener on the tailnet adds its tailnet origin
+(`https://<hostname>.<tailnet>.ts.net`, or `…:10000` for guests) to its own
+origin policy, beside `allowedOrigins`, once the node runs. The sandbox origin
+is never added.
+
+**Push.** All operators share one workspace, so every Session event is for
+each principal that holds push devices, the shared `operator` and each
+`operator:<login>`, and each is told only through its own devices. Presence
+mutes only that principal's devices. Devices registered as the shared
+`operator` stay on it: each tailnet operator registers their own again.
+
 ### Voice
 
 At least one of `transcription` or `speech` must be present.
@@ -199,7 +266,7 @@ Inherits shared fields. Additional fields:
 | Field                             | Type      | Description                                                                                                                                                                                                           |
 | --------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `fallback.servers`                | map       | Per-server overrides for the gateway's own MCP client (used when the runtime has no native MCP Apps API). Keys are server names as the runtime reports them.                                                          |
-| `fallback.servers.<name>.url`     | HTTP URL  | Override the URL the gateway connects to for this server (e.g. a Compose service name). Kept as its WHATWG serialization with no trailing slash, the form a view's stable origin key hashes.                          |
+| `fallback.servers.<name>.url`     | HTTP URL  | Override the URL the gateway connects to for this server (e.g. an address the gateway reaches when it does not share the runtime's loopback). Kept as its WHATWG serialization with no trailing slash, the form a view's stable origin key hashes.                          |
 | `fallback.servers.<name>.headers` | map       | Per-header secret files. Each key is an HTTP header name; each value is `{ file: "/absolute/path" }`. The file's whole content becomes the header value. `url` must be HTTPS or loopback when headers are configured. |
 | `files.servers`                   | string[]  | MCP servers whose tool calls may serve files to App views. Max 64.                                                                                                                                                    |
 | `files.operator`                  | FolderSet | File access rules for operator connections.                                                                                                                                                                           |
@@ -218,8 +285,9 @@ Each `FolderSet` (`files.operator` and `files.guest`) accepts:
 ## Environment variable overrides
 
 Every scalar field in the schema has a `HARNESS_GW_*` counterpart. Overrides
-are applied after the file is merged, so the environment wins. Arrays and the
-whole `mcpApps` block are file-only. `HARNESS_GW_CONFIG_FILE` names the file
+are applied after the file is merged, so the environment wins. Arrays, the
+whole `mcpApps` block, and the `tailscale` block's `hostname`,
+`operatorCapability` and listener modes are file-only. `HARNESS_GW_CONFIG_FILE` names the file
 itself (not listed below).
 
 A `guest.*` variable applies only when the file already has a `guest` block; a
@@ -262,6 +330,8 @@ kind does not match.
 | `HARNESS_GW_PUSH_APNS_KEY_ID`                     | `push.apns.keyId`                    | string                         |
 | `HARNESS_GW_PUSH_APNS_TEAM_ID`                    | `push.apns.teamId`                   | string                         |
 | `HARNESS_GW_PUSH_APNS_TOPIC`                      | `push.apns.topic`                    | string                         |
+| `HARNESS_GW_TAILSCALE_STATE_DIR`                  | `tailscale.stateDir`                 | string                         |
+| `HARNESS_GW_TAILSCALE_AUTH_KEY_FILE`              | `tailscale.authKeyFile`              | string                         |
 | `HARNESS_GW_VOICE_TRANSCRIPTION_PROVIDER`         | `voice.transcription.provider`       | string                         |
 | `HARNESS_GW_VOICE_TRANSCRIPTION_BASE_URL`         | `voice.transcription.baseUrl`        | string                         |
 | `HARNESS_GW_VOICE_TRANSCRIPTION_API_KEY_FILE`     | `voice.transcription.apiKeyFile`     | string                         |
