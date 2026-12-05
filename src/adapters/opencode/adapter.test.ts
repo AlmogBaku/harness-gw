@@ -507,26 +507,56 @@ describe("OpenCode server adapter", () => {
     })
   })
 
-  it("refuses every Agent update as unsupported and marks no Agent avatarEditable", async () => {
+  it("refuses every Agent update but a lone position, description or archive, and offers no display name", async () => {
     const native = client()
+    const setAgentPosition = vi.fn(async () => {})
+    native.catalog.configureAgent = setAgentPosition
+    native.catalog.config = async () => ({ agent: {} })
     const adapter = new OpenCodeServerAdapter({
       client: native,
       turns: turnEngine,
     })
 
     const catalog = await adapter.listAgents()
-    expect(catalog.agents.map((agent) => agent.avatarEditable)).toEqual([false])
+    expect(catalog.agents[0]).toMatchObject({
+      avatarEditable: false,
+      descriptionEditable: true,
+      displayNameEditable: false,
+      archiveEditable: true,
+    })
     const revision = catalog.agents[0]!.revision
     for (const patch of [
       { avatar: "ring/blue" },
       { avatar: null },
       { visibility: "hidden" as const },
       { muted: true },
+      { position: 0, avatar: "ring/blue" },
+      { position: 0, visibility: "visible" as const },
+      { position: 0, description: "x" },
+      { displayName: "Research" },
+      { archived: true, description: "x" },
     ])
       await expect(
         adapter.updateAgent("research", patch, revision)
       ).rejects.toMatchObject({ name: "ServerAgentUpdateUnsupportedError" })
     expect(native.sessions.update).not.toHaveBeenCalled()
+    expect(setAgentPosition).not.toHaveBeenCalled()
+
+    // A lone position reaches the native write.
+    await adapter
+      .updateAgent("research", { position: 0 }, revision)
+      .catch(() => undefined)
+    await adapter
+      .updateAgent("research", { description: "Finds sources" }, revision)
+      .catch(() => undefined)
+    await adapter
+      .updateAgent("research", { archived: true }, revision)
+      .catch(() => undefined)
+    expect(setAgentPosition.mock.calls).toEqual([
+      ["research", { position: 0 }],
+      ["research", { description: "Finds sources" }],
+      ["research", { disable: true }],
+    ])
   })
 
   it("reports every Session lifecycle operation as temporarily unavailable when the catalog cannot be read", async () => {

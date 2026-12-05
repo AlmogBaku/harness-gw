@@ -1396,7 +1396,7 @@ describe("server-side Hermes history projection", () => {
   // Hermes types the boundary it closes a reply-less turn with, and names the
   // error of one that failed; a turn stopped or lost before any reply gets the
   // same row with no error, which reads as stopped. A setup's own boundary is
-  // the guest lane's.
+  // the guest listener's.
   const PARTIAL_NOTICE =
     "This turn did not complete. Some actions may already have run; verify their effects before resending."
   const boundary = (display_metadata?: unknown) => ({
@@ -1535,7 +1535,7 @@ describe("server-side Hermes history projection", () => {
       3,
     ],
     [
-      "a setup Hermes closed with a failed-turn row: the guest lane's, never a failed turn here",
+      "a setup Hermes closed with a failed-turn row: the guest listener's, never a failed turn here",
       [
         { id: 1, role: "user", content: envelope, display_kind: "hidden" },
         {

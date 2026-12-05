@@ -570,6 +570,8 @@ const EVERY_OVERRIDE: Record<string, string> = {
   PUSH_APNS_KEY_ID: "KEY0000001",
   PUSH_APNS_TEAM_ID: "TEAM000001",
   PUSH_APNS_TOPIC: "com.example.app",
+  TAILSCALE_STATE_DIR: "/var/lib/harness-gw/tailscale",
+  TAILSCALE_AUTH_KEY_FILE: "/run/secrets/tailscale-auth-key",
   VOICE_TRANSCRIPTION_PROVIDER: "openai-compatible",
   VOICE_TRANSCRIPTION_BASE_URL: "https://voice.example.test",
   VOICE_TRANSCRIPTION_API_KEY_FILE: "/run/secrets/voice-key",
@@ -738,6 +740,34 @@ runtime:
     ).toContain("push.apns.privateKeyFile")
   })
 
+  it("fills the tailscale block's two paths from the environment", async () => {
+    await expect(
+      loadGatewayConfig({
+        flag: CONFIG_PATH,
+        getenv: env({
+          HARNESS_GW_TAILSCALE_STATE_DIR: "/var/lib/harness-gw/tailscale",
+          HARNESS_GW_TAILSCALE_AUTH_KEY_FILE: "/run/secrets/tailscale-auth-key",
+        }),
+        ...access({
+          [CONFIG_PATH]: {
+            source: `${MINIMAL_YAML}tailscale:
+  hostname: aos
+  stateDir: /var/lib/file/tailscale
+  operatorCapability: example.com/cap/aos-operator
+  operator: { mode: serve, web: "http://web:4200" }
+`,
+          },
+        }),
+      })
+    ).resolves.toMatchObject({
+      tailscale: {
+        stateDir: "/var/lib/harness-gw/tailscale",
+        authKeyFile: "/run/secrets/tailscale-auth-key",
+        operator: { mode: "serve" },
+      },
+    })
+  })
+
   it("creates a voice direction from the environment alone", async () => {
     await expect(
       loadGatewayConfig({
@@ -818,6 +848,10 @@ runtime:
   })
 
   it("keeps one override row for every scalar leaf, and no row without one", () => {
+    // The node's name, the operator capability and each listener's tailnet
+    // path stay in the file; only the node's two paths are deployment's.
+    const TAILSCALE_FILE_ONLY =
+      /^tailscale\.(?:hostname|operatorCapability|operator\.|guest\.)/u
     const runtimes: Record<string, Record<string, unknown>> = {
       hermes: {
         id: "hermes-main",
@@ -876,6 +910,14 @@ runtime:
           topic: "com.example.app",
         },
       },
+      tailscale: {
+        hostname: "aos",
+        stateDir: "/var/lib/harness-gw/tailscale",
+        authKeyFile: "/run/secrets/tailscale-auth-key",
+        operatorCapability: "example.com/cap/aos-operator",
+        operator: { mode: "serve", web: "http://web:4200" },
+        guest: { mode: "funnel", web: "http://web:4201" },
+      },
       voice: {
         transcription: {
           provider: "openai-compatible",
@@ -921,7 +963,8 @@ runtime:
       for (const leaf of leaves(parseGatewayConfig(populated(runtime)))) {
         if (leaf.array) continue
         reachable.add(leaf.path)
-        if (leaf.path === "version") continue
+        if (leaf.path === "version" || TAILSCALE_FILE_ONLY.test(leaf.path))
+          continue
         expect(rows.has(leaf.path), `${leaf.path} has no override row`).toBe(
           true
         )

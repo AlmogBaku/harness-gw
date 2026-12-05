@@ -60,7 +60,7 @@ function apns(digit: number): ApnsRegistration {
   }
 }
 
-describe("push registration file", () => {
+describe("push subscription file", () => {
   it("keeps one device per endpoint or token across a reopen", async () => {
     const directory = await stateDir()
     const registrations = await openPushRegistrations({

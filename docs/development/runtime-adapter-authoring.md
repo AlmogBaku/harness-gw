@@ -182,13 +182,13 @@ These operations have different authority and retry semantics:
 | ------------------------ | ------------------------ | ---------------------------------------------------------------------------------- |
 | Send while idle          | Coordinator and adapter  | Admit one new native user turn.                                                    |
 | Browser follow-up queue  | Assistant UI             | Retain FIFO user intent until the Session can accept it.                           |
-| Active-turn steering     | Coordinator control lane | Correct the current native execution without starting another turn.                |
+| Active-turn steering     | Coordinator control path | Correct the current native execution without starting another turn.                |
 | Provider-queued steering | Native runtime           | The steering request was accepted for later application; do not send another copy. |
 | Native command           | Adapter                  | Execute a catalog-recognized provider operation with its native result semantics.  |
 
 Steering requires an exact active `turnId`, a unique request ID, text-only
 input, and the controller's authorization. Stop and steering serialize through
-the same control lane. Steering is unavailable while idle, stopping,
+the same control path. Steering is unavailable while idle, stopping,
 uncertain, or waiting for input.
 
 Discover commands from the native catalog. A leading slash alone does not make
@@ -459,21 +459,34 @@ reach other browsers.
 
 ### Agent updates: `updateAgent(agentId, patch, observedRevision)`
 
-`updateAgent` replaces `updateAgentVisibility`. It writes `patch.visibility`
-and/or `patch.avatar` in one native write, refusing a stale `observedRevision`.
-`patch.avatar` is a token string or `null` to clear.
+`updateAgent` replaces `updateAgentVisibility`. It writes `patch.visibility`,
+`patch.avatar`, `patch.muted`, and/or `patch.position` in one native write,
+refusing a stale `observedRevision`. `patch.avatar` is a token string or `null`
+to clear; `patch.position` is a non-negative integer, the Agent's place in the
+operator's order, stored in the runtime's native per-Agent slot beside
+visibility and reported back as `position` on the entry and its summary. The
+gateway sorts the catalog by it; an adapter lists Agents in native order.
 
 Rules for every adapter:
 
 - **Filter before parsing.** A stored value that does not match
   `AgentAvatarSchema` (`/^[a-z0-9-]{1,32}\/[a-z0-9-]{1,32}$/`) reads as no
-  icon, not as a bad row.
+  icon, not as a bad row, and a stored position that is not a non-negative
+  integer reads as none.
 - **Throw `ServerAgentUpdateUnsupportedError`** for any field the runtime cannot
   store. Reject the whole patch; nothing is half-applied.
-- **Enforce `avatarEditable` and `muteEditable` in the adapter.** The browser
+- **Enforce `avatarEditable`, `muteEditable`, `positionEditable`,
+  `descriptionEditable`, `displayNameEditable`, and `archiveEditable` in the
+  adapter.** Archive only through the runtime's own archive, keep an archived
+  Agent listed with `archived: true` and `selectable: false`, and never delete
+  it or touch its Sessions. Write a
+  description or display name only to the runtime's native field, and refuse
+  a display name where the runtime has none apart from the Agent id; never
+  rename the id. The browser
   flags are informational only; the adapter must refuse a write for any Agent
-  that is not writable, and refuse a `muted` field outright where the runtime
-  has no native store for it, rather than dropping it beside an avatar write.
+  that is not writable, and refuse a `muted` or `position` field outright where
+  the runtime has no native store for it, rather than dropping it beside an
+  avatar write.
 - **Take expected revisions from a fresh read.** Read the Agent's current state
   at the start of `updateAgent`; do not cache revision values from `listAgents`.
 - **Report `createdAt`** in `AosSessionInfoMeta` where the native Session has a

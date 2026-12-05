@@ -29,8 +29,13 @@ guest   ── invite link ──────► guest listener ─────�
   and versioned `hgw` extension (`_hgw/*` methods, `_meta.hgw` payloads) for
   what ACP has no word for yet: Agent catalogs, steering, rewind, read state,
   activity and history pages.
-- **Operator and guest lanes.** A second listener serves restricted guests who
-  arrive with a signed, expiring invitation scoped to one Agent.
+- **Operator and guest listeners.** A second listener serves restricted guests
+  who arrive with a signed, expiring invitation scoped to one Agent.
+- **Tailscale, optional.** An embedded Tailscale node gives a listener a
+  tailnet path through Serve or Funnel beside its direct port; on the
+  operator listener each tailnet login (or, when one is configured, each login
+  granted the operator app capability) is its own principal,
+  `operator:<login>`.
 - **Approvals and questions** from the harness reach the client as ACP
   permission requests and elicitations, and answer back the same way.
 - **MCP Apps.** Tool results that carry a `ui://` view are served to the client
@@ -147,6 +152,7 @@ with `bun run gateway`.
 | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | [docs/protocol.md](docs/protocol.md)                                                           | The wire: ACP methods, the `hgw` extension, close codes, the version rule and every HTTP route |
 | [docs/configuration.md](docs/configuration.md)                                                 | Every configuration field and `HARNESS_GW_*` override                                          |
+| [docs/tailscale.md](docs/tailscale.md)                                                         | Putting a listener on the tailnet: tag, operator grant, HTTPS and Funnel                       |
 | [docs/runtimes/hermes.md](docs/runtimes/hermes.md)                                             | Running against Hermes, the primary harness                                                    |
 | [docs/runtimes/openclaw.md](docs/runtimes/openclaw.md)                                         | Running against OpenClaw                                                                       |
 | [docs/runtimes/opencode.md](docs/runtimes/opencode.md)                                         | Running against OpenCode                                                                       |
@@ -169,7 +175,7 @@ bun run build       # the SDK's dist/
 
 | Path         | Holds                                                                                                                      |
 | ------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| `src/`       | The gateway: listeners, routes, auth, guest lane, MCP Apps, push, voice, and one adapter per harness under `src/adapters/` |
+| `src/`       | The gateway: listeners, routes, auth, guest listener, MCP Apps, Tailscale, push, voice, and one adapter per harness under `src/adapters/` |
 | `client/`    | The browser SDK                                                                                                            |
 | `protocol/`  | The wire schemas and constants                                                                                             |
 | `lifecycle/` | Clock, deadline, retry and logging primitives the gateway and the SDK share                                                |

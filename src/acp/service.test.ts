@@ -88,7 +88,7 @@ function service() {
     contexts,
     acp: createAcpService({
       role: "operator",
-      principalId: OPERATOR_PRINCIPAL,
+      principalOf: () => OPERATOR_PRINCIPAL,
       agent(context) {
         contexts.push(context)
         return testAgent(context)
@@ -148,7 +148,7 @@ describe("ACP WebSocket service", () => {
     const logs = captureLogs()
     const acp = createAcpService({
       role: "operator",
-      principalId: OPERATOR_PRINCIPAL,
+      principalOf: () => OPERATOR_PRINCIPAL,
       agent: testAgent,
       connection: connectionContext,
       agentAddress: {
@@ -270,7 +270,7 @@ describe("ACP WebSocket service", () => {
     const logs = captureLogs()
     const acp = createAcpService({
       role: "operator",
-      principalId: OPERATOR_PRINCIPAL,
+      principalOf: () => OPERATOR_PRINCIPAL,
       agent: testAgent,
       connection: (connectionId, principalId) => ({
         ...connectionContext(connectionId, principalId),
@@ -331,7 +331,7 @@ describe("ACP WebSocket service", () => {
     const contexts: AcpConnectionContext[] = []
     const acp = createAcpService({
       role: "guest",
-      principalId: "invite-42",
+      principalOf: () => "invite-42",
       agent(context) {
         contexts.push(context)
         return testAgent(context)

@@ -65,7 +65,12 @@ function researcherScope(id: string): SessionScope {
 function profile(
   hidden = false,
   revision: number | null = 7,
-  aos: { avatar?: unknown; muted?: unknown; revision?: number } = {}
+  aos: {
+    avatar?: unknown
+    muted?: unknown
+    position?: unknown
+    revision?: number
+  } = {}
 ) {
   return {
     name: "researcher",
@@ -81,6 +86,7 @@ function profile(
         role: "agent",
         ...(aos.avatar === undefined ? {} : { avatar: aos.avatar }),
         ...(aos.muted === undefined ? {} : { muted: aos.muted }),
+        ...(aos.position === undefined ? {} : { position: aos.position }),
       },
       "hermes-bots": { hidden, nativeOnly: "canary-bots" },
       "other-client": { note: "canary-other-namespace" },
@@ -3595,7 +3601,7 @@ describe("Hermes server adapter", () => {
       expect(request).not.toHaveBeenCalled()
     })
 
-    // A setup's own plan is the setup's: the guest lane forwards the plan.
+    // A setup's own plan is the setup's: the guest listener forwards the plan.
     it.each([
       ["an invited Session's setup", "aos-invite:guest_ref", false],
       ["any other Session's", "Owned", true],
@@ -3694,6 +3700,10 @@ describe("Hermes server adapter", () => {
           editable: true,
           avatarEditable: true,
           muteEditable: true,
+          positionEditable: true,
+          descriptionEditable: true,
+          displayNameEditable: true,
+          archiveEditable: false,
           revision: "hermes-bots:7,aos:0",
         },
       ],
@@ -3888,6 +3898,20 @@ describe("Hermes server adapter", () => {
     }
   })
 
+  it("reads a stored position that is not a non-negative integer as none", async () => {
+    for (const position of [-1, 2.5, "3", null]) {
+      const adapter = new HermesServerAdapter({
+        request: vi.fn(async () => ({
+          profiles: [profile(false, 7, { position, revision: 3 })],
+        })),
+      })
+
+      const [agent] = (await adapter.listAgents()).agents
+      expect(agent).not.toHaveProperty("position")
+      expect(agent?.summary).not.toHaveProperty("position")
+    }
+  })
+
   it("refuses an update when the aos revision moved on", async () => {
     const request = vi.fn(async () => ({
       profiles: [profile(false, 7, { revision: 3 })],
@@ -3977,7 +4001,13 @@ describe("Hermes server adapter", () => {
     expect(updated.agent.summary).toMatchObject({ avatar: "dome/sage" })
   })
 
-  it.each<[string, { avatar?: string; muted?: boolean }, AgentUpdatePatch]>([
+  it.each<
+    [
+      string,
+      { avatar?: string; muted?: boolean; position?: number },
+      AgentUpdatePatch,
+    ]
+  >([
     [
       "mutes, keeping the role and avatar",
       { avatar: "ring/blue" },
@@ -3993,10 +4023,17 @@ describe("Hermes server adapter", () => {
       { avatar: "ring/blue", muted: true },
       { muted: false },
     ],
+    [
+      "moves the Agent, keeping its avatar and mute",
+      { avatar: "ring/blue", muted: true, position: 4 },
+      { position: 0 },
+    ],
   ])("%s", async (_case, stored, patch) => {
+    const position = patch.position ?? stored.position
     const written = {
       avatar: patch.avatar ?? stored.avatar,
-      ...(patch.muted ? { muted: true } : {}),
+      ...((patch.muted ?? stored.muted) ? { muted: true } : {}),
+      ...(position === undefined ? {} : { position }),
     }
     const request = vi
       .fn()
@@ -4030,9 +4067,15 @@ describe("Hermes server adapter", () => {
       ],
     ])
     expect(updated.agent.summary.muted).toBe(written.muted)
+    expect(updated.agent.position).toBe(written.position)
+    expect(updated.agent.summary.position).toBe(written.position)
   })
 
-  it.each<AgentUpdatePatch>([{ avatar: "dome/sage" }, { muted: true }])(
+  it.each<AgentUpdatePatch>([
+    { avatar: "dome/sage" },
+    { muted: true },
+    { position: 2 },
+  ])(
     "rejects a write the confirming reread does not show: %o",
     async (patch) => {
       const request = vi
@@ -4052,6 +4095,162 @@ describe("Hermes server adapter", () => {
     }
   )
 
+  it("writes the profile's own description alone and confirms it", async () => {
+    const described = (description: string) => ({
+      ...profile(false, 7, { revision: 3 }),
+      description,
+    })
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ profiles: [described("Old")] })
+      .mockResolvedValueOnce({ applied: { description: true } })
+      .mockResolvedValueOnce({ profiles: [described("Finds sources")] })
+    const adapter = new HermesServerAdapter({ request })
+
+    const updated = await adapter.updateAgent(
+      "researcher",
+      { description: "Finds sources" },
+      "hermes-bots:7,aos:3"
+    )
+
+    expect(request.mock.calls[1]).toEqual([
+      "profiles.configure",
+      { name: "researcher", description: "Finds sources" },
+    ])
+    expect(updated.agent.summary.description).toBe("Finds sources")
+
+    // Not applied, or not shown by the reread: not confirmed.
+    request
+      .mockResolvedValueOnce({ profiles: [described("Old")] })
+      .mockResolvedValueOnce({ applied: { description: false } })
+    await expect(
+      adapter.updateAgent(
+        "researcher",
+        { description: "Finds sources" },
+        "hermes-bots:7,aos:3"
+      )
+    ).rejects.toBeInstanceOf(HermesUnavailableError)
+    request
+      .mockResolvedValueOnce({ profiles: [described("Old")] })
+      .mockResolvedValueOnce({ applied: { description: true } })
+      .mockResolvedValueOnce({ profiles: [described("Old")] })
+    await expect(
+      adapter.updateAgent(
+        "researcher",
+        { description: "Finds sources" },
+        "hermes-bots:7,aos:3"
+      )
+    ).rejects.toBeInstanceOf(HermesUnavailableError)
+
+    request.mockClear()
+    for (const patch of [
+      // Hermes keeps no archive for a profile.
+      { archived: true },
+      { archived: false },
+      { description: "x", muted: true },
+      { description: "x", position: 1 },
+    ])
+      await expect(
+        adapter.updateAgent("researcher", patch, "hermes-bots:7,aos:3")
+      ).rejects.toBeInstanceOf(ServerAgentUpdateUnsupportedError)
+    expect(request).not.toHaveBeenCalled()
+    request.mockResolvedValueOnce({ profiles: [described("Old")] })
+    await expect(
+      adapter.updateAgent(
+        "researcher",
+        { description: "x" },
+        "hermes-bots:7,aos:2"
+      )
+    ).rejects.toBeInstanceOf(HermesRevisionConflictError)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it("names the Agent by its Bot Mode title and writes it as the desktop does", async () => {
+    const titled = (title: unknown, revision = 7) => {
+      const row = profile(false, revision, { revision: 3 })
+      return {
+        ...row,
+        ui_meta: {
+          ...row.ui_meta,
+          "hermes-bots": { hidden: false, nativeOnly: "canary-bots", title },
+        },
+      }
+    }
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ profiles: [titled("Old title")] })
+      .mockResolvedValueOnce({ applied: { ui_meta: true } })
+      .mockResolvedValueOnce({ profiles: [titled("Scout", 8)] })
+    const adapter = new HermesServerAdapter({ request })
+
+    const updated = await adapter.updateAgent(
+      "researcher",
+      { displayName: "  Scout " },
+      "hermes-bots:7,aos:3"
+    )
+
+    expect(request.mock.calls[1]).toEqual([
+      "profiles.configure",
+      {
+        name: "researcher",
+        ui_meta: {
+          "hermes-bots": {
+            hidden: false,
+            nativeOnly: "canary-bots",
+            title: "Scout",
+          },
+        },
+        ui_meta_expected_revisions: { "hermes-bots": 7 },
+      },
+    ])
+    expect(updated.agent).toMatchObject({
+      summary: { id: "researcher", name: "Scout" },
+      revision: "hermes-bots:8,aos:3",
+    })
+
+    // A title that is not one usable line falls back to `display_name`.
+    for (const title of [" ", 42, "x".repeat(257)]) {
+      request.mockResolvedValueOnce({ profiles: [titled(title)] })
+      expect((await adapter.listAgents()).agents[0]?.summary.name).toBe(
+        "Researcher"
+      )
+    }
+
+    // An accepted write the reread does not show is not confirmed.
+    request
+      .mockResolvedValueOnce({ profiles: [titled("Old title")] })
+      .mockResolvedValueOnce({ applied: { ui_meta: true } })
+      .mockResolvedValueOnce({ profiles: [titled("Old title", 8)] })
+    await expect(
+      adapter.updateAgent(
+        "researcher",
+        { displayName: "Scout" },
+        "hermes-bots:7,aos:3"
+      )
+    ).rejects.toBeInstanceOf(HermesUnavailableError)
+
+    request.mockClear()
+    for (const patch of [
+      { displayName: "Scout", description: "x" },
+      { displayName: "Scout", visibility: "hidden" as const },
+      { displayName: "  " },
+      { displayName: "Two\nlines" },
+    ])
+      await expect(
+        adapter.updateAgent("researcher", patch, "hermes-bots:7,aos:3")
+      ).rejects.toBeInstanceOf(ServerAgentUpdateUnsupportedError)
+    expect(request).not.toHaveBeenCalled()
+    request.mockResolvedValueOnce({ profiles: [titled("Old title")] })
+    await expect(
+      adapter.updateAgent(
+        "researcher",
+        { displayName: "Scout" },
+        "hermes-bots:6,aos:3"
+      )
+    ).rejects.toBeInstanceOf(HermesRevisionConflictError)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
   it("sends no native request for a malformed avatar reaching the adapter directly", async () => {
     const request = vi.fn(async () => ({ profiles: [profile(false, 7)] }))
     const adapter = new HermesServerAdapter({ request })
@@ -4061,6 +4260,14 @@ describe("Hermes server adapter", () => {
         adapter.updateAgent(
           "researcher",
           { avatar } as unknown as AgentUpdatePatch,
+          "hermes-bots:7,aos:0"
+        )
+      ).rejects.toBeInstanceOf(ServerAgentUpdateUnsupportedError)
+    for (const position of [-1, 1.5, "3"])
+      await expect(
+        adapter.updateAgent(
+          "researcher",
+          { position } as unknown as AgentUpdatePatch,
           "hermes-bots:7,aos:0"
         )
       ).rejects.toBeInstanceOf(ServerAgentUpdateUnsupportedError)

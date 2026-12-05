@@ -529,16 +529,16 @@ describe("MCP Apps fallback host", () => {
 })
 
 describe("a view's read of its own file address", () => {
-  const PASS = "pass-s3cret"
+  const TOKEN = "token-s3cret"
   /** One of the Session's file addresses, as a view sends it. */
   const address = (subject: string) =>
-    `https://sandbox.test/api/v1/agents/agent-1/sessions/session-1/${subject}/app/files/path?pass=${PASS}`
+    `https://sandbox.test/api/v1/agents/agent-1/sessions/session-1/${subject}/app/files/path?token=${TOKEN}`
   const CALL_FILE = address("tool-calls/call-forecast")
   const ARTIFACT_FILE = address("artifacts/artifact-1")
   const forecastFile = (apps: ReturnType<typeof fallback>["apps"]) =>
     apps.fileResource!(scope, { toolCallId: "call-forecast" }, CALL_FILE)
 
-  it("reaches the server that owns the view, and logs no pass", async () => {
+  it("reaches the server that owns the view, and logs no token", async () => {
     const { apps, seen, logs } = fallback({
       reads: {
         [CALL_FILE]: { blob: "JVBERi0x" },
@@ -573,7 +573,7 @@ describe("a view's read of its own file address", () => {
         path: "/api/v1/agents/agent-1/sessions/session-1/tool-calls/call-forecast/app/files/path",
       },
     })
-    expect(JSON.stringify(logs.records())).not.toContain(PASS)
+    expect(JSON.stringify(logs.records())).not.toContain(TOKEN)
   })
 
   it.each<[string, unknown, McpAppFileReadFailure]>([

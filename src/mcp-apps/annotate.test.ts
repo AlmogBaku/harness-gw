@@ -214,7 +214,7 @@ describe("withMcpApps on a live turn", () => {
 })
 
 describe("withMcpApps on a watched Session", () => {
-  it("keeps the engine's watch, so rooms still hear runtime-started turns", () => {
+  it("keeps the engine's watch, so the Session's channel still hears runtime-started turns", () => {
     const stop = vi.fn()
     const subscribeTurns = vi.fn(() => stop)
     const engine = {

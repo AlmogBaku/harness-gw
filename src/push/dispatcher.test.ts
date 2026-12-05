@@ -191,6 +191,7 @@ function harness(options: HarnessOptions = {}) {
   const stored = [...(options.devices ?? [device("device-1")])]
   const registrations: PushRegistrations = options.registrations ?? {
     list: vi.fn(() => [...stored]),
+    principals: vi.fn(() => (stored.length > 0 ? [OPERATOR] : [])),
     put: vi.fn(async () => undefined),
     remove: vi.fn(async (_principalId: string, removed: PushUnregistration) => {
       const index = stored.findIndex(
@@ -219,7 +220,6 @@ function harness(options: HarnessOptions = {}) {
     registrations,
     presence,
     senders,
-    principalOf: () => OPERATOR,
     ...(options.catalog
       ? {
           agentFacts: createAgentFacts({
@@ -585,6 +585,76 @@ describe("push dispatcher", () => {
     await vi.waitFor(() => expect(registrations.list(OPERATOR)).toEqual([]))
     await flush()
     expect(test.send).toHaveBeenCalledTimes(2)
+  })
+
+  describe("for every operator in the one workspace", () => {
+    const DANA = "operator:dana@example.com"
+    const SAM = "operator:sam@example.com"
+
+    /** The shared operator, Dana and Sam, each with one device of their own. */
+    async function threeOperators() {
+      const stateDir = await mkdtemp(join(tmpdir(), "aos-push-principals-"))
+      onTestFinished(() => rm(stateDir, { recursive: true }))
+      const clock = createTestTimers(START)
+      const registrations = await openPushRegistrations({
+        stateDir,
+        now: clock.now,
+      })
+      for (const [principalId, suffix] of [
+        [OPERATOR, "shared"],
+        [DANA, "dana"],
+        [SAM, "sam"],
+      ] as const) {
+        const { subscription, locale, categories } = device(suffix)
+        await registrations.put(principalId, {
+          subscription,
+          locale,
+          categories,
+        })
+      }
+      return harness({ clock, registrations })
+    }
+    const endpoints = (test: ReturnType<typeof harness>) =>
+      test.send.mock.calls
+        .map(([target]) => (target as WebPushDevice).subscription.endpoint)
+        .sort()
+
+    it("tells each principal's own devices of the same event once", async () => {
+      const test = await threeOperators()
+
+      test.publish(occurred("attention-requested"))
+      test.clock.advance(COALESCE_WINDOW_MS.input)
+
+      await vi.waitFor(() => expect(test.send).toHaveBeenCalledTimes(3))
+      await flush()
+      expect(endpoints(test)).toEqual([
+        "https://push.example/dana",
+        "https://push.example/sam",
+        "https://push.example/shared",
+      ])
+      expect(
+        lines(test.logs).filter(({ event }) => event === "push.suppressed")
+      ).toEqual([])
+    })
+
+    it("mutes only the devices of the principal at the workspace", async () => {
+      const test = await threeOperators()
+      test.presence.set(DANA, CONNECTION, {
+        sessionId: null,
+        foreground: true,
+        idle: false,
+      })
+
+      test.publish(occurred("attention-requested"))
+      test.clock.advance(COALESCE_WINDOW_MS.input)
+
+      await vi.waitFor(() => expect(test.send).toHaveBeenCalledTimes(2))
+      await flush()
+      expect(endpoints(test)).toEqual([
+        "https://push.example/sam",
+        "https://push.example/shared",
+      ])
+    })
   })
 
   it("sends a finished run to every device at the slower cadence", async () => {
@@ -969,6 +1039,7 @@ describe("push dispatcher", () => {
     const broken = harness({
       ...content,
       registrations: {
+        principals: () => [OPERATOR],
         list: () => {
           throw new Error("registrations unreadable")
         },

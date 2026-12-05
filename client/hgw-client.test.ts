@@ -535,7 +535,7 @@ describe("MCP App routes", () => {
         .readMcpAppResource(
           SESSION_ID,
           { artifactId: "artifact-1" },
-          { uri: "https://sandbox.example.com/files/path?pass=synthetic" }
+          { uri: "https://sandbox.example.com/files/path?token=synthetic" }
         )
         .catch((rejection: unknown) => rejection)
 
@@ -569,11 +569,11 @@ describe("MCP App routes", () => {
       (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
     >(async (input) =>
       String(input).endsWith("/app/files")
-        ? Response.json({ addresses: { path: `${files}/path?pass=next` } })
+        ? Response.json({ addresses: { path: `${files}/path?token=next` } })
         : Response.json({
             html: "<p>app</p>",
             files: {
-              addresses: { path: `${files}/path?pass=first` },
+              addresses: { path: `${files}/path?token=first` },
               expiresAt: "2026-09-30T12:10:00.000Z",
             },
           })
@@ -589,18 +589,45 @@ describe("MCP App routes", () => {
     ).resolves.toEqual({
       html: "<p>app</p>",
       files: {
-        addresses: { path: `https://aos.example${files}/path?pass=first` },
+        addresses: { path: `https://aos.example${files}/path?token=first` },
         expiresAt: "2026-09-30T12:10:00.000Z",
       },
     })
     await expect(
       client.renewMcpAppFiles(SESSION_ID, { toolCallId: "call/1" })
     ).resolves.toEqual({
-      addresses: { path: `https://aos.example${files}/path?pass=next` },
+      addresses: { path: `https://aos.example${files}/path?token=next` },
     })
     const [renewal, init] = fetcher.mock.calls[1] ?? []
     expect(String(renewal)).toBe(files)
     expect(init).toMatchObject({ method: "POST" })
     expect(init?.body).toBeUndefined()
+  })
+})
+
+describe("the Tailscale node's state", () => {
+  it("reads the node's state from its route, and refuses a sign-in URL that is not https", async () => {
+    const signIn = "https://login.tailscale.com/a/0000synthetic"
+    const fetcher = vi.fn<
+      (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+    >(async () =>
+      Response.json({ state: "needs_login", loginUrl: signIn, later: true })
+    )
+    const insecure = new HgwRemoteClient({
+      fetcher: vi.fn(async () =>
+        Response.json({
+          state: "needs_login",
+          loginUrl: "http://login.example.test/a/1",
+        })
+      ),
+    })
+
+    await expect(new HgwRemoteClient({ fetcher }).tailscale()).resolves.toEqual(
+      { state: "needs_login", loginUrl: signIn }
+    )
+    expect(fetcher.mock.calls[0]![0]).toBe("/api/v1/tailscale")
+    await expect(insecure.tailscale()).rejects.toMatchObject({
+      kind: "gateway-failure",
+    })
   })
 })

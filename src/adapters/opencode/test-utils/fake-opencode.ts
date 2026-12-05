@@ -423,6 +423,9 @@ export function fakeOpenCode() {
         })
       case "/api/event":
         return serverStream(request.signal)
+      // The resolved config, read for the Agents it disables: none here.
+      case "/config":
+        return json({ agent: {} })
     }
     if (deleted) return json({}, 404)
     // The release deletes a Session on its older route, answering `true`.

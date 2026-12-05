@@ -132,7 +132,7 @@ x-frame-options: DENY
 ```
 
 Origin is guarded at the server level: `guardOrigins` (`src/origins.ts`),
-called from `src/server.ts` before socket matching, answers 421 to a request
+called from `src/server.ts` before identity and socket matching, answers 421 to a request
 whose `Host` names neither the host and port of one of the listener's
 `allowedOrigins` (defaults to the listener's `publicOrigin`) nor `localhost`,
 `127.0.0.1` or `[::1]`, then refuses an upgrade or any non-GET/HEAD/OPTIONS
@@ -156,8 +156,17 @@ secret bytes never appear in config, logs, or responses.
 
 ### 4.1 Operator listener
 
-No application login. Network access grants full operator context; `principalId`
-defaults to `"operator"` (`src/acp/service.ts`). Routes: `/api/v1/*`,
+No application login on the direct path: network access to the listener's
+port grants full operator context as the shared principal `"operator"`
+(`src/core/principal.ts`), and that port never reads `Tailscale-*` headers.
+With `tailscale.operator.mode` `serve` or `funnel`, the listener also has a
+tailnet path: the embedded node's Serve forwards `/api/v1/` to a second
+listener of the same app and socket on `127.0.0.1`, on an OS-assigned port,
+whose `identify` check (`src/tailscale/identity.ts`) runs after the origin
+check and before any route or upgrade. A login with the operator app
+capability is `operator:<login>`; a login without it is 403, no login (Funnel
+included) is 401. The app and the ACP service read the principal through one
+function (`principalOf`), which only that check fills. Routes: `/api/v1/*`,
 `/api/v1/acp` (WebSocket, `src/cli/serve.ts`). Everything outside `/api/v1` is
 404; static assets and `/runtime-config.json` are served by the client, not the
 gateway.
@@ -473,15 +482,15 @@ acceptance order.
 
 **ACP socket** (`src/acp/socket.ts`, `src/acp/service.ts`, `src/server.ts`):
 
-| Limit                          | Value                                                                                              |
-| ------------------------------ | -------------------------------------------------------------------------------------------------- |
-| Max inbound frame              | `HGW_MAX_FRAME_BYTES`, 1 100 000 bytes; Bun's `maxPayloadLength` closes a larger one first        |
-| Inbound rate window            | 1 s, 64 frames, 2 200 000 bytes (two frames at the cap)                                            |
-| Rate exceeded close code       | 1008                                                                                               |
-| Outbound                       | No gateway queue. The ACP SDK pauses at 8 MiB unsent (`maxBufferedBytes`, read from Bun's buffer) |
-| Reader fell behind close code  | 4409, after 60 s without reading a full buffer (`maxOutputStallMs`), or once a Session left a member behind; the client reconnects |
-| Backstop                       | Bun's 16 MiB `backpressureLimit` with `closeOnBackpressureLimit`                                   |
-| Peer capacity close code       | 1013                                                                                               |
+| Limit                         | Value                                                                                                                              |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Max inbound frame             | `HGW_MAX_FRAME_BYTES`, 1 100 000 bytes; Bun's `maxPayloadLength` closes a larger one first                                         |
+| Inbound rate window           | 1 s, 64 frames, 2 200 000 bytes (two frames at the cap)                                                                            |
+| Rate exceeded close code      | 1008                                                                                                                               |
+| Outbound                      | No gateway queue. The ACP SDK pauses at 8 MiB unsent (`maxBufferedBytes`, read from Bun's buffer)                                  |
+| Reader fell behind close code | 4409, after 60 s without reading a full buffer (`maxOutputStallMs`), or once a Session left a member behind; the client reconnects |
+| Backstop                      | Bun's 16 MiB `backpressureLimit` with `closeOnBackpressureLimit`                                                                   |
+| Peer capacity close code      | 1013                                                                                                                               |
 
 Stored user images travel by reference as Artifacts (`resource_link`), never
 as inline frames, so no one Session's history fills the shared socket.

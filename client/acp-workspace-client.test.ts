@@ -123,6 +123,8 @@ function catalogEntry() {
     editable: true,
     avatarEditable: true,
     muteEditable: true,
+    positionEditable: true,
+    descriptionEditable: true,
     revision: "revision-1",
   }
 }
@@ -1229,7 +1231,13 @@ describe("ACP workspace client", () => {
   it("creates Sessions, reports focus, steers, and tracks catalog revisions", async () => {
     const { client, argsOf, calls, setAgents } = createClient()
     const muted = catalogEntry()
-    setAgents([{ ...muted, summary: { ...muted.summary, muted: true } }])
+    setAgents([
+      {
+        ...muted,
+        position: 2,
+        summary: { ...muted.summary, muted: true, position: 2 },
+      },
+    ])
 
     await expect(
       client.createSession(AGENT_ID, { title: "Weekly report" })
@@ -1259,16 +1267,39 @@ describe("ACP workspace client", () => {
         summary: expect.objectContaining({
           avatar: "ring/blue",
           muted: true,
+          position: 2,
         }) as unknown,
         visibility: "visible",
+        position: 2,
         selectable: true,
         editable: true,
         avatarEditable: true,
         muteEditable: true,
+        positionEditable: true,
+        descriptionEditable: true,
+        // An entry without the flag cannot take the write.
+        displayNameEditable: false,
+        archiveEditable: false,
       },
     ])
+    // An archived entry carries its flag through, unselectable.
+    setAgents([
+      {
+        ...muted,
+        selectable: false,
+        archived: true,
+        archiveEditable: true,
+      },
+    ])
+    await expect(client.listAgentCatalog()).resolves.toEqual([
+      expect.objectContaining({
+        selectable: false,
+        archived: true,
+        archiveEditable: true,
+      }),
+    ])
     await client.updateAgent(AGENT_ID, { visibility: "hidden", avatar: null })
-    await client.updateAgent(AGENT_ID, { muted: false })
+    await client.updateAgent(AGENT_ID, { muted: false, position: 0 })
     expect(
       calls
         .filter((call) => call.method === "updateAgent")
@@ -1280,7 +1311,12 @@ describe("ACP workspace client", () => {
         avatar: null,
         revision: "revision-1",
       },
-      { agentId: AGENT_ID, muted: false, revision: "revision-3" },
+      {
+        agentId: AGENT_ID,
+        muted: false,
+        position: 0,
+        revision: "revision-3",
+      },
     ])
   })
 

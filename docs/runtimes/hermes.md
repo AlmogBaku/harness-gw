@@ -86,7 +86,7 @@ non-loopback `webapp.public_url`; the listener itself stays bound to loopback
 through `webapp.host`, so the gate does not make it reachable from elsewhere.
 Hermes compares the token with `HERMES_DASHBOARD_SESSION_TOKEN`, which must be
 provisioned to the Hermes gateway. Without the gate, or with another token,
-Hermes refuses the socket (a close code 4401, or a refusal of the upgrade that
+Hermes refuses the socket (a close code 4401, or a rejection of the upgrade that
 an authenticated REST read then shows is a refused token) and the gateway
 reports that the runtime needs authentication. Do not expose a Hermes listener beyond a trusted
 private network.
@@ -326,34 +326,43 @@ Agent summary's `_meta.aos`; a profile with no such namespace, or an empty one,
 carries no `_meta`. The copy is whole and unread: a client reads its own keys
 there, such as the `role: creator` marker AOS UI looks for, and the profile's
 visibility, editability, and pushes follow the same rules as every other
-profile's. Separately, the gateway reads the namespace's `avatar` and `muted`
-for the summary's own fields (below).
+profile's. Separately, the gateway reads the namespace's `avatar`, `muted`,
+and `position` for the summary's own fields (below).
 
 Every key in `ui_meta.aos` reaches the operator's browser, so it must never hold
 a path, a token, or any other private value.
 
-## Agent icons and mute
+## Agent icons, mute, and position
 
 Each Agent's icon is an opaque `silhouette/tone` token stored in
 `ui_meta.aos.avatar` of the profile. A stored value that does not match
 `/^[a-z0-9-]{1,32}\/[a-z0-9-]{1,32}$/` reads as no icon. A muted Agent has
 `ui_meta.aos.muted: true`, which the catalog reports as `summary.muted: true`;
-any other value reads as not muted.
+any other value reads as not muted. The operator's order is
+`ui_meta.aos.position`, a non-negative integer the catalog reports as
+`position` on the entry and its summary; any other value reads as no position.
+It sits in the AOS namespace rather than beside `hidden` in `hermes-bots`,
+whose keys belong to the Hermes desktop's Bot Mode, which keeps no order of its
+own.
 
 The Agent revision used for the compare-and-set is composite:
 `hermes-bots:N,aos:M`, where `N` and `M` are the per-namespace CAS counters
 that `profiles.list` returns in `ui_meta_revisions`.
 
-`_hgw/agents/update` writes the avatar, the mute, and visibility with one
+`_hgw/agents/update` writes the avatar, the mute, the position, and visibility
+with one
 `profiles.configure` call. That call sends only the `ui_meta` namespaces the
 patch touches, each paired with its current `ui_meta_expected_revisions` entry.
 The `aos` namespace is written whole from the stored keys, so every other key
-in it survives and a patch carrying both an avatar and a mute writes both.
+in it survives and a patch carrying an avatar, a mute, and a position writes
+all three. A reorder is one update per Agent that moves, each against that
+Agent's own revision.
 Passing `null` for the avatar removes that key, and `muted: false` removes
 `muted`. The update re-lists the profiles and fails unless they show every field
 it wrote.
 
-`avatarEditable` and `muteEditable` equal `editable` for every profile.
+`avatarEditable`, `muteEditable`, and `positionEditable` equal `editable` for
+every profile.
 
 Session `createdAt` comes from the Session row's `started_at` (epoch seconds).
 
@@ -362,9 +371,43 @@ icon for every visible, editable Agent: one `ui_meta.aos.avatar` key per
 profile, written through the same compare-and-set `profiles.configure` call
 visibility uses.
 
+## Agent description and display name
+
+`_hgw/agents/update` with `description` writes the profile's own
+`description` (in its `profile.yaml`) with one `profiles.configure` call
+carrying `{ name, description }`; Hermes also marks the description as no
+longer auto-written. An empty description stores an empty one, which the
+catalog reads as none. Hermes applies the description apart from `ui_meta`
+and keeps no compare-and-set for it, so the write travels alone, the gateway
+checks the observed Agent revision against the row it reads just before, and
+the last writer wins. The update fails unless Hermes reports
+`applied.description: true` and the re-listed profile shows the description.
+`descriptionEditable` is `true` for every profile.
+
+The catalog's name is the profile's Bot Mode title,
+`ui_meta['hermes-bots'].title`, when it is one line of at most 256
+characters; otherwise the profile's `display_name`; otherwise its id. The
+Hermes desktop names a profile the same way and its Edit Profile dialog
+writes that title, never the profile name, so the id never changes.
+`_hgw/agents/update` with `displayName` writes it the same way: one
+`profiles.configure` call carrying `{ name, ui_meta: { "hermes-bots": ... },
+ui_meta_expected_revisions }`, the whole `hermes-bots` namespace with only
+`title` replaced, compare-and-set on its revision as visibility is. The
+update fails unless the re-listed profile shows the new name.
+`displayNameEditable` follows `editable`, as visibility does: a profile whose
+row carries no `hermes-bots` revision offers none.
+
+## Agent archive
+
+A Hermes profile has no archive. Bot Mode's `hidden` only takes a profile out
+of the desktop's roster, and the desktop offers no archive beside it; Hermes
+deletes a profile, never archives it. So `archiveEditable` is `false` and an
+`archived` write is refused. Visibility stays the way to take a profile out of
+the roster.
+
 ## Operational behavior
 
-- Native profiles form the AOS Agent catalog and can expose Agent updates (visibility, avatar, and mute).
+- Native profiles form the AOS Agent catalog and can expose Agent updates (visibility, avatar, mute, position, description, and display name).
 - Native CLI or cron Sessions may appear in AOS even when the client did not create them.
 - Activity is workspace-wide: the feed covers every Session the connection may observe.
 - ACP v2 starts or resumes a run and carries its server-to-client event stream.
@@ -436,12 +479,12 @@ visibility uses.
 - A subagent `delegate_task` runs is a child Session of the turn. It is announced on `subagent.start` and completed by `subagent.complete`. Its messages are not streamed: while it works the gateway reads its transcript with `session.transcript` through the parent every 1.5 s, once more after it completes, and shows each row once; a reload reads its whole stored transcript. A child still at work when its parent's turn ends, as a background `delegate_task` leaves one, goes on as background activity while someone has the Session open: the parent's turn ends and the parent takes new prompts, and the child keeps streaming into its card and can still be stopped. A reload or a reconnect within a minute finds it still followed; with nobody watching for longer, it is reported as no longer followed, and a reload keeps showing it so, although its whole transcript replays. Stop on the child sends `subagent.interrupt`, which also stops that child's own children. A child is in the Session's `background` list from the moment the `delegate_task` call that spawned it returns while it still runs: Hermes marks no background child on its `subagent.*` frames (`SubagentEventPayload`, `tui_gateway/contracts/events.py`), but a background delegation returns its dispatch at once, while one Hermes joins in the call (`delegation.gateway_mode` inline) returns only once its children ended, so they are never listed. Closing the parent Session (`session/close`) interrupts each child that list names. A child reported `unknown` stays listed; the gateway reports one only to a Session nobody holds, so a connection meets one only replaying the journal of such a turn, and its close then has nothing to stop it by: the gateway keeps no subagent id of a child it no longer follows; a Stop of the parent's turn asks nothing of one, though Hermes itself halts a turn's running subagents as it stops (`delegate_task`: "/stop … halts running subagents"), and the child's interrupted completion then reports it. Hermes names no child in the parent's stored rows, so children are known only from turns this gateway watched: after a gateway restart, or for a turn another client ran, a reload shows none. The row a reload replays a child from carries the last state this gateway was reported, so a row of a child it was last told was at work lists that child (see `docs/protocol.md`, Background work) until Hermes reports it over, and a close then interrupts it only while the gateway still follows it. A child asks a client nothing: Hermes builds it with no question callback, decides its approvals by `delegation.subagent_auto_approve` (denied unless set), and a sudo or secret prompt is held by the gateway unrendered, as every Session's is.
 - A process the `terminal` tool leaves running (`background: true`) is the terminal of its call, `<toolCallId>:terminal`: its command, and each output chunk Hermes streams as `agent.terminal.output`, during the turn and after it, from the process registry's output sink (`tui_gateway/session_notifications.py`). It is in the Session's `background` list from the call's return until it exits. Hermes sends nothing as a process exits, so while a member holds the Session and a process runs the gateway reads `process.list` every 5 s (`PROCESS_POLL_MS`, the interval Hermes' own desktop reads it at, `BACKGROUND_POLL_MS` in `apps/desktop/src/app/chat/composer/status-stack/index.tsx`): a process listed `exited` ends its terminal with its `exit_code`, and one Hermes lists no longer, as it prunes one 30 minutes after it ended, ends it with no known status. That is one `process.list` call per held Session with a running process every 5 s; a Session with none, or nobody holding it, is never read. The gateway keeps which processes it follows while nobody holds the Session, in memory, at most 64 of a Session's (`MAX_FOLLOWED_PROCESSES`), past which the oldest is followed no more and its terminal ends with no known status, and none of a Session deleted or one Hermes holds no more, so a later resume reads `process.list` once and restates each terminal, with the latest of its output Hermes holds (`output_tail`, the last 4,000 characters of the process's buffer, from the first line its cut leaves whole, and none when it has no line break) as ACP's `output` snapshot and its exit if it ended, before the resume's state; after a gateway restart it follows none. `terminal.close` only closes a desktop terminal tab and leaves the process running (`request_close_terminal`, `tools/process_registry.py`), so it ends nothing. Closing the Session (`session/close`) stops each listed process with `process.kill` (`session_id`, `process_id`), whose exit the next read reports; Hermes' `4044` (no such process) is a process already gone, and its `status: "error"` a kill it could not make, which fails the close. `session/cancel` asks nothing of one. Hermes owns a process under the Session key that started it, and `process.list` and `process.kill` take only the live Session's id, answering for that live Session's current key (`_session_processes`, `tui_gateway/server.py`); a compaction moves the live Session to its continuation's key (`_sync_session_key_after_compress`, `tui_gateway/session_compression.py`) and leaves its processes under the old one. No call asks Hermes for the processes of another key, so after a compaction the gateway ends each such terminal with no known status though its process still runs, and a close finds it gone and stops nothing. No Hermes tool call stays open past its turn: scheduled work (a `/loop`, a heartbeat, cron) reaches the Session only as a status notice and the turn it starts.
 - A prompt Hermes refuses before storing it, such as a refused submit or slash command, a command sent with attachments, or a rewind conflict, answers the prompt with an error rather than a message id.
-- Session rename, pin, archive, delete, and provider-owned read state (`unread` catalog row; PATCH `{unread:false}` to read, `{unread:true}` to mark unread) are available. Rename, archive and delete are REST writes (`PATCH` and `DELETE /api/sessions/:id`), each fenced on the revision and execution generation Hermes' `mutation-snapshot` route reports; model and effort are `session.mutate` `model` and `reasoning`, and a fence refused as stale is sent once more on the numbers the refusal carried, for those two only. `runtime.sessionIdleMs` controls how long the gateway keeps a warm Session attachment after the last subscriber disconnects before releasing only that Session's viewer with `session.detach`; that frees nothing, since Hermes keeps listing the Session and reopens it on its next turn. It is also how long a Session the gateway created and nobody prompted may be held by nothing before the gateway discards it, at once after `session/close` (see `docs/protocol.md`, Session lifecycle methods). The discard resumes the Session to read it: one Hermes holds no record of counts as discarded, and one that holds a message or runs a turn is kept; any other is deleted over REST. The gateway answers a Session it discarded as not found itself, however long after (it remembers the last 4096 it discarded), so a client that held one cannot bring it back.
+- Session rename, pin, archive, delete, and provider-owned read state (`unread` catalog row; PATCH `{unread:false}` to read, `{unread:true}` to mark unread) are available. Rename, archive and delete are REST writes (`PATCH` and `DELETE /api/sessions/:id`), each fenced on the revision and execution generation Hermes' `mutation-snapshot` route reports; model and effort are `session.mutate` `model` and `reasoning`, and a fence refused as stale is sent once more on the numbers the rejection carried, for those two only. `runtime.sessionIdleMs` controls how long the gateway keeps a warm Session attachment after the last subscriber disconnects before releasing only that Session's viewer with `session.detach`; that frees nothing, since Hermes keeps listing the Session and reopens it on its next turn. It is also how long a Session the gateway created and nobody prompted may be held by nothing before the gateway discards it, at once after `session/close` (see `docs/protocol.md`, Session lifecycle methods). The discard resumes the Session to read it: one Hermes holds no record of counts as discarded, and one that holds a message or runs a turn is kept; any other is deleted over REST. The gateway answers a Session it discarded as not found itself, however long after (it remembers the last 4096 it discarded), so a client that held one cannot bring it back.
 - A Session no message ever reached is left out of the list and of search: a row with no messages and no title that is not pinned or archived and that this process does not hold. Hermes' gateway stores a Session's row when it creates it and its clients open Sessions ahead of use, so such rows are common. A sweep, run from a list read, deletes the leftovers that are provably this gateway's: created with source `acp`, the `client` label set at create, no message, untitled, with nothing running, pending or open, and idle longer than `runtime.sessionIdleMs`. It runs at most once per idle window per Agent and checks a few rows (five) a run. A Session with a title, pinned, archived, running, pending or attached, and every `aos-invite:` Session, is never hidden or deleted by it.
 - An invitation with an instruction sets its Session up once, before the first guest message: the gateway finds the Session by the invitation's title or creates it as `acp`, sends the instruction as a hidden setup message, and waits for the Agent's reply, at most 60 s. Any question or approval the setup turn raises is declined at once. The setup turn's frames reach no viewer, live or replayed, and the guest's and the operator's history leave out its reply; the operator's history shows the instruction. An invited Session is never deleted. A Session with no rows is set up in place. "Set up" means its setup envelope is followed by a setup turn that completed; a setup that failed, ran out (it is stopped), or was cut short is rewound to before its envelope and redone in the same Session, and the open meanwhile answers that Hermes is temporarily unavailable, so the next open starts the setup again. A setup still running in a Session, started by another process, is recognised from the `pending` list of the resume answer (its text is the envelope), concealed like the gateway's own, and no guest message is let in until it ends. Only an invited Session has a setup, one a local surface owns under the invitation's title (a messaging platform's Session is never one, whatever title its user gave it): in any other Session a message that reads as the envelope is one somebody sent, shown with its reply, its frames, its plan and its prompts. A Session that holds any other message (a guest's counts whatever its text says), or that Hermes has compacted, is never set up again, even if its instruction can no longer be read. A title lookup Hermes answers `not_found` refuses the invite. An invitation without an instruction opens its Session with no setup. A title that Hermes resolves to a Session a messaging platform owns is refused, so a guest can never cause a reply to be posted to an outside chat.
 - Voice controls appear for native STT/TTS interfaces and when the gateway `voice` block is configured; see [Use voice](https://github.com/AlmogBaku/aos-ui/blob/main/docs/chat-voice.md).
-- Sign-in: see [Sign-in](#sign-in). Hermes closes the socket with 4401 on a refused token and with 4403 on a host or origin denial. AOS treats 4401 as `runtime_authentication_required` (latches auth until re-credential) and 4403 as `unavailable` (logged, retried). Treat an immediate WebSocket close after dial with either code as an authentication problem and check the Hermes server log. When Hermes refuses the socket upgrade itself (an HTTP refusal, which carries no close code), the gateway makes one authenticated REST read to tell a refused credential from an outage: a 401 is `runtime_authentication_required`, latched until the token file changes, and any other answer or none is unavailable and retried. While the link is lost, `/api/v1/healthz` names that failure kind. A listener whose first frame is not the session authority's (`session_authority: true` in `gateway.ready`) is refused and retried; nothing is written on it.
-- Hermes refusals keep Hermes' own words as the failure's second line. A
+- Sign-in: see [Sign-in](#sign-in). Hermes closes the socket with 4401 on a refused token and with 4403 on a host or origin denial. AOS treats 4401 as `runtime_authentication_required` (latches auth until re-credential) and 4403 as `unavailable` (logged, retried). Treat an immediate WebSocket close after dial with either code as an authentication problem and check the Hermes server log. When Hermes refuses the socket upgrade itself (an HTTP error, which carries no close code), the gateway makes one authenticated REST read to tell a refused credential from an outage: a 401 is `runtime_authentication_required`, latched until the token file changes, and any other answer or none is unavailable and retried. While the link is lost, `/api/v1/healthz` names that failure kind. A listener whose first frame is not the session authority's (`session_authority: true` in `gateway.ready`) is refused and retried; nothing is written on it.
+- Errors Hermes returns keep Hermes' own words as the failure's second line. A
   Session another Hermes window owns fails with `HGW_SESSION_IN_USE`; Hermes'
   active-Session limit fails with `HGW_SESSION_LIMIT`; a prompt sent while a
   turn still runs is refused with the ACP turn-in-progress error, before
@@ -523,8 +566,8 @@ against a new Hermes release or before confirming a deployment.
   in the server log. No token value should appear in any client-facing
   response.
 - **Confirm close code on auth rejection**: supply a bad token, or a Hermes
-  gateway without sign-in, and observe the WebSocket close code or upgrade refusal. Expect a 4401 close, or an
-  upgrade refusal followed by a 401 on the REST read; either latches the auth
+  gateway without sign-in, and observe the WebSocket close code or upgrade rejection. Expect a 4401 close, or an
+  upgrade rejection followed by a 401 on the REST read; either latches the auth
   failure state in the gateway, and `/api/v1/healthz` shows
   `runtime_authentication_required`. 4403 (host/origin denial) retries silently; check the Hermes log
   if the gateway never comes up.

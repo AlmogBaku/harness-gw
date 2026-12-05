@@ -74,6 +74,18 @@ function validApns() {
   }
 }
 
+/** The tailscale block the docs show: the operator listener on the tailnet. */
+function validTailscale() {
+  return {
+    hostname: "aos",
+    stateDir: "/var/lib/harness-gw/tailscale",
+    authKeyFile: "/run/secrets/tailscale-auth-key",
+    operatorCapability: "example.com/cap/aos-operator",
+    operator: { mode: "serve", web: "http://web:4200" },
+    guest: { mode: "off" },
+  }
+}
+
 describe("gateway configuration and secret boundary", () => {
   it("accepts the minimal server-token-only V1 configuration, turning native media into Artifacts unless told not to", () => {
     const config = validConfig()
@@ -339,6 +351,61 @@ describe("gateway configuration and secret boundary", () => {
       expect(() => parseGatewayConfig({ ...validConfig(), push })).toThrow(
         "Invalid gateway configuration"
       )
+  })
+
+  it("accepts a tailscale block, its hostname optional and each listener off unless named", () => {
+    const parsed = parseGatewayConfig({
+      ...validConfig(),
+      tailscale: validTailscale(),
+    }).tailscale
+    expect(parsed).toEqual(validTailscale())
+    const bare: Partial<ReturnType<typeof validTailscale>> = validTailscale()
+    delete bare.hostname
+    delete bare.operatorCapability
+    delete bare.operator
+    delete bare.guest
+    const parsedBare = parseGatewayConfig({
+      ...validConfig(),
+      tailscale: bare,
+    }).tailscale
+    expect(parsedBare).toMatchObject({
+      operator: { mode: "off" },
+      guest: { mode: "off" },
+    })
+    expect(parsedBare).not.toHaveProperty("hostname")
+    expect(parsedBare).not.toHaveProperty("operatorCapability")
+  })
+
+  it.each([
+    [
+      "an unknown mode",
+      { operator: { mode: "public", web: "http://web:4200" } },
+    ],
+    ["a capability without a domain", { operatorCapability: "aos-operator" }],
+    ["a capability without a path", { operatorCapability: "example.com" }],
+    [
+      "a capability with a space",
+      { operatorCapability: "example.com/cap/aos operator" },
+    ],
+    ["a relative state directory", { stateDir: "var/lib/tailscale" }],
+    ["a relative auth key file", { authKeyFile: "tailscale-auth-key" }],
+    ["a hostname that is no DNS label", { hostname: "aos.example" }],
+    [
+      "a tailnet listener without its web app",
+      { operator: { mode: "funnel" } },
+    ],
+    [
+      "a guest tailnet path without the guest listener",
+      { guest: { mode: "serve", web: "http://web:4201" } },
+    ],
+    ["an auth key by value", { authKey: "synthetic-not-a-key" }],
+  ])("refuses a tailscale block with %s", (_case, change) => {
+    expect(() =>
+      parseGatewayConfig({
+        ...validConfig(),
+        tailscale: { ...validTailscale(), ...change },
+      })
+    ).toThrow("Invalid gateway configuration")
   })
 
   it("requires coherent execution limits", () => {

@@ -1,5 +1,7 @@
 import type { Logger } from "../../../lifecycle"
 import {
+  AgentDescriptionSchema,
+  AgentPositionSchema,
   RuntimeInfoSchema,
   SessionHistoryResponseSchema,
   SessionWorkspaceCapabilitiesResponseSchema,
@@ -66,7 +68,7 @@ const MAX_HISTORY_PAGES = 100
 export type OpenCodeAdapterClient = Readonly<{
   directory: OpenCodeClient["directory"]
   catalog: Pick<OpenCodeClient["catalog"], "agents" | "models"> &
-    Partial<Pick<OpenCodeClient["catalog"], "config">>
+    Partial<Pick<OpenCodeClient["catalog"], "config" | "configureAgent">>
   sessions: Pick<
     OpenCodeClient["sessions"],
     | "list"
@@ -290,8 +292,35 @@ export class OpenCodeServerAdapter implements ServerRuntime {
     patch: AgentUpdatePatch,
     observedRevision: string
   ): Promise<AgentUpdateResponse> {
-    // OpenCode has no native Agent write; its Agent files stay operator-owned.
-    void [agentId, patch, observedRevision]
+    // A position, a description or an archive is written to OpenCode's
+    // config, one at a time; every other Agent field stays operator-owned in its Agent file,
+    // so a patch that carries one is refused whole.
+    const written = Object.entries(patch).filter(
+      ([, value]) => value !== undefined
+    )
+    const position = AgentPositionSchema.safeParse(patch.position)
+    const description = AgentDescriptionSchema.safeParse(patch.description)
+    if (written.length !== 1) throw new ServerAgentUpdateUnsupportedError()
+    // OpenCode's own `disable` is its archive: it drops the Agent from its
+    // list, deletes nothing, and leaves its Sessions where they are.
+    if (typeof patch.archived === "boolean")
+      return this.#workspace.configureAgent(
+        agentId,
+        { disable: patch.archived },
+        observedRevision
+      )
+    if (position.success)
+      return this.#workspace.configureAgent(
+        agentId,
+        { position: position.data },
+        observedRevision
+      )
+    if (description.success)
+      return this.#workspace.configureAgent(
+        agentId,
+        { description: description.data },
+        observedRevision
+      )
     throw new ServerAgentUpdateUnsupportedError()
   }
 

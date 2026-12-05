@@ -14,6 +14,27 @@ export type AgentUpdate = {
   avatar?: string | null
   /** Mutes the Agent's notifications, or with `false` unmutes them. */
   muted?: boolean
+  /**
+   * Moves the Agent to this place in the operator's order, a non-negative
+   * integer, lower first. A reorder is one update per Agent that moves.
+   */
+  position?: number
+  /**
+   * Replaces the Agent's description, trimmed, at most 4096 characters; an
+   * empty string clears it. Where `descriptionEditable` is true.
+   */
+  description?: string
+  /**
+   * Replaces the Agent's display name, one trimmed line of 1 to 256
+   * characters; its id never changes. Where `displayNameEditable` is true.
+   */
+  displayName?: string
+  /**
+   * Archives the Agent, or with `false` unarchives it, alone in its update.
+   * Where `archiveEditable` is true; an archive never deletes the Agent or
+   * touches its Sessions.
+   */
+  archived?: boolean
 }
 
 /** Actionable Agent update refusals; all other failures remain ordinary Errors. */

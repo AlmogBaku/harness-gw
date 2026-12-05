@@ -2,7 +2,10 @@ import { posix } from "node:path"
 
 import type { Logger } from "../../lifecycle"
 import type { McpAppFiles, McpAppView } from "../../protocol/mcp-apps"
-import type { FilePassScope, FilePassService } from "../auth/file-pass"
+import type {
+  FileAccessScope,
+  FileAccessTokenService,
+} from "../auth/file-access-token"
 import type { McpAppsConfig } from "../config"
 import {
   readablePath,
@@ -19,10 +22,10 @@ import { encodedFilename } from "./http"
 
 /**
  * The files an MCP App's tool call names, read by its view. `open` offers one
- * address per argument that names a file, all under one pass, and withholds
+ * address per argument that names a file, all under one token, and withholds
  * from the view every argument that starts with `/`. A read is judged on every
- * request: its pass, or the listener's own login without one, then the call,
- * then the folder rules. A bad pass or login answers 401, and a written path
+ * request: its token, or the listener's own login without one, then the call,
+ * then the folder rules. A bad token or login answers 401, and a written path
  * the folders refuse an empty 403; every other refusal answers one empty 404.
  * Each logs only its reason.
  *
@@ -31,9 +34,9 @@ import { encodedFilename } from "./http"
  * content route reads them, so no folder rule applies.
  */
 
-/** The file route's settings, and the services its passes and lookups use. */
+/** The file route's settings, and the services its tokens and lookups use. */
 export type AppFileOptions = ReturnType<typeof appFileSettings> & {
-  passes: FilePassService
+  fileTokens: FileAccessTokenService
   calls: AppFileCalls
   logger: Logger
 }
@@ -41,7 +44,7 @@ export type AppFileOptions = ReturnType<typeof appFileSettings> & {
 /** One listener's reach: its role, its API root, and the sets a read must pass. */
 export type AppFileGrant = {
   options: AppFileOptions
-  role: FilePassScope["role"]
+  role: FileAccessScope["role"]
   /** The listener's API root, such as `/api/v1`. */
   root: string
   sets: readonly AppFolderSet[]
@@ -70,7 +73,7 @@ export type AppSubject =
       read: (scope: SessionScope) => Promise<PublishedArtifact>
     }
 
-/** The subject's id alone, as a pass and a log line name it. */
+/** The subject's id alone, as a token and a log line name it. */
 export function subjectId(subject: AppSubject): AppSubjectId {
   return "toolCallId" in subject
     ? { toolCallId: subject.toolCallId }
@@ -88,7 +91,7 @@ export type AppFileContext = {
   request: Request
   /** Absent where the listener serves no files; paths are withheld all the same. */
   files?: AppFileGrant
-  /** When the listener's own login ends, in Unix seconds; a pass ends by then. */
+  /** When the listener's own login ends, in Unix seconds; a token ends by then. */
   notAfter?: number
 }
 
@@ -204,7 +207,7 @@ function filesBase(context: AppFileContext, grant: AppFileGrant) {
  * Whether `uri` is one of the subject's own file addresses on a listener
  * serving files: an absolute `http(s)` URL whose path is the subject's file
  * route, `filesBase` and one argument, as `open` wrote it. Its origin and its
- * query are whatever the browser sent; the file route judges the pass when
+ * query are whatever the browser sent; the file route judges the token when
  * the view's server reads the address.
  */
 export function isOwnFileAddress(context: AppFileContext, uri: string) {
@@ -225,14 +228,14 @@ export function isOwnFileAddress(context: AppFileContext, uri: string) {
   )
 }
 
-/** One address per name under one pass for the subject, for the listener's role. */
+/** One address per name under one token for the subject, for the listener's role. */
 async function addressed(
   context: AppFileContext,
   grant: AppFileGrant,
   names: readonly string[]
 ): Promise<McpAppFiles> {
   const { scope } = context
-  const { pass, expiresAt } = await grant.options.passes.issue(
+  const { token, expiresAt } = await grant.options.fileTokens.issue(
     {
       role: grant.role,
       agentId: scope.agentId,
@@ -246,7 +249,7 @@ async function addressed(
     addresses: Object.fromEntries(
       names.map((name) => [
         name,
-        `${base}/${encodeURIComponent(name)}?pass=${pass}`,
+        `${base}/${encodeURIComponent(name)}?token=${token}`,
       ])
     ),
     expiresAt: new Date(expiresAt * 1_000).toISOString(),
@@ -263,7 +266,7 @@ export function artifactFiles(
 
 /**
  * The files `call` offers its view: one address per servable argument, under
- * one pass for the listener's role. Empty where the listener reads none.
+ * one token for the listener's role. Empty where the listener reads none.
  */
 export async function appFiles(
   context: AppFileContext,
@@ -351,19 +354,19 @@ export async function answerAppFile<Login>(input: {
   runtime: ServerRuntime
   grant: AppFileGrant
   target: { agentId: string; sessionId: string }
-  /** The subject, read under the login that admitted a request with no pass. */
+  /** The subject, read under the login that admitted a request with no token. */
   subject: (login?: Login) => AppSubject
   argument: string
   allow: (target: AppTarget) => boolean
-  /** The listener's own login for a request that sent no pass; none answers 401. */
+  /** The listener's own login for a request that sent no token; none answers 401. */
   login: () => Promise<Login | undefined>
   /** The Session the target names; one the runtime lacks throws as gone. */
   scope: () => Promise<SessionScope>
 }): Promise<Response> {
   const { request, runtime, grant } = input
   const target: AppTarget = { ...input.target, ...subjectId(input.subject()) }
-  const { logger, passes, calls, servers } = grant.options
-  const pass = new URL(request.url).searchParams.get("pass")
+  const { logger, fileTokens, calls, servers } = grant.options
+  const token = new URL(request.url).searchParams.get("token")
   const headers = new Headers({ "content-security-policy": SANDBOX })
   const empty = (status: number) => new Response(null, { status, headers })
   const refused = (reason: string, status = 404) => {
@@ -374,11 +377,11 @@ export async function answerAppFile<Login>(input: {
     logger.warn({ reason, ...target }, "app_file.unavailable")
     return empty(503)
   }
-  const login = pass === null ? await input.login() : undefined
+  const login = token === null ? await input.login() : undefined
   const admitted =
-    pass === null
+    token === null
       ? login !== undefined
-      : await passes.opens(pass, { role: grant.role, ...target })
+      : await fileTokens.opens(token, { role: grant.role, ...target })
   if (!admitted) return empty(401)
   const subject = input.subject(login)
   if (!input.allow(target)) return empty(429)

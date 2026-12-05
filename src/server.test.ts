@@ -320,6 +320,79 @@ describe("Bun gateway server lifecycle", () => {
     expect(acpSocket.close).toHaveBeenCalledTimes(1)
   })
 
+  it("identifies a request after its origin passes and before any socket or route reads it", async () => {
+    const authorizeUpgrade = vi.fn(async () => ({ principalId: "operator" }))
+    const app = { fetch: vi.fn(() => new Response(null, { status: 204 })) }
+    const identify = vi.fn((request: Request) =>
+      request.headers.has("tailscale-user-login")
+        ? undefined
+        : new Response(null, { status: 401 })
+    )
+    let served: Record<string, unknown> | undefined
+    startGatewayServer({
+      origins: ORIGINS,
+      app,
+      sockets: [
+        {
+          path: "/api/v1/acp",
+          service: { authorizeUpgrade, open: vi.fn() },
+        },
+      ],
+      identify,
+      host: "127.0.0.1",
+      port: 0,
+      shutdownGraceMs: 1_000,
+      serve: vi.fn((options: Record<string, unknown>) => {
+        served = options
+        return { stop: vi.fn() }
+      }),
+      installSignalHandlers: false,
+    })
+    const fetch = served!.fetch as (
+      request: Request,
+      server: { upgrade: () => boolean }
+    ) => Promise<Response | undefined>
+    const server = { upgrade: () => true }
+    const login = { "tailscale-user-login": "dana@example.com" }
+
+    const foreign = await fetch(
+      handshake("https://aos.example.test/api/v1/acp", {
+        ...login,
+        origin: "https://attacker.example.test",
+      }),
+      server
+    )
+    expect(foreign?.status).toBe(403)
+    expect(identify).not.toHaveBeenCalled()
+
+    for (const request of [
+      handshake("https://aos.example.test/api/v1/acp"),
+      new Request("https://aos.example.test/api/v1/runtime"),
+    ])
+      expect((await fetch(request, server))?.status).toBe(401)
+    expect(authorizeUpgrade).not.toHaveBeenCalled()
+    expect(app.fetch).not.toHaveBeenCalled()
+
+    expect(
+      await fetch(
+        handshake("https://aos.example.test/api/v1/acp", login),
+        server
+      )
+    ).toBeUndefined()
+    expect(
+      (
+        await fetch(
+          new Request("https://aos.example.test/api/v1/runtime", {
+            headers: login,
+          }),
+          server
+        )
+      )?.status
+    ).toBe(204)
+    expect(authorizeUpgrade).toHaveBeenCalledOnce()
+    expect(app.fetch).toHaveBeenCalledOnce()
+  })
+
   it("hosts each socket path with its own peer budget and upgrade headers", async () => {
     const guestSocket = { receive: vi.fn(), close: vi.fn() }
     const operatorSocket = { receive: vi.fn(), close: vi.fn() }
@@ -487,7 +560,7 @@ describe("Bun gateway server lifecycle", () => {
           path: "/api/v1/acp",
           service: createAcpService({
             role: "guest",
-            principalId: "guest",
+            principalOf: () => "guest",
             agent: () =>
               agent({ name: "spec" }).onRequest(
                 AGENT_METHODS.initialize,

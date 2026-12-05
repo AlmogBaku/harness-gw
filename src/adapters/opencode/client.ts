@@ -97,6 +97,12 @@ export type OpenCodeServerEvents = AsyncIterable<OpenCodeServerEvent> & {
 
 type OpenCodeRawDurableEvent = { id: string; event: string; data: string }
 
+/** The one Agent config key a write sets. */
+export type OpenCodeAgentConfigField =
+  | Readonly<{ position: number }>
+  | Readonly<{ description: string }>
+  | Readonly<{ disable: boolean }>
+
 export type OpenCodeClient = Readonly<{
   /** The absolute project directory every route is confined to. */
   directory: string
@@ -107,6 +113,21 @@ export type OpenCodeClient = Readonly<{
     commands(signal?: AbortSignal): Promise<unknown>
     /** The project's resolved configuration, `GET /config`. */
     config(signal?: AbortSignal): Promise<Record<string, unknown>>
+    /**
+     * Stores one field of an Agent's config, `agent.<id>.<field>`, in
+     * OpenCode's global config, `PATCH /global/config`. The instance route,
+     * `PATCH /config`, writes `<directory>/config.json`, which OpenCode never
+     * loads, so only the global config keeps it. OpenCode merges the key into
+     * the stored file and reloads its instances when the file changed.
+     * `description` and `disable` are OpenCode's own Agent fields; `position` is a key
+     * OpenCode does not know, so it becomes a model option and reaches the
+     * model provider with every request the Agent makes.
+     */
+    configureAgent(
+      agentId: string,
+      field: OpenCodeAgentConfigField,
+      signal?: AbortSignal
+    ): Promise<void>
   }>
   sessions: Readonly<{
     list(options?: OpenCodePageOptions): Promise<unknown>
@@ -528,6 +549,23 @@ class Facade implements OpenCodeClient {
       this.#request(
         (request) => this.#sdk.config.get(undefined, request),
         configRecord,
+        signal
+      ),
+    configureAgent: (
+      agentId: string,
+      field: OpenCodeAgentConfigField,
+      signal?: AbortSignal
+    ) =>
+      this.#voidMutation(
+        (request) =>
+          this.#sdk.global.config.update(
+            {
+              config: {
+                agent: { [identifier(agentId, "agent")]: { ...field } },
+              },
+            },
+            request
+          ),
         signal
       ),
   }

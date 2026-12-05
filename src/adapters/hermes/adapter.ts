@@ -3,6 +3,9 @@ import { createHash, randomUUID } from "node:crypto"
 import { defaultClock, type Clock, type Logger } from "../../../lifecycle"
 import {
   AgentAvatarSchema,
+  AgentDescriptionSchema,
+  AgentDisplayNameSchema,
+  AgentPositionSchema,
   AgentCatalogEntrySchema,
   AgentCatalogResponseSchema,
   AgentUpdateResponseSchema,
@@ -458,7 +461,10 @@ function resumedRunning(resumed: NativeRecord | undefined) {
   )
 }
 
-/** The `ui_meta` namespaces AOS writes: visibility, and the avatar and mute. */
+/**
+ * The `ui_meta` namespaces AOS writes: visibility, and the avatar, mute, and
+ * position.
+ */
 const UI_META_KEYS = ["hermes-bots", "aos"] as const
 type UiMetaKey = (typeof UI_META_KEYS)[number]
 type UiMetaRevisions = Record<UiMetaKey, number>
@@ -502,6 +508,12 @@ function nativeNamespace(profile: NativeRecord, key: UiMetaKey) {
   return isRecord(uiMeta[key]) ? uiMeta[key] : {}
 }
 
+/** The Bot Mode title of a `hermes-bots` namespace, when it is a usable name. */
+function botTitle(bots: NativeRecord) {
+  const title = trimmedText(bots.title)
+  return title !== undefined && title.length <= 256 ? title : undefined
+}
+
 function projectProfile(profile: NativeRecord): AgentCatalogEntry {
   const id = trimmedText(profile.name)
   if (!id) throw new HermesUnavailableError()
@@ -512,18 +524,25 @@ function projectProfile(profile: NativeRecord): AgentCatalogEntry {
     bots.hidden === true ? ("hidden" as const) : ("visible" as const)
   // A stored value that is not a token reads as no avatar, never as a bad row.
   const avatar = AgentAvatarSchema.safeParse(aos.avatar)
+  // As with the avatar, a stored value that is not a place reads as none.
+  const position = AgentPositionSchema.safeParse(aos.position)
+  const placed = position.success ? { position: position.data } : {}
   const editable = revisions !== undefined
   return {
     summary: {
       kind: "ready",
       id,
-      name: trimmedText(profile.display_name) ?? id,
+      // The name the Hermes desktop shows: its Bot Mode title, then the
+      // profile's `display_name`, then the id. A title too long to be a
+      // catalog name reads as none.
+      name: botTitle(bots) ?? trimmedText(profile.display_name) ?? id,
       ...(trimmedText(profile.description)
         ? { description: trimmedText(profile.description) }
         : {}),
       visibility,
       ...(avatar.success ? { avatar: avatar.data } : {}),
       ...(aos.muted === true ? { muted: true as const } : {}),
+      ...placed,
       // The namespace of a JSON row as stored, unread, under its own key so no
       // stored key reaches the `_meta` root.
       ...(Object.keys(aos).length > 0
@@ -531,10 +550,17 @@ function projectProfile(profile: NativeRecord): AgentCatalogEntry {
         : {}),
     },
     visibility,
+    ...placed,
     selectable: visibility === "visible",
     editable,
     avatarEditable: editable,
     muteEditable: editable,
+    positionEditable: editable,
+    // `profiles.configure` writes the profile's own description, and the Bot
+    // Mode title under the same compare-and-set as visibility.
+    descriptionEditable: true,
+    displayNameEditable: editable,
+    archiveEditable: false,
     revision: agentRevision(revisions),
   }
 }
@@ -2018,11 +2044,35 @@ export class HermesServerAdapter implements ServerRuntime {
     patch: AgentUpdatePatch,
     observedRevision: string
   ): Promise<AgentUpdateResponse> {
+    // Hermes keeps no archive for a profile: Bot Mode's `hidden` only leaves
+    // the roster, and deleting one is not archiving it.
+    if (patch.archived !== undefined)
+      throw new ServerAgentUpdateUnsupportedError()
     // Re-checked here so no caller can reach the native write with a bad value.
     if (
-      !AgentAvatarSchema.nullable().optional().safeParse(patch.avatar).success
+      !AgentAvatarSchema.nullable().optional().safeParse(patch.avatar)
+        .success ||
+      !AgentPositionSchema.optional().safeParse(patch.position).success ||
+      !AgentDisplayNameSchema.optional().safeParse(patch.displayName).success
     )
       throw new ServerAgentUpdateUnsupportedError()
+    if (patch.displayName !== undefined) {
+      // Edited on its own, as every client edits a name.
+      if (
+        Object.entries(patch).some(
+          ([key, value]) => key !== "displayName" && value !== undefined
+        )
+      )
+        throw new ServerAgentUpdateUnsupportedError()
+    }
+    if (patch.description !== undefined) {
+      // Its own `profiles.configure` section, applied apart from `ui_meta`,
+      // so it travels alone rather than half-landing beside another field.
+      const { description, ...rest } = patch
+      if (Object.values(rest).some((value) => value !== undefined))
+        throw new ServerAgentUpdateUnsupportedError()
+      return await this.#describeAgent(agentId, description, observedRevision)
+    }
     // The list row is the only read that carries the CAS revisions and the
     // stored keys the write must preserve; `profiles.configure` then compares
     // those revisions itself and rejects the whole write on any mismatch, so a
@@ -2048,15 +2098,27 @@ export class HermesServerAdapter implements ServerRuntime {
         ...nativeNamespace(profile, "hermes-bots"),
         hidden: patch.visibility === "hidden",
       }
-    if (patch.avatar !== undefined || patch.muted !== undefined) {
+    // The Bot Mode title, the name the Hermes desktop's Edit Profile writes
+    // and shows before `display_name`; the profile's id never changes.
+    if (patch.displayName !== undefined)
+      writes["hermes-bots"] = {
+        ...nativeNamespace(profile, "hermes-bots"),
+        title: AgentDisplayNameSchema.parse(patch.displayName),
+      }
+    if (
+      patch.avatar !== undefined ||
+      patch.muted !== undefined ||
+      patch.position !== undefined
+    ) {
       // One write from the stored keys, so every other key survives and an
-      // avatar and a mute in one patch both land; null drops the avatar,
-      // unmute the key.
+      // avatar, a mute, and a position in one patch all land; null drops the
+      // avatar, unmute the key.
       const aos = { ...nativeNamespace(profile, "aos") }
       if (patch.avatar === null) delete aos.avatar
       else if (patch.avatar !== undefined) aos.avatar = patch.avatar
       if (patch.muted === false) delete aos.muted
       else if (patch.muted) aos.muted = true
+      if (patch.position !== undefined) aos.position = patch.position
       writes.aos = aos
     }
     const touched = UI_META_KEYS.filter((key) => writes[key] !== undefined)
@@ -2093,8 +2155,58 @@ export class HermesServerAdapter implements ServerRuntime {
       (patch.avatar !== undefined &&
         (agent.summary.avatar ?? null) !== patch.avatar) ||
       (patch.muted !== undefined &&
-        (agent.summary.muted ?? false) !== patch.muted)
+        (agent.summary.muted ?? false) !== patch.muted) ||
+      (patch.position !== undefined && agent.position !== patch.position) ||
+      (patch.displayName !== undefined &&
+        agent.summary.name !== patch.displayName.trim())
     )
+      throw new HermesUnavailableError()
+    return AgentUpdateResponseSchema.parse({
+      revision: confirmed.revision,
+      agent,
+    })
+  }
+
+  /**
+   * Writes the profile's own description with `profiles.configure`, which
+   * has no compare-and-set for it: the observed revision is checked against
+   * the row read just before, and the last writer wins.
+   */
+  async #describeAgent(
+    agentId: string,
+    description: string,
+    observedRevision: string
+  ): Promise<AgentUpdateResponse> {
+    const parsed = AgentDescriptionSchema.safeParse(description)
+    if (!parsed.success) throw new ServerAgentUpdateUnsupportedError()
+    const profile = (await this.#profiles()).find(
+      (row): row is NativeRecord =>
+        isRecord(row) &&
+        trimmedText(row.name) === agentId &&
+        catalogEntry(row) !== undefined
+    )
+    if (!profile) throw new HermesAgentNotFoundError()
+    if (projectProfile(profile).revision !== observedRevision)
+      throw new HermesRevisionConflictError()
+    let configured: unknown
+    try {
+      configured = await this.transport.request("profiles.configure", {
+        name: agentId,
+        description: parsed.data,
+      })
+    } catch (error) {
+      if (error instanceof HermesRpcUncertainError) throw error
+      throwUnavailable(error)
+    }
+    if (
+      !isRecord(configured) ||
+      !isRecord(configured.applied) ||
+      configured.applied.description !== true
+    )
+      throw new HermesUnavailableError()
+    const confirmed = await this.listAgents()
+    const agent = confirmed.agents.find(({ summary }) => summary.id === agentId)
+    if (!agent || (agent.summary.description ?? "") !== parsed.data)
       throw new HermesUnavailableError()
     return AgentUpdateResponseSchema.parse({
       revision: confirmed.revision,

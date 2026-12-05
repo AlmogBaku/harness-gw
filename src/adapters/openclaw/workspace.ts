@@ -10,6 +10,9 @@ import type {
 } from "../../../protocol"
 import {
   AgentAvatarSchema,
+  AgentDescriptionSchema,
+  AgentDisplayNameSchema,
+  AgentPositionSchema,
   AgentCatalogEntrySchema,
   AgentUpdateResponseSchema,
   newestSessionFirst,
@@ -28,7 +31,12 @@ import {
 
 import { OpenClawClientRequestError, openClawConnectionFailure } from "./client"
 import {
+  isOpenClawStaleConfig,
   openClawAgentAvatarPatchParams,
+  openClawAgentDescriptionPatchParams,
+  openClawAgentDisplayNamePatchParams,
+  openClawAgentOrderPatch,
+  type OpenClawConfiguredAgents,
   openClawAgentRows,
   openClawAgentsParams,
   openClawConfigGetParams,
@@ -129,22 +137,49 @@ function isVisiblePrimaryAgent(
   )
 }
 
-function projectAgent(agent: OpenClawAgent, configured: ReadonlySet<string>) {
+/** What a catalog read keeps of the config: the authored ids, in order. */
+type ConfiguredOrder = Pick<
+  OpenClawConfiguredAgents,
+  "agentIds" | "order" | "descriptions"
+>
+
+const NOT_CONFIGURED: ConfiguredOrder = {
+  agentIds: new Set(),
+  order: [],
+  descriptions: new Map(),
+}
+
+function projectAgent(agent: OpenClawAgent, configured: ConfiguredOrder) {
   // A stored value that is not a token (a file path, a URL) reads as none.
   const avatar = AgentAvatarSchema.safeParse(agent.identity?.avatar)
+  // The operator's order is the configured order of the authored entries;
+  // the implicit default Agent has no entry, so it has no place in it.
+  const index = configured.order.indexOf(agent.id)
+  const placed = index === -1 ? {} : { position: index }
+  const description = configured.descriptions.get(agent.id)
+  const authored = configured.agentIds.has(agent.id)
   return {
     summary: {
       kind: "ready" as const,
       id: agent.id,
       name: agentName(agent),
+      ...(description ? { description } : {}),
       ...(avatar.success ? { avatar: avatar.data } : {}),
+      ...placed,
     },
     visibility: "visible" as const,
+    ...placed,
     selectable: true,
     editable: false,
     // Only an Agent with its own authored entry can take a merge-by-id patch;
     // the implicit default Agent has none.
-    avatarEditable: configured.has(agent.id),
+    avatarEditable: authored,
+    // The authored entry's own `description` and `identity.name`.
+    descriptionEditable: authored,
+    displayNameEditable: authored,
+    archiveEditable: false,
+    // Moving an authored entry reorders `agents.list`.
+    positionEditable: index !== -1,
     // OpenClaw has no native place to keep a mute.
     muteEditable: false,
     revision: revision(agent),
@@ -324,7 +359,7 @@ export function createOpenClawWorkspace(input: {
    */
   const catalogEntries = (
     visible: Awaited<ReturnType<typeof listVisibleAgents>>,
-    configured: ReadonlySet<string>
+    configured: ConfiguredOrder
   ) => {
     const entries: AgentCatalogEntry[] = []
     let skipped = visible.skipped
@@ -351,14 +386,113 @@ export function createOpenClawWorkspace(input: {
   const listAgents = async () => {
     const [agents, configured] = await Promise.all([
       listVisibleAgents(),
-      // An unreadable config only means no Agent can take an avatar write.
+      // An unreadable config only means no Agent can take an avatar write
+      // or has a place in the order.
       readConfiguredAgents().then(
-        ({ agentIds }) => agentIds,
-        () => new Set<string>()
+        ({ agentIds, order, descriptions }) => ({
+          agentIds,
+          order,
+          descriptions,
+        }),
+        () => NOT_CONFIGURED
       ),
     ])
     const entries = catalogEntries(agents, configured)
     return { revision: revision(entries), agents: entries }
+  }
+  /**
+   * Writes one authored entry's description or display name with a
+   * `config.patch` against the config hash just read, then confirms it.
+   */
+  const writeEntryText = async (
+    agentId: string,
+    text: { description: string } | { displayName: string },
+    observedRevision: string
+  ) => {
+    const agent = await requireVisibleAgent(agentId)
+    if (revision(agent) !== observedRevision)
+      throw new OpenClawWorkspaceRevisionConflictError()
+    const configured = await readConfiguredAgents()
+    if (!configured.agentIds.has(agent.id))
+      throw new ServerAgentUpdateUnsupportedError()
+    if (configured.hash === undefined)
+      throw new OpenClawWorkspaceUnavailableError()
+    await patchConfig(
+      "description" in text
+        ? openClawAgentDescriptionPatchParams(
+            agent.id,
+            // An empty description deletes the key.
+            text.description || null,
+            configured.hash
+          )
+        : openClawAgentDisplayNamePatchParams(
+            agent.id,
+            text.displayName,
+            configured.hash
+          )
+    )
+    const confirmed = await listAgents()
+    const updated = confirmed.agents.find(
+      (entry) => entry.summary.id === agent.id
+    )
+    if (
+      !updated ||
+      ("description" in text
+        ? (updated.summary.description ?? "") !== text.description
+        : updated.summary.name !== text.displayName)
+    )
+      throw new OpenClawWorkspaceUnavailableError()
+    return AgentUpdateResponseSchema.parse({
+      revision: confirmed.revision,
+      agent: updated,
+    })
+  }
+  /** One `config.patch`; a config changed since it was read is a conflict. */
+  const patchConfig = async (params: unknown) => {
+    try {
+      await input.client.request("config.patch", params)
+    } catch (error) {
+      // The config changed since it was read: a conflict, as a stale Agent
+      // revision is.
+      if (
+        error instanceof OpenClawClientRequestError &&
+        error.kind === "rejected" &&
+        isOpenClawStaleConfig(error.cause)
+      )
+        throw new OpenClawWorkspaceRevisionConflictError()
+      throw error
+    }
+  }
+  /**
+   * Moves one Agent's authored entry to `position` in `agents.list`. The
+   * credential-bearing `config.get` payload lives in this call alone: it is
+   * reordered and sent back, and nothing of it is logged, kept, or returned.
+   */
+  const moveAgent = async (
+    agentId: string,
+    position: number,
+    observedRevision: string
+  ) => {
+    const agent = await requireVisibleAgent(agentId)
+    if (revision(agent) !== observedRevision)
+      throw new OpenClawWorkspaceRevisionConflictError()
+    const move = openClawAgentOrderPatch(
+      await input.client.request("config.get", openClawConfigGetParams()),
+      agent.id,
+      position
+    )
+    if (!move) throw new ServerAgentUpdateUnsupportedError()
+    if (move.params) await patchConfig(move.params)
+    const confirmed = await listAgents()
+    const updated = confirmed.agents.find(
+      (entry) => entry.summary.id === agent.id
+    )
+    if (!updated || updated.position !== move.index)
+      throw new OpenClawWorkspaceUnavailableError()
+    return AgentUpdateResponseSchema.parse({
+      revision: confirmed.revision,
+      agent: updated,
+    })
   }
   /**
    * The one visible Agent `agentId` names. Only its own row is read, so
@@ -493,6 +627,42 @@ export function createOpenClawWorkspace(input: {
       return workspace?.startsWith("/") ? workspace : undefined
     },
     async updateAgent(agentId, patch, observedRevision) {
+      // OpenClaw keeps no archive for an Agent; `agents.delete` deletes it.
+      if (patch.archived !== undefined)
+        throw new ServerAgentUpdateUnsupportedError()
+      if (patch.position !== undefined) {
+        // A move is its own config write, so it travels alone: nothing else
+        // is half-written beside it.
+        if (
+          patch.visibility !== undefined ||
+          patch.muted !== undefined ||
+          patch.avatar !== undefined ||
+          !AgentPositionSchema.safeParse(patch.position).success
+        )
+          throw new ServerAgentUpdateUnsupportedError()
+        return await moveAgent(agentId, patch.position, observedRevision)
+      }
+      if (patch.description !== undefined || patch.displayName !== undefined) {
+        // Each is its own config write, so it travels alone.
+        const { description, displayName, ...rest } = patch
+        const text =
+          description !== undefined
+            ? AgentDescriptionSchema.safeParse(description)
+            : AgentDisplayNameSchema.safeParse(displayName)
+        if (
+          (description !== undefined && displayName !== undefined) ||
+          Object.values(rest).some((value) => value !== undefined) ||
+          !text.success
+        )
+          throw new ServerAgentUpdateUnsupportedError()
+        return await writeEntryText(
+          agentId,
+          description !== undefined
+            ? { description: text.data }
+            : { displayName: text.data },
+          observedRevision
+        )
+      }
       // A patch that touches visibility or the mute is unsupported as a
       // whole, never half-written beside its avatar, and the avatar is
       // re-checked so no caller reaches the native write unchecked.
@@ -535,9 +705,10 @@ export function createOpenClawWorkspace(input: {
      */
     async listAllSessions(limit, offset) {
       requirePage(limit, offset)
-      const agentIds = catalogEntries(await listVisibleAgents(), new Set()).map(
-        ({ summary }) => summary.id
-      )
+      const agentIds = catalogEntries(
+        await listVisibleAgents(),
+        NOT_CONFIGURED
+      ).map(({ summary }) => summary.id)
       const prefix = offset + limit
       const pages: Array<{ sessions: Session[]; hasMore: boolean }> = []
       let unavailable: unknown

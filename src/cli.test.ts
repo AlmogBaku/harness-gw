@@ -1,4 +1,11 @@
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -10,11 +17,13 @@ import { createHermesRuntime } from "./adapters/hermes/factory"
 import { runGatewayCli } from "./cli"
 import { installProcessHandlers } from "./cli/process-handlers"
 import { CredentialValues, redactForLog } from "./redaction"
-import type { startGatewayServer } from "./server"
+import { startGatewayServer } from "./server"
+import type { TailscaleLibrary } from "./tailscale/library"
 
 const temporaryDirectories: string[] = []
 
 afterEach(async () => {
+  vi.unstubAllGlobals()
   await Promise.all(
     temporaryDirectories
       .splice(0)
@@ -28,7 +37,7 @@ afterEach(async () => {
  * discover it. The explicit mode matters: a default one under `umask 002` is
  * group-writable, which the loader refuses.
  */
-async function gatewayConfig() {
+async function gatewayConfig(extra: Record<string, unknown> = {}) {
   const directory = await mkdtemp(join(tmpdir(), "harness-gw-cli-"))
   temporaryDirectories.push(directory)
   const key = Buffer.alloc(32, 7).toString("base64url")
@@ -76,6 +85,7 @@ async function gatewayConfig() {
         },
       },
       shutdownGraceMs: 5_000,
+      ...extra,
     }),
     { mode: 0o600 }
   )
@@ -230,6 +240,179 @@ describe("gateway executable", () => {
     ])
     expect(errors(logs)).toEqual([])
     expect(exit).toHaveBeenCalledExactlyOnceWith(0)
+  })
+
+  it("serves the operator tailnet endpoint on loopback alone, the one listener that reads identity", async () => {
+    type ListenerOptions = Parameters<typeof startGatewayServer>[0]
+    // Each listener is the real one over a fake Bun listener, whose handler a
+    // request reaches as Bun's would.
+    const handlers = new Map<ListenerOptions, ListenerOptions["app"]["fetch"]>()
+    const start = vi.fn((options: ListenerOptions) =>
+      startGatewayServer({
+        ...options,
+        installSignalHandlers: false,
+        serve: (serveOptions) => {
+          handlers.set(options, serveOptions.fetch)
+          return { stop: vi.fn(), port: 41_234 }
+        },
+      })
+    )
+    // A node signed in before, which runs at once under its tailnet name.
+    const dnsName = "aos.tail0000.ts.net"
+    const library = {
+      create: vi.fn(() => 1),
+      setDir: vi.fn(),
+      setHostname: vi.fn(),
+      setAuthKey: vi.fn(),
+      start: vi.fn(),
+      status: vi.fn(() => ({
+        BackendState: "Running",
+        Self: { DNSName: `${dnsName}.` },
+      })),
+      loopback: vi.fn(() => ({
+        address: "127.0.0.1:41235",
+        localApiCredential: "local-api-credential",
+      })),
+      close: vi.fn(),
+    } satisfies TailscaleLibrary
+    // The node's LocalAPI, which accepts the serve config and hands out the certificate.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(null))
+    )
+    const pushState = await mkdtemp(join(tmpdir(), "harness-gw-cli-push-"))
+    temporaryDirectories.push(pushState)
+    const vapidKey = join(pushState, "vapid-private-key")
+    await writeFile(vapidKey, Buffer.alloc(32, 9).toString("base64url"), {
+      mode: 0o600,
+    })
+    const lifecycle = await runGatewayCli(
+      [
+        "bun",
+        "harness-gw",
+        "serve",
+        "--config",
+        (
+          await gatewayConfig({
+            push: {
+              stateDir: pushState,
+              vapid: {
+                subject: "mailto:ops@example.test",
+                privateKeyFile: vapidKey,
+              },
+            },
+            tailscale: {
+              hostname: "aos",
+              stateDir: "/var/lib/harness-gw/tailscale",
+              operatorCapability: "example.com/cap/aos-operator",
+              operator: { mode: "serve", web: "http://web:4200" },
+              guest: { mode: "serve", web: "http://web:4201" },
+            },
+          })
+        ).configFile,
+      ],
+      {
+        runtimeFactory: stubbedHermesRuntime(),
+        createLogger: () => captureLogs().logger,
+        credentials: new CredentialValues(),
+        getenv: () => undefined,
+        start,
+        tailscaleLibrary: () => library,
+        exit: vi.fn(),
+      }
+    )
+
+    const [direct, endpoint, guest] = start.mock.calls.map(
+      ([options]) => options
+    )
+    expect(start).toHaveBeenCalledTimes(3)
+    // The configured node name wins over the machine's hostname.
+    expect(library.setHostname).toHaveBeenCalledWith(1, "aos")
+    expect(endpoint).toMatchObject({ host: "127.0.0.1", port: 0 })
+    expect(direct!.identify).toBeUndefined()
+    expect(guest!.identify).toBeUndefined()
+    expect(library.setHostname).toHaveBeenCalledWith(1, "aos")
+    await vi.waitFor(() =>
+      expect(fetch).toHaveBeenCalledWith(
+        "http://127.0.0.1:41235/localapi/v0/serve-config",
+        expect.anything()
+      )
+    )
+
+    const forged = {
+      "tailscale-user-login": "dana@example.com",
+      "tailscale-app-capabilities": JSON.stringify({
+        "example.com/cap/aos-operator": [{}],
+      }),
+    }
+    /** The principal a listener's socket gives an upgrade carrying `headers`. */
+    const principalOn = async (
+      listener: ListenerOptions,
+      headers: Record<string, string>
+    ) => {
+      const request = new Request("http://127.0.0.1/api/v1/acp", { headers })
+      listener.identify?.(request)
+      const upgrade =
+        await listener.sockets![0]!.service.authorizeUpgrade(request)
+      return upgrade && "principalId" in upgrade ? upgrade.principalId : upgrade
+    }
+    expect(await principalOn(endpoint!, forged)).toBe(
+      "operator:dana@example.com"
+    )
+    // The direct port and the guest listener never read identity headers: a
+    // forged login with the capability is still the shared operator, or a guest.
+    expect(await principalOn(direct!, forged)).toBe("operator")
+    expect(await principalOn(guest!, forged)).toBe("guest")
+
+    /** Registers one device through `listener`, from a page on `origin`. */
+    const register = async (
+      listener: ListenerOptions,
+      origin: string,
+      endpointId: string
+    ) =>
+      (await handlers.get(listener)!(
+        new Request("http://127.0.0.1:41234/api/v1/push/subscriptions", {
+          method: "PUT",
+          headers: {
+            ...forged,
+            host: new URL(origin).host,
+            origin,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            subscription: {
+              endpoint: `https://push.example/${endpointId}`,
+              keys: { p256dh: "B".repeat(87), auth: "C".repeat(22) },
+            },
+            locale: "en",
+            categories: { input: true, failure: true, completion: false },
+          }),
+        })
+      ))!.status
+    // The running node's name is a host and an origin the endpoint serves.
+    expect(await register(endpoint!, `https://${dnsName}`, "tailnet")).toBe(204)
+    expect(await register(direct!, "https://aos.example.test", "direct")).toBe(
+      204
+    )
+    const stored = JSON.parse(
+      await readFile(join(pushState, "push-subscriptions.json"), "utf8")
+    ) as {
+      principals: Record<string, { subscription: { endpoint: string } }[]>
+    }
+    expect(
+      Object.fromEntries(
+        Object.entries(stored.principals).map(([principal, devices]) => [
+          principal,
+          devices.map(({ subscription }) => subscription.endpoint),
+        ])
+      )
+    ).toEqual({
+      "operator:dana@example.com": ["https://push.example/tailnet"],
+      operator: ["https://push.example/direct"],
+    })
+
+    await lifecycle!.shutdown()
+    expect(library.close).toHaveBeenCalledOnce()
   })
 
   it("documents the invite command and flags", async () => {
@@ -430,6 +613,72 @@ describe("gateway executable", () => {
     await chmod(tokenFile, 0o644)
     await expect(check(configFile)).rejects.toThrow(tokenFile)
     expect(start).not.toHaveBeenCalled()
+  })
+
+  it("waits for the Tailscale sign-in, reading the operator listener every 2 s until the node runs", async () => {
+    const { configFile } = await gatewayConfig()
+    const signIn = "https://login.tailscale.com/a/0000synthetic"
+    const states = [
+      { state: "starting" },
+      { state: "needs_login", loginUrl: signIn },
+      { state: "needs_login", loginUrl: signIn },
+      { state: "running", url: "https://aos.tail1234.ts.net" },
+    ]
+    const fetch = vi.fn<(url: string) => Promise<Response>>(async () =>
+      Response.json(states.shift() ?? { state: "starting" })
+    )
+    const sleep = vi.fn(async () => undefined)
+    const writeOut = vi.fn()
+
+    await runGatewayCli(
+      ["bun", "harness-gw", "tailscale", "login", "--config", configFile],
+      {
+        createLogger: () => captureLogs().logger,
+        credentials: new CredentialValues(),
+        getenv: () => undefined,
+        fetch: fetch as unknown as typeof globalThis.fetch,
+        sleep,
+        writeOut,
+      }
+    )
+
+    expect(fetch).toHaveBeenCalledTimes(4)
+    expect(fetch.mock.calls[0]![0]).toBe(
+      "http://127.0.0.1:4100/api/v1/tailscale"
+    )
+    expect(sleep.mock.calls).toEqual([[2_000], [2_000], [2_000]])
+    const output = writeOut.mock.calls.map(([line]) => line).join("")
+    expect(output.split(signIn)).toHaveLength(2)
+    expect(output).toMatch(/Connected: https:\/\/aos\.tail1234\.ts\.net\n$/u)
+  })
+
+  it("fails Tailscale login where the gateway runs no node, and status where it is unreachable", async () => {
+    const { configFile } = await gatewayConfig()
+    const dependencies = {
+      createLogger: () => captureLogs().logger,
+      credentials: new CredentialValues(),
+      getenv: () => undefined,
+      sleep: vi.fn(async () => undefined),
+      writeOut: vi.fn(),
+    }
+    const off = vi.fn(async () => Response.json({ state: "off" }))
+    const down = vi.fn(async () => {
+      throw new TypeError("connection refused")
+    })
+
+    await expect(
+      runGatewayCli(
+        ["bun", "harness-gw", "tailscale", "login", "--config", configFile],
+        { ...dependencies, fetch: off as unknown as typeof globalThis.fetch }
+      )
+    ).rejects.toThrow(/tailscale block/u)
+    await expect(
+      runGatewayCli(
+        ["bun", "harness-gw", "tailscale", "status", "--config", configFile],
+        { ...dependencies, fetch: down as unknown as typeof globalThis.fetch }
+      )
+    ).rejects.toThrow(/unreachable at http:\/\/127\.0\.0\.1:4100/u)
+    expect(dependencies.sleep).not.toHaveBeenCalled()
   })
 
   it("requires an explicit configuration file to mint an invitation", async () => {
