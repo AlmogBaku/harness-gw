@@ -159,6 +159,34 @@ includes `visibility` or `muted` is rejected as a whole, so no mute is
 dropped beside an avatar that is written, and `muteEditable` is `false` for
 every Agent.
 
+## Agent order
+
+The operator's order is OpenClaw's own configured order: the order of the
+authored entries in `agents.list`. An Agent's `position` is the index of its
+entry there, and `positionEditable` is `true` exactly for an Agent with an
+authored entry. The implicit default Agent has none, so it has no position,
+cannot take one, and is listed after every positioned Agent. OpenClaw's agent
+entry schema is strict and has no key for an order, so the order is the only
+native place one can live.
+
+A `position` write travels alone: a patch that also carries an avatar,
+visibility, or a mute is refused whole. It moves the Agent's entry to that
+index, clamped to the list, and shifts the entries between; an entry already
+at that index is confirmed without a write. The write reads the config with
+`config.get`, then sends one `config.patch` with that `baseHash`,
+`replacePaths: ["agents.list"]` (a merge by id cannot reorder a list), and
+the whole list with every entry exactly as `config.get` served it, only
+reordered. OpenClaw restores any value `config.get` redacted before it
+writes. If the config changed after it was read, OpenClaw refuses the hash
+and the gateway answers a revision conflict, as it does for a stale Agent
+revision. The update then re-lists and fails unless the Agent sits at the
+index it was moved to. It requires `operator.admin`.
+
+That `config.get` payload carries credentials. A move holds it in memory for
+that one write and sends its `agents.list` back to OpenClaw; it is never
+logged, kept, returned, or put in an error. Every other read still reduces it
+to the hash and the authored ids in order.
+
 OpenClaw's own Control UI reads `identity.avatar` as a file path, so after AOS
 writes a token such as `ring/blue` that field may show as a broken or default
 avatar in the Control UI.
@@ -167,6 +195,32 @@ Session `createdAt` comes from the native millisecond timestamp in `createdAt`.
 
 The first workspace open after the gateway is upgraded saves an icon for every
 Agent with an authored entry.
+
+## Agent description and display name
+
+An Agent's description is the `description` of its authored `agents.list`
+entry. `agents.list` does not carry it, so the catalog reads it from the same
+`config.get` that finds the authored entries; the reduced read keeps it,
+since it is the operator's text and not a credential. Its display name is
+the entry's `identity.name`, which OpenClaw shows before the entry's `name`
+and its id. `descriptionEditable` and `displayNameEditable` are `true`
+exactly for an Agent with an authored entry; the implicit default Agent has
+none.
+
+Each write travels alone. It reads the config hash with `config.get`, sends
+one `config.patch` with that `baseHash` and exactly
+`{agents:{list:[{id, description}]}}` or
+`{agents:{list:[{id, identity:{name}}]}}`, and re-lists to confirm. An empty
+description sends `null`, which deletes the key. A config that changed after
+it was read is a revision conflict. The id never changes. If the Agent's
+workspace identity file names it differently from its config, OpenClaw may
+still show that name, and the update then fails unconfirmed.
+
+## Agent archive
+
+An OpenClaw Agent has no archive: its strict `agents.list` entry has no
+archive or disable key, and its RPC offers only `agents.delete`, which deletes
+the Agent. So `archiveEditable` is `false` and an `archived` write is refused.
 
 ## Folder
 

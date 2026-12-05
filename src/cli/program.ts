@@ -3,6 +3,11 @@ import { Command, CommanderError } from "commander"
 import { createInvitationLink, type InviteFlags } from "./invite"
 import { checkConfiguredSecrets } from "../composition"
 import { loadServeConfig, serveGateway } from "./serve"
+import {
+  loginTailscale,
+  printTailscaleStatus,
+  type TailscaleFlags,
+} from "./tailscale"
 import type { GatewayCliDependencies, GatewayLifecycle } from "./types"
 
 export async function runGatewayCli(
@@ -94,6 +99,35 @@ Examples:
     .action(async (flags: InviteFlags) => {
       const link = await createInvitationLink(flags, dependencies)
       writeOut(`${link}\n`)
+    })
+
+  const tailscale = command
+    .command("tailscale")
+    .description("Approve and inspect the gateway's embedded Tailscale node")
+  const configOption =
+    "configuration file; never discovered, so name it here or in HARNESS_GW_CONFIG_FILE"
+  tailscale
+    .command("login")
+    .description(
+      "Print the node's sign-in link and wait until it is on the tailnet"
+    )
+    .addHelpText(
+      "after",
+      `
+The command asks the running gateway, on the operator listener's direct port, for the
+node's state. Whoever opens the sign-in link chooses the tailnet the gateway joins.
+`
+    )
+    .option("--config <path>", configOption)
+    .action(async (flags: TailscaleFlags) => {
+      await loginTailscale(flags, dependencies)
+    })
+  tailscale
+    .command("status")
+    .description("Print the node's state once")
+    .option("--config <path>", configOption)
+    .action(async (flags: TailscaleFlags) => {
+      await printTailscaleStatus(flags, dependencies)
     })
 
   try {

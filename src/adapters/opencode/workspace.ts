@@ -2,22 +2,30 @@ import type { Logger } from "../../../lifecycle"
 import {
   AgentCatalogEntrySchema,
   AgentCatalogResponseSchema,
+  AgentUpdateResponseSchema,
   newestSessionFirst,
   SessionCatalogResponseSchema,
   SessionCreateResponseSchema,
   SessionSchema,
   type AgentCatalogEntry,
   type AgentCatalogResponse,
+  type AgentUpdateResponse,
   type Session,
   type SessionCatalogResponse,
 } from "../../../protocol"
 import * as ids from "../../core/ids"
 import { loggedId } from "../../core/identifier"
 import { inviteSessionKey } from "../../core/invite-key"
-import type { SessionPatch } from "../../core/runtime"
+import {
+  ServerAgentUpdateUnsupportedError,
+  type SessionPatch,
+} from "../../core/runtime"
+import { OpenCodeClientError, type OpenCodeAgentConfigField } from "./client"
 import {
   isOpenCodeChildSession,
   openCodeAgentAvatar,
+  openCodeAgentPosition,
+  openCodeDisabledAgents,
   parseOpenCodeAgent,
   parseOpenCodeAgentCatalog,
   parseOpenCodeMessageCatalog,
@@ -45,7 +53,19 @@ export class OpenCodeWorkspaceUnavailableError extends Error {
 }
 
 type OpenCodeWorkspaceClient = {
-  catalog: { agents(signal?: AbortSignal): Promise<unknown> }
+  catalog: {
+    agents(signal?: AbortSignal): Promise<unknown>
+    /**
+     * The resolved config, read for the Agents it disables. Absent, or
+     * without `configureAgent`, no Agent can be archived.
+     */
+    config?(signal?: AbortSignal): Promise<Record<string, unknown>>
+    /** Absent, no Agent can take a position. */
+    configureAgent?(
+      agentId: string,
+      field: OpenCodeAgentConfigField
+    ): Promise<void>
+  }
   sessions: {
     list(options?: {
       limit?: number
@@ -95,9 +115,19 @@ function revision(parts: readonly string[]) {
 /** The most Sessions one search answers: one catalog page. */
 const SEARCH_LIMIT = 100
 
-/** One native Agent as its catalog entry. */
-function catalogEntry(agent: OpenCodeAgent) {
+/**
+ * One native Agent as its catalog entry. `positionable`: the client can write
+ * the Agent's config, where its position and description live; `archivable`:
+ * it can also read the config back, where a disabled Agent alone is named.
+ */
+function catalogEntry(
+  agent: OpenCodeAgent,
+  positionable: boolean,
+  archivable: boolean
+) {
   const avatar = openCodeAgentAvatar(agent.request)
+  const position = openCodeAgentPosition(agent.request)
+  const placed = position === undefined ? {} : { position }
   const visibility = agent.hidden ? ("hidden" as const) : ("visible" as const)
   return {
     summary: {
@@ -109,17 +139,64 @@ function catalogEntry(agent: OpenCodeAgent) {
       status: "unknown" as const,
       activity: "unknown" as const,
       visibility,
+      ...placed,
     },
     visibility,
+    ...placed,
     selectable: !agent.hidden,
     editable: false,
     avatarEditable: false,
     muteEditable: false,
+    positionEditable: positionable,
+    // `description` is OpenCode's own Agent config key; OpenCode keeps no
+    // name apart from the id.
+    descriptionEditable: positionable,
+    displayNameEditable: false,
+    archiveEditable: archivable,
     revision: revision([
       agent.id,
       agent.description ?? "",
       String(agent.hidden),
       avatar ?? "",
+      position === undefined ? "" : String(position),
+    ]),
+  }
+}
+
+/**
+ * An Agent the config disables, which OpenCode no longer lists: archived,
+ * never selectable, and only unarchived. `hidden` and the description are
+ * what the config says of it.
+ */
+function archivedEntry(
+  agent: ReturnType<typeof openCodeDisabledAgents>[number]
+) {
+  const visibility = agent.hidden ? ("hidden" as const) : ("visible" as const)
+  return {
+    summary: {
+      kind: "ready" as const,
+      id: agent.id,
+      name: agent.id,
+      ...(agent.description ? { description: agent.description } : {}),
+      status: "unknown" as const,
+      activity: "unknown" as const,
+      visibility,
+    },
+    visibility,
+    selectable: false,
+    editable: false,
+    avatarEditable: false,
+    muteEditable: false,
+    positionEditable: false,
+    descriptionEditable: false,
+    displayNameEditable: false,
+    archived: true as const,
+    archiveEditable: true,
+    revision: revision([
+      agent.id,
+      "archived",
+      agent.description ?? "",
+      String(agent.hidden),
     ]),
   }
 }
@@ -308,6 +385,54 @@ export function createOpenCodeWorkspaceOperations(input: {
     throw new OpenCodeWorkspaceUnavailableError()
   }
 
+  async function listAgents(): Promise<AgentCatalogResponse> {
+    const parsed = parseOpenCodeAgentCatalog(
+      await input.client.catalog.agents()
+    )
+    if (!parsed.success) throw new OpenCodeWorkspaceUnavailableError()
+    const { config, configureAgent } = input.client.catalog
+    const archivable = config !== undefined && configureAgent !== undefined
+    // One row at a time: a malformed Agent costs that Agent alone.
+    const agents: AgentCatalogEntry[] = []
+    let skipped = 0
+    for (const row of parsed.data.data) {
+      const native = parseOpenCodeAgent(row)
+      const entry = native.success
+        ? AgentCatalogEntrySchema.safeParse(
+            catalogEntry(native.data, configureAgent !== undefined, archivable)
+          )
+        : undefined
+      if (!entry?.success) {
+        skipped += 1
+        input.log?.warn(
+          { agentId: loggedId(row, "id") },
+          "opencode.agent.skipped"
+        )
+        continue
+      }
+      agents.push(entry.data)
+    }
+    if (archivable) {
+      // OpenCode lists no disabled Agent; the config still names each, so it
+      // stays in the catalog, archived, to be unarchived.
+      const listed = new Set(agents.map(({ summary }) => summary.id))
+      for (const disabled of openCodeDisabledAgents(await config())) {
+        if (listed.has(disabled.id)) continue
+        agents.push(AgentCatalogEntrySchema.parse(archivedEntry(disabled)))
+      }
+    }
+    // A skip that leaves no Agent a person can pick is an outage.
+    if (skipped > 0 && !agents.some(({ selectable }) => selectable))
+      throw new OpenCodeWorkspaceUnavailableError()
+    agents.sort((left, right) =>
+      left.summary.id.localeCompare(right.summary.id)
+    )
+    return AgentCatalogResponseSchema.parse({
+      revision: revision(agents.map((agent) => agent.revision)),
+      agents,
+    })
+  }
+
   return {
     capabilities: () => ({
       models: {
@@ -338,38 +463,48 @@ export function createOpenCodeWorkspaceOperations(input: {
       },
     }),
 
-    async listAgents(): Promise<AgentCatalogResponse> {
-      const parsed = parseOpenCodeAgentCatalog(
-        await input.client.catalog.agents()
+    listAgents,
+
+    /**
+     * Writes one field of an Agent's config, its `position`, its
+     * `description`, or `disable`, which archives it, and confirms it from a
+     * fresh catalog. The native write
+     * has no compare-and-set, so the observed revision, which folds in both,
+     * is checked against a read just before it.
+     */
+    async configureAgent(
+      agentId: string,
+      field: OpenCodeAgentConfigField,
+      observedRevision: string
+    ): Promise<AgentUpdateResponse> {
+      const configureAgent = input.client.catalog.configureAgent
+      if (!configureAgent) throw new ServerAgentUpdateUnsupportedError()
+      if ("disable" in field && !input.client.catalog.config)
+        throw new ServerAgentUpdateUnsupportedError()
+      const holds = (entry: AgentCatalogEntry) =>
+        "position" in field
+          ? entry.position === field.position
+          : "disable" in field
+            ? (entry.archived ?? false) === field.disable
+            : (entry.summary.description ?? "") === field.description
+      const current = (await listAgents()).agents.find(
+        ({ summary }) => summary.id === agentId
       )
-      if (!parsed.success) throw new OpenCodeWorkspaceUnavailableError()
-      // One row at a time: a malformed Agent costs that Agent alone.
-      const agents: AgentCatalogEntry[] = []
-      let skipped = 0
-      for (const row of parsed.data.data) {
-        const native = parseOpenCodeAgent(row)
-        const entry = native.success
-          ? AgentCatalogEntrySchema.safeParse(catalogEntry(native.data))
-          : undefined
-        if (!entry?.success) {
-          skipped += 1
-          input.log?.warn(
-            { agentId: loggedId(row, "id") },
-            "opencode.agent.skipped"
-          )
-          continue
-        }
-        agents.push(entry.data)
-      }
-      // A skip that leaves no Agent a person can pick is an outage.
-      if (skipped > 0 && !agents.some(({ selectable }) => selectable))
-        throw new OpenCodeWorkspaceUnavailableError()
-      agents.sort((left, right) =>
-        left.summary.id.localeCompare(right.summary.id)
+      if (!current) throw new OpenCodeWorkspaceScopeError()
+      // An archived Agent is only unarchived; OpenCode does not run it.
+      if (current.archived && !("disable" in field))
+        throw new ServerAgentUpdateUnsupportedError()
+      if (current.revision !== observedRevision)
+        throw new OpenCodeClientError("conflict")
+      if (!holds(current)) await configureAgent(agentId, field)
+      const confirmed = await listAgents()
+      const agent = confirmed.agents.find(
+        ({ summary }) => summary.id === agentId
       )
-      return AgentCatalogResponseSchema.parse({
-        revision: revision(agents.map((agent) => agent.revision)),
-        agents,
+      if (!agent || !holds(agent)) throw new OpenCodeWorkspaceUnavailableError()
+      return AgentUpdateResponseSchema.parse({
+        revision: confirmed.revision,
+        agent,
       })
     },
 

@@ -79,10 +79,11 @@ own: keep it on loopback or a trusted private network, or put your own
 reverse proxy in front of it. Every request there is the shared principal
 `operator`, and it never reads `Tailscale-*` headers. A deployment whose
 operator listener is on the tailnet also has a tailnet path, where Tailscale
-Serve vouches for the login: a login with the operator app capability is the
-principal `operator:<login>`, a login without it gets HTTP 403 `forbidden`, and
-a request with no login, or any Funnel request, gets HTTP 401
-`unauthenticated` (`/api/v1/healthz` stays open). The wire is the same on both
+Serve vouches for the login: every login is the principal `operator:<login>`,
+or, with an operator app capability configured, a login granted it is and a
+login without it gets HTTP 403 `forbidden`. A request with no login (a tagged
+device), or any Funnel request, gets HTTP 401 `unauthenticated`
+(`/api/v1/healthz` stays open). The wire is the same on both
 paths ([configuration](configuration.md#tailscale)).
 
 A request to a socket path that is not a WebSocket handshake (RFC 6455 §4.2.1)
@@ -138,11 +139,11 @@ ended; a request's own deadline still fails it.
 
 Close codes the gateway sends:
 
-| Code   | Meaning                                                                                                                                            | Client action                 |
-| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
-| `1008` | Policy violation (expired credential, rate or frame size exceeded, or another protocol limit the ACP SDK enforces)                                 | No reconnect; ends connection |
-| `1013` | Gateway at capacity                                                                                                                                | Backs off 30–60 s with jitter |
-| `4408` | Handshake unfinished: `initialize` (and a guest's sign-in) not done within 15 s, or the oldest such socket closed past the listener's budget of 32 | Normal reconnect              |
+| Code   | Meaning                                                                                                                                                                                      | Client action                                                |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `1008` | Policy violation (expired credential, rate or frame size exceeded, or another protocol limit the ACP SDK enforces)                                                                           | No reconnect; ends connection                                |
+| `1013` | Gateway at capacity                                                                                                                                                                          | Backs off 30–60 s with jitter                                |
+| `4408` | Handshake unfinished: `initialize` (and a guest's sign-in) not done within 15 s, or the oldest such socket closed past the listener's budget of 32                                           | Normal reconnect                                             |
 | `4409` | Reader fell behind: the client read none of a full output buffer (8 MiB) for 60 s, its waiting requests passed that buffer, a Session left it behind, or a replay held back more than it may | Normal reconnect; within 60 s of a rejoin, the backoff grows |
 
 Any other code triggers a normal reconnect.
@@ -275,16 +276,16 @@ permissions; events pass back through it in reverse). The guest addresses the
 invited conversation by its reference alone; any other Session id is
 `-32002`.
 
-| Method                                                                                                                                       | Guest behavior                                                                                                                               |
-| -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `session/resume`                                                                                                                             | The invited conversation only. A fresh invitation with no Session yet answers idle with nothing to replay.                                   |
-| `session/prompt`                                                                                                                             | Sends, once the guest resumed the invited conversation; the first Send creates the invited Session. Edit and Retry (`rewindSourceId`) may name only a user message this connection was shown, and a Retry, which resends its source as written, may not name one whose text the guest could not send. They rewind as an operator's do. |
-| `_hgw/session/steer`                                                                                                                         | Steers the invited conversation's active turn.                                                                                               |
-| `session/cancel`                                                                                                                             | Stops a turn in the invited conversation only.                                                                                               |
-| `session/close`                                                                                                                              | Stops the invited conversation's turn for every member, then detaches. Unlike an operator's close, it stops no background work: a guest is told no `background` list, and can neither see nor stop the operator's background work. |
-| `_hgw/session/focus`                                                                                                                         | Accepted, answered `{}`, and ignored: read state is the operator's.                                                                          |
-| `auth/logout` | Leaves the invited conversation and keeps the connection open for another `auth/login`; see [Guest listener](#guest-listener). |
-| `session/new`, `session/list`, `session/delete`, `session/fork`, `session/set_config_option`, `_hgw/session/update`, `_hgw/sessions/search`, `_hgw/agents/*` | `-32601` method not found, refused before its params are decoded: ACP's code for a method that "does not exist or is not available", which these are to a guest, though the session capability promises `session/new` and `session/list`. |
+| Method                                                                                                                                                       | Guest behavior                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `session/resume`                                                                                                                                             | The invited conversation only. A fresh invitation with no Session yet answers idle with nothing to replay.                                                                                                                                                                                                                             |
+| `session/prompt`                                                                                                                                             | Sends, once the guest resumed the invited conversation; the first Send creates the invited Session. Edit and Retry (`rewindSourceId`) may name only a user message this connection was shown, and a Retry, which resends its source as written, may not name one whose text the guest could not send. They rewind as an operator's do. |
+| `_hgw/session/steer`                                                                                                                                         | Steers the invited conversation's active turn.                                                                                                                                                                                                                                                                                         |
+| `session/cancel`                                                                                                                                             | Stops a turn in the invited conversation only.                                                                                                                                                                                                                                                                                         |
+| `session/close`                                                                                                                                              | Stops the invited conversation's turn for every member, then detaches. Unlike an operator's close, it stops no background work: a guest is told no `background` list, and can neither see nor stop the operator's background work.                                                                                                     |
+| `_hgw/session/focus`                                                                                                                                         | Accepted, answered `{}`, and ignored: read state is the operator's.                                                                                                                                                                                                                                                                    |
+| `auth/logout`                                                                                                                                                | Leaves the invited conversation and keeps the connection open for another `auth/login`; see [Guest listener](#guest-listener).                                                                                                                                                                                                         |
+| `session/new`, `session/list`, `session/delete`, `session/fork`, `session/set_config_option`, `_hgw/session/update`, `_hgw/sessions/search`, `_hgw/agents/*` | `-32601` method not found, refused before its params are decoded: ACP's code for a method that "does not exist or is not available", which these are to a guest, though the session capability promises `session/new` and `session/list`.                                                                                              |
 
 `session/prompt` and `_hgw/session/steer` refuse, with `-32602`, text that
 starts with `/` (after any leading whitespace or zero-width characters) and
@@ -772,7 +773,7 @@ history passes the plan alone.
 | `tool_call_update`          | Tool lifecycle and argument deltas                                                                                |
 | `state_update`              | Run state transitions, each with the Session's `background` list                                                  |
 | `plan_update`               | Session Todos in `_meta.hgw.todos`                                                                                |
-| `compaction_update`         | The provider compacted the conversation's context, with its summary once completed where the provider keeps one  |
+| `compaction_update`         | The provider compacted the conversation's context, with its summary once completed where the provider keeps one   |
 | `usage_update`              | Context window usage                                                                                              |
 | `session_info_update`       | Session metadata changes                                                                                          |
 | `available_commands_update` | Slash commands and capabilities in `_meta.hgw.capabilities` (`HgwAvailableCommandsMetaSchema`, `protocol/acp.ts`) |
@@ -943,7 +944,7 @@ notification.
 | `_hgw/session/focus`   | Report the exposed Session and workspace presence; answered `{}`. An absent `sessionId` changes nothing — a client may send `{}` as its liveness probe. (`HgwFocusRequestSchema`, `protocol/acp.ts`) |
 | `_hgw/sessions/search` | Find Sessions matching a query; see [Session search](#session-search) (`HgwSessionSearchMetaSchema`, `protocol/acp.ts`)                                                                              |
 | `_hgw/agents/list`     | Fetch the agent catalog                                                                                                                                                                              |
-| `_hgw/agents/update`   | Write visibility, avatar and/or `muted`; compare-and-set on the observed revision (`HgwAgentUpdateRequestSchema`, `protocol/acp.ts`)                                                                 |
+| `_hgw/agents/update`   | Write visibility, avatar, `muted`, `position`, `description`, `displayName` and/or `archived`; compare-and-set on the observed revision (`HgwAgentUpdateRequestSchema`, `protocol/acp.ts`)           |
 
 #### Session search
 
@@ -983,8 +984,9 @@ that shows the Session still reads it.
 #### Agent updates and mute
 
 `_hgw/agents/update` takes `{ agentId, revision }` and at least one of
-`visibility`, `avatar` (`null` clears it) and `muted` (`AgentUpdateFields`,
-`protocol/index.ts`); any field alone is a valid update. `muted: true` mutes
+`visibility`, `avatar` (`null` clears it), `muted`, `position`, `description`,
+`displayName` and `archived` (`AgentUpdateFields`, `protocol/index.ts`); any field alone
+is a valid update. `muted: true` mutes
 the Agent's Web Push notifications and `muted: false` unmutes them. A runtime
 that cannot store a field it is sent refuses the whole update with `-32602`
 invalid params rather than writing the rest; the SDK client reads that as an
@@ -994,7 +996,90 @@ Every `_hgw/agents/list` entry carries `muteEditable`, whether the runtime can
 store a mute for that Agent, beside `editable` and `avatarEditable`. Its
 `summary` carries `muted: true` while the Agent is muted, and no `muted` key
 when it is not. Only Hermes stores a mute; see
-[the runtime notes](runtimes/hermes.md#agent-icons-and-mute).
+[the runtime notes](runtimes/hermes.md#agent-icons-mute-and-position).
+
+#### Agent order
+
+The operator's order of Agents is stored in the runtime, beside visibility, so
+every device shows the same order. An `_hgw/agents/list` entry, and its
+`summary`, carry `position`, a non-negative integer, when the Agent has one
+(`AgentPositionSchema`, `protocol/index.ts`). The gateway lists Agents in that
+order: lowest `position` first, then every Agent without one, each group in
+the runtime's own catalog order, so equal positions keep catalog order too.
+
+Every entry carries `positionEditable`, whether the runtime can store this
+Agent's position, beside `editable` (visibility), `avatarEditable` and
+`muteEditable`; a position may be writable where visibility is not. The flag
+is optional in the schema so an older client still parses the entry; the
+gateway always sends it, and an absent flag means not writable.
+
+`_hgw/agents/update` with `position` moves one Agent; a reorder is one update
+per Agent that moves, each against that Agent's own revision. A client that
+writes the new order as positions `0, 1, 2, …` in that order gets that order
+on every runtime. Where a position is not writable the runtime refuses it
+with `-32602`. Each runtime keeps the order in its own native store:
+
+| Runtime  | Store                                                         | A `position` write                                                                                       |
+| -------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Hermes   | `ui_meta.aos.position` of the profile                         | Stores that number                                                                                       |
+| OpenClaw | The order of the authored `agents.list` entries in its config | Moves the Agent's entry to that index, clamped to the list, shifting the others; `position` is the index |
+| OpenCode | `agent.<id>.position` in OpenCode's global config             | Stores that number; the key reaches the model provider                                                   |
+
+See [Hermes](runtimes/hermes.md#agent-icons-mute-and-position),
+[OpenClaw](runtimes/openclaw.md#agent-order) and
+[OpenCode](runtimes/opencode.md#agent-order).
+
+#### Agent description and display name
+
+`_hgw/agents/update` with `description` replaces the Agent's description, the
+catalog's `summary.description`, and with `displayName` its display name, the
+catalog's `summary.name`. The gateway trims both. A description is at most
+4096 characters (`AgentDescriptionSchema`), and an empty one clears it. A
+display name is one line of 1 to 256 characters (`AgentDisplayNameSchema`);
+a blank one is refused, never read as a clear. No update renames an Agent's
+id. The update answers with the entry the runtime reads back.
+
+Every entry carries `descriptionEditable` and `displayNameEditable`, optional
+in the schema like `positionEditable` and always sent; absent means not
+writable. A runtime writes each to its native field, and a runtime whose
+Agents have no display name apart from their id offers none. Each of these
+writes travels alone: a patch that carries one beside any other field is
+refused whole with `-32602`, as an unwritable field is.
+
+| Runtime  | `description`                                        | `displayName`                                                                  |
+| -------- | ---------------------------------------------------- | ------------------------------------------------------------------------------ |
+| Hermes   | The profile's `description` (`profiles.configure`)   | The profile's Bot Mode title, `ui_meta['hermes-bots'].title` (compare-and-set) |
+| OpenClaw | The authored `agents.list` entry's `description`     | The authored entry's `identity.name`                                           |
+| OpenCode | `agent.<id>.description` in OpenCode's global config | Not writable: an OpenCode Agent has no name apart from its id                  |
+
+See [Hermes](runtimes/hermes.md#agent-description-and-display-name),
+[OpenClaw](runtimes/openclaw.md#agent-description-and-display-name) and
+[OpenCode](runtimes/opencode.md#agent-description).
+
+#### Agent archive
+
+`_hgw/agents/update` with `archived: true` archives an Agent, and with
+`archived: false` unarchives it. It travels alone, as a description does.
+An archive is the runtime's own: it never deletes the Agent, never renames
+it, and leaves its Sessions as they are, listed and readable under the
+Agent's id.
+
+An archived Agent stays in `_hgw/agents/list`, so a client can show it apart
+and unarchive it. Its entry carries `archived: true` (absent when the Agent
+is not archived) and `selectable: false`. An archived Agent belongs in no
+roster and starts no Session, whatever its `visibility`; `visibility` is
+still reported, and comes back with the Agent when it is unarchived. Every
+entry carries `archiveEditable`, optional in the schema like
+`positionEditable` and always sent; absent means not writable. An archived
+entry takes no write but `archived: false`.
+
+| Runtime  | Archive                                                                                 |
+| -------- | --------------------------------------------------------------------------------------- |
+| Hermes   | Not writable: a profile has no archive; Bot Mode's `hidden` only leaves the roster      |
+| OpenClaw | Not writable: an Agent has no archive; `agents.delete` deletes it                       |
+| OpenCode | `agent.<id>.disable` in OpenCode's global config; OpenCode then lists the Agent no more |
+
+See [OpenCode](runtimes/opencode.md#agent-archive).
 
 A `summary` may also carry `_meta`, the harness's native metadata for the
 Agent, passed through whole: the gateway neither checks nor interprets the
@@ -1050,15 +1135,15 @@ and host, and a value that only names a secret (one that starts with `$`, `<`
 or `{`, such as `$TOKEN`) stay. One masker (`maskCredentials` in
 `src/redaction.ts`) does it everywhere it is done.
 
-| Where                                                                 | Masked                                                                                                                                               |
-| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A tool call, live and replayed, on both listeners, for every runtime  | its title, arguments, result, content, streamed output, and its terminal's command and output, during its turn and after it                        |
-| A child Session, live and replayed                                    | its title, description and summary, and its own tool calls and failures as a turn's are                                                              |
-| A failed turn, live and replayed                                      | its message                                                                                                                                          |
-| A runtime's `notice`, on the operator listener (a guest is shown none) | its title and description, which a background process's completion names its command in                                                            |
-| A question a guest is shown                                           | its prompt, header, and choices; a guest's answer reaches the runtime as the choice it wrote, and an answer echoed back to a guest is masked        |
-| `requestText` in `_hgw/activity`, and every Web Push text             | the one line it shows                                                                                                                                |
-| An MCP App view                                                       | its tool input and result                                                                                                                            |
+| Where                                                                  | Masked                                                                                                                                       |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| A tool call, live and replayed, on both listeners, for every runtime   | its title, arguments, result, content, streamed output, and its terminal's command and output, during its turn and after it                  |
+| A child Session, live and replayed                                     | its title, description and summary, and its own tool calls and failures as a turn's are                                                      |
+| A failed turn, live and replayed                                       | its message                                                                                                                                  |
+| A runtime's `notice`, on the operator listener (a guest is shown none) | its title and description, which a background process's completion names its command in                                                      |
+| A question a guest is shown                                            | its prompt, header, and choices; a guest's answer reaches the runtime as the choice it wrote, and an answer echoed back to a guest is masked |
+| `requestText` in `_hgw/activity`, and every Web Push text              | the one line it shows                                                                                                                        |
+| An MCP App view                                                        | its tool input and result                                                                                                                    |
 
 A `background` list names ids alone, so it passes unmasked; every event kind
 the middleware passes as it is, it names, so a kind added later fails to
@@ -1382,23 +1467,33 @@ any other path is 404. A guest request authenticates with its invitation token
 as a Bearer `Authorization` header and reaches only its invited Agent and
 Session.
 
-| Method   | Path                                                                | Listener | Purpose                                                     |
-| -------- | ------------------------------------------------------------------- | -------- | ----------------------------------------------------------- |
-| `GET`    | `/api/v1/healthz`                                                   | operator | Liveness probe (always 200; body `{status, links, gauges}`) |
-| `GET`    | `/api/v1/readyz`                                                    | operator | Readiness probe                                             |
-| `GET`    | `/api/v1/runtime`                                                   | both     | Runtime discovery; each listener answers its own shape      |
-| `POST`   | `/api/v1/agents/:agentId/sessions/:sessionId/attachments/stage`     | both     | Stage an attachment                                         |
-| `GET`    | `/api/v1/agents/:agentId/sessions/:sessionId/artifacts/:artifactId` | both     | Download an Artifact                                        |
-| `POST`   | `/api/v1/agents/:agentId/audio/transcribe`                          | both     | Audio → text                                                |
-| `POST`   | `/api/v1/agents/:agentId/audio/speak`                               | both     | Text → audio                                                |
-| `POST`   | `/api/v1/guest-invitations`                                         | operator | Issue a guest invitation                                    |
-| `GET`    | `/api/v1/push`                                                      | operator | Push configuration, per transport                           |
-| `PUT`    | `/api/v1/push/subscriptions`                                        | operator | Register a push device                                      |
-| `DELETE` | `/api/v1/push/subscriptions`                                        | operator | Remove a push device                                        |
+| Method   | Path                                                                | Listener | Purpose                                                |
+| -------- | ------------------------------------------------------------------- | -------- | ------------------------------------------------------ |
+| `GET`    | `/api/v1/healthz`                                                   | operator | Liveness, always 200; names the gateway (see below)    |
+| `GET`    | `/api/v1/readyz`                                                    | operator | Readiness probe                                        |
+| `GET`    | `/api/v1/runtime`                                                   | both     | Runtime discovery; each listener answers its own shape |
+| `POST`   | `/api/v1/agents/:agentId/sessions/:sessionId/attachments/stage`     | both     | Stage an attachment                                    |
+| `GET`    | `/api/v1/agents/:agentId/sessions/:sessionId/artifacts/:artifactId` | both     | Download an Artifact                                   |
+| `POST`   | `/api/v1/agents/:agentId/audio/transcribe`                          | both     | Audio → text                                           |
+| `POST`   | `/api/v1/agents/:agentId/audio/speak`                               | both     | Text → audio                                           |
+| `POST`   | `/api/v1/guest-invitations`                                         | operator | Issue a guest invitation                               |
+| `GET`    | `/api/v1/push`                                                      | operator | Push configuration, per transport                      |
+| `PUT`    | `/api/v1/push/subscriptions`                                        | operator | Register a push device                                 |
+| `DELETE` | `/api/v1/push/subscriptions`                                        | operator | Remove a push device                                   |
+| `GET`    | `/api/v1/tailscale`                                                 | operator | The embedded Tailscale node's state                    |
 
 On the guest listener the operator-only routes answer 404.
 
-`/api/v1/healthz` lists each native link as `{ name, state, failure? }`:
+`/api/v1/healthz` (`HGW_HEALTH_PATH`) is how a client identifies a gateway: it
+answers `service: "harness-gw"` (`HGW_SERVICE_NAME`) and `version`, the
+gateway's release (`HGW_VERSION`), and no other server is expected to answer
+that marker. `GatewayHealthSchema` (`protocol/health.ts`) reads the marker and
+`status`, and lets the rest through. It is the one route the tailnet path
+leaves open to a request with no login, so a client can ask any address, such
+as each device on a tailnet, whether a gateway answers there before it signs
+anyone in. The marker is an HTTP addition that leaves the ACP wire alone.
+
+It also lists each native link as `{ name, state, failure? }`:
 `state` is `ready` or `lost`, and a lost link names the kind of failure that
 holds it down where its runtime knows it, `runtime_authentication_required`
 for a credential the runtime refused. A lost link makes `status` `degraded`,
@@ -1454,6 +1549,7 @@ A UI shows a view as the spec's sandbox proxy does, with
    `view` here is as the SDK client's `openMcpApp` returns it, its file
    addresses absolute; a plain `GET` of the view answers them relative to the
    listener, so resolve them against its origin first.
+
 4. Bind the view from the host page too, as the spec's "Host MUST block
    connections to undeclared domains" needs: a view shares its sandbox page's
    origin, so it can navigate that frame.
@@ -1652,6 +1748,28 @@ keeps its sandbox origin.
   client from 0.12.0 or earlier refuses a view that carries `domain`. Upgrade
   the gateway and its clients together.
 
+### Tailscale node state
+
+`GET /api/v1/tailscale` (`TailscaleStateSchema`, `protocol/tailscale.ts`;
+the SDK client's `tailscale()`) answers the embedded node's latest state, a
+union on `state`:
+
+| `state`       | Fields                                                  |
+| ------------- | ------------------------------------------------------- |
+| `off`         | none: the deployment runs no node                       |
+| `starting`    | none                                                    |
+| `needs_login` | `loginUrl`, the https sign-in URL the node returned     |
+| `running`     | `url`, `https://<the node's DNS name>`                  |
+| `failed`      | `error`, one short line that never carries a credential |
+
+The route follows the operator listener's rules: the direct path is the
+shared operator, and the tailnet path needs a login, granted the operator app
+capability when one is configured. On the guest listener it answers 404. The route is an HTTP
+addition that leaves the ACP wire, and so `_meta.hgw`, alone: a
+client calls `tailscale()` without checking `_meta.hgw.extensions`, and reads
+an older gateway's 404 as a node it cannot see. See
+[Tailscale](tailscale.md#approve-the-node) for approving the node.
+
 ### Push subscriptions
 
 A device registers through one transport, Web Push or APNs, with the shapes in
@@ -1670,15 +1788,16 @@ preference change travels.
 - **Registration** (`PUT /push/subscriptions`, `PushRegistrationSchema`), a
   union on `transport`:
 
-  | `transport`               | Fields                                                                                                                                           |
-  | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-  | `"web-push"`, or left out | `subscription`, as `PushSubscription.toJSON()` writes it                                                                                         |
+  | `transport`               | Fields                                                                                                                                            |
+  | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `"web-push"`, or left out | `subscription`, as `PushSubscription.toJSON()` writes it                                                                                          |
   | `"apns"`                  | `token`, the device token as hex, 32 to 100 bytes, in either case and kept lowercase; `environment`, `"sandbox" \| "production"`, which issued it |
 
   A registration that names no `transport` is a browser's, so a Web Push
   client sends what it always sent. Every shape is strict: a field another
   transport defines is refused. The APNs topic and the credentials the gateway
   sends with are its own configuration, never part of a registration.
+
 - **Removal** (`DELETE /push/subscriptions`, `PushUnregistrationSchema`) names
   the device by its transport's own key: `{endpoint}` for Web Push, again with
   `transport` left out or `"web-push"`, and `{transport: "apns", token}` for
@@ -1786,12 +1905,12 @@ texts as their arguments, and the app ships the strings:
   `session` (`sessionTitle`) or `agent-session` (both). A device registered
   more than 30 days ago is told no names, so it gets `none`.
 
-  | Key                                       | Arguments, in order                                         |
-  | ----------------------------------------- | ----------------------------------------------------------- |
-  | `push.<category>.title.<names>`           | the names present: `agentName`, then `sessionTitle`         |
-  | `push.<category>.body.<names>`            | the names present, as the title has them                    |
-  | `push.input.body.<names>.request`         | the names present, then `requestText`                       |
-  | `push.input.body.<names>.request-more`    | the names present, `requestText`, then `requestMore`, the number of questions after the one previewed, as a string |
+  | Key                                    | Arguments, in order                                                                                                |
+  | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+  | `push.<category>.title.<names>`        | the names present: `agentName`, then `sessionTitle`                                                                |
+  | `push.<category>.body.<names>`         | the names present, as the title has them                                                                           |
+  | `push.input.body.<names>.request`      | the names present, then `requestText`                                                                              |
+  | `push.input.body.<names>.request-more` | the names present, `requestText`, then `requestMore`, the number of questions after the one previewed, as a string |
 
   A request preview travels on `input` alone, so the full list is 32 keys:
 

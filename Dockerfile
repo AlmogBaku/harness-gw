@@ -20,6 +20,10 @@ WORKDIR /app
 # On the default library path, so the gateway opens it by name.
 COPY --from=libtailscale /out/libtailscale.so /usr/local/lib/libtailscale.so
 RUN ldconfig
+# `harness-gw <command>` on the PATH, for `docker exec <gateway> harness-gw
+# tailscale login` and the other commands.
+RUN printf '#!/bin/sh\nexec bun run /app/src/cli.ts "$@"\n' > /usr/local/bin/harness-gw \
+ && chmod 0755 /usr/local/bin/harness-gw
 COPY package.json bun.lock ./
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile --ignore-scripts

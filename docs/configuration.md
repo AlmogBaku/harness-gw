@@ -41,22 +41,22 @@ files named by the config; `serve` reads those at start.
 
 ### Top level
 
-| Field             | Type                  | Default                       | Description                                                                                                                    |
-| ----------------- | --------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `version`         | `1`                   | —                             | Schema version; must be `1`.                                                                                                   |
-| `deploymentId`    | string                | —                             | Identifier for this deployment. Alphanumeric, dots, hyphens, underscores; 1–128 characters; must start with a letter or digit. |
-| `listen`          | [Listener](#listener) | host `127.0.0.1`, port `4100` | Operator listener address.                                                                                                     |
-| `publicOrigin`    | URL                   | —                             | The HTTPS or loopback HTTP origin clients connect to. No path, query, or fragment.                                             |
-| `allowedOrigins`  | URL[]                 | `[publicOrigin]`              | Exact browser origins the operator listener accepts, and the only hosts it answers besides loopback. 1–16 entries.             |
-| `runtime`         | [Runtime](#runtime)   | —                             | The one native runtime this gateway fronts.                                                                                    |
-| `limits`          | [Limits](#limits)     | see below                     | Concurrency and queue limits.                                                                                                  |
-| `guest`           | [Guest](#guest)       | absent                        | Optional separate guest listener.                                                                                              |
-| `push`            | [Push](#push)         | absent                        | Optional push delivery, through Web Push, APNs, or both.                                                                       |
-| `tailscale`       | [Tailscale](#tailscale) | absent                      | Optional embedded Tailscale node that gives a listener a tailnet path.                                                         |
-| `voice`           | [Voice](#voice)       | absent                        | Optional transcription and speech synthesis.                                                                                   |
-| `mcpApps`         | [McpApps](#mcpapps)   | absent                        | Optional MCP App file rules and fallback server config.                                                                        |
-| `log`             | `{ level }`           | `{ level: "info" }`           | Log level: `debug`, `info`, `warn`, or `error`.                                                                                |
-| `shutdownGraceMs` | integer               | `5000`                        | Milliseconds the gateway drains in-flight requests before forcing shutdown. 100–300000.                                        |
+| Field             | Type                    | Default                       | Description                                                                                                                    |
+| ----------------- | ----------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `version`         | `1`                     | —                             | Schema version; must be `1`.                                                                                                   |
+| `deploymentId`    | string                  | —                             | Identifier for this deployment. Alphanumeric, dots, hyphens, underscores; 1–128 characters; must start with a letter or digit. |
+| `listen`          | [Listener](#listener)   | host `127.0.0.1`, port `4100` | Operator listener address.                                                                                                     |
+| `publicOrigin`    | URL                     | —                             | The HTTPS or loopback HTTP origin clients connect to. No path, query, or fragment.                                             |
+| `allowedOrigins`  | URL[]                   | `[publicOrigin]`              | Exact browser origins the operator listener accepts, and the only hosts it answers besides loopback. 1–16 entries.             |
+| `runtime`         | [Runtime](#runtime)     | —                             | The one native runtime this gateway fronts.                                                                                    |
+| `limits`          | [Limits](#limits)       | see below                     | Concurrency and queue limits.                                                                                                  |
+| `guest`           | [Guest](#guest)         | absent                        | Optional separate guest listener.                                                                                              |
+| `push`            | [Push](#push)           | absent                        | Optional push delivery, through Web Push, APNs, or both.                                                                       |
+| `tailscale`       | [Tailscale](#tailscale) | absent                        | Optional embedded Tailscale node that gives a listener a tailnet path.                                                         |
+| `voice`           | [Voice](#voice)         | absent                        | Optional transcription and speech synthesis.                                                                                   |
+| `mcpApps`         | [McpApps](#mcpapps)     | absent                        | Optional MCP App file rules and fallback server config.                                                                        |
+| `log`             | `{ level }`             | `{ level: "info" }`           | Log level: `debug`, `info`, `warn`, or `error`.                                                                                |
+| `shutdownGraceMs` | integer                 | `5000`                        | Milliseconds the gateway drains in-flight requests before forcing shutdown. 100–300000.                                        |
 
 ### Listener
 
@@ -79,10 +79,10 @@ Used for both `listen` and `guest.listen`.
 
 #### `kind: "hermes"`
 
-| Field           | Type     | Default  | Description                                                                                                            |
-| --------------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `baseUrl`       | HTTP URL | —        | The Hermes gateway's Webapp listener address (`hermes gateway run`, `webapp.host` and `webapp.port`), e.g. `http://127.0.0.1:9119`. A standalone dashboard is refused. |
-| `tokenFile`     | path     | —        | Absolute path to a file containing the Hermes server token.                                                            |
+| Field           | Type     | Default  | Description                                                                                                                                                                                                                                                                                                            |
+| --------------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `baseUrl`       | HTTP URL | —        | The Hermes gateway's Webapp listener address (`hermes gateway run`, `webapp.host` and `webapp.port`), e.g. `http://127.0.0.1:9119`. A standalone dashboard is refused.                                                                                                                                                 |
+| `tokenFile`     | path     | —        | Absolute path to a file containing the Hermes server token.                                                                                                                                                                                                                                                            |
 | `sessionIdleMs` | integer  | `300000` | Milliseconds after the last subscriber disconnects before the gateway releases a warm Session attachment, and before it discards a Session it created that nobody prompted. It is also how long an untouched, untitled Session this gateway created must sit idle before a list read may sweep it away. 1000–86400000. |
 
 #### `kind: "opencode"`
@@ -138,15 +138,15 @@ Optional push delivery. `stateDir` and at least one of `vapid` (Web Push) or
 `apns` must be present; a transport's fields are set together or not at all.
 A deployment may send through either transport alone, or both.
 
-| Field                  | Type   | Description                                                                                                                       |
-| ---------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------- |
-| `stateDir`             | path   | Absolute path to the directory where push devices of every transport are stored.                                                 |
-| `vapid.subject`        | string | VAPID contact URI: a `mailto:` address or an `https:` URL.                                                                        |
-| `vapid.privateKeyFile` | path   | Absolute path to the VAPID private key file. The public key is derived from it at startup.                                        |
-| `apns.privateKeyFile`  | path   | Absolute path to the APNs token-signing key, the `.p8` file Apple issues: a PKCS#8 PEM holding one P-256 key, owner-only.         |
-| `apns.keyId`           | string | That key's id: ten uppercase letters and digits.                                                                                  |
-| `apns.teamId`          | string | The Apple developer team id the key belongs to: ten uppercase letters and digits.                                                 |
-| `apns.topic`           | string | The app's bundle id, which every notification is for (e.g. `com.example.app`).                                                   |
+| Field                  | Type   | Description                                                                                                               |
+| ---------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `stateDir`             | path   | Absolute path to the directory where push devices of every transport are stored.                                          |
+| `vapid.subject`        | string | VAPID contact URI: a `mailto:` address or an `https:` URL.                                                                |
+| `vapid.privateKeyFile` | path   | Absolute path to the VAPID private key file. The public key is derived from it at startup.                                |
+| `apns.privateKeyFile`  | path   | Absolute path to the APNs token-signing key, the `.p8` file Apple issues: a PKCS#8 PEM holding one P-256 key, owner-only. |
+| `apns.keyId`           | string | That key's id: ten uppercase letters and digits.                                                                          |
+| `apns.teamId`          | string | The Apple developer team id the key belongs to: ten uppercase letters and digits.                                         |
+| `apns.topic`           | string | The app's bundle id, which every notification is for (e.g. `com.example.app`).                                            |
 
 The gateway reads each key file once at startup and fails to start on one it
 cannot read; a key's contents never appear in configuration output, errors,
@@ -176,29 +176,29 @@ tailscale:
   hostname: aos
   stateDir: /var/lib/harness-gw/tailscale
   authKeyFile: /run/secrets/tailscale-auth-key
-  operatorCapability: example.com/cap/aos-operator
+  operatorCapability: example.com/cap/aos-operator # optional; see below
   operator: { mode: serve, web: http://web:4200 } # mode: off | serve | funnel
   guest: { mode: off, web: http://web:4201 }
 ```
 
-| Field                | Type   | Description                                                                                                                                                       |
-| -------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hostname`           | string | The node's name on the tailnet, one DNS label: the node is `<hostname>.<tailnet>.ts.net`.                                                                         |
-| `stateDir`           | path   | Absolute path where the node keeps its keys and state. Keep it across restarts, or the node signs in again as a new machine.                                    |
-| `authKeyFile`        | path   | Optional. Absolute path to a Tailscale auth key, read once, used for the node's first sign-in. Without one the gateway logs a sign-in URL (`tailscale.sign_in_required`). |
-| `operatorCapability` | string | The app capability a tailnet login needs to be an operator, a grant's `domain/path` name, such as `example.com/cap/aos-operator`.                                 |
-| `operator.mode`      | enum   | `off` (default), `serve` (the tailnet), or `funnel` (the tailnet and the public internet).                                                                        |
-| `operator.web`       | URL    | The web app Serve sends every path outside `/api/v1/` to, and the MCP App sandbox's upstream. Required when any listener is on the tailnet.                       |
-| `guest.mode`         | enum   | As `operator.mode`; needs the `guest` block.                                                                                                                      |
-| `guest.web`          | URL    | The guest web app. Required when `guest.mode` is not `off`.                                                                                                       |
+| Field                | Type   | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| -------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hostname`           | string | Optional. The node's name on the tailnet, one DNS label: the node is `<hostname>.<tailnet>.ts.net`. Absent, the machine's hostname: its first label, lowercased, every character outside `a-z`, `0-9` and `-` made `-`, no `-` at either end, with `-harness-gw` added and cut to 63 characters (host `build-01.example.com` gives `build-01-harness-gw`; a hostname that leaves nothing gives `harness-gw`). In a container on a bridge network the hostname is the container id, so set `hostname` here or the container's own hostname (Compose `hostname:`). |
+| `stateDir`           | path   | Absolute path where the node keeps its keys and state. Keep it across restarts, or the node signs in again as a new machine.                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `authKeyFile`        | path   | Optional. Absolute path to a Tailscale auth key, read once, used for the node's first sign-in. Without one a person approves the node ([Approve the node](tailscale.md#approve-the-node)).                                                                                                                                                                                                                                                                                                                                                  |
+| `operatorCapability` | string | Optional. The app capability a tailnet login needs to be an operator, a grant's `domain/path` name, such as `example.com/cap/aos-operator`. Absent, every tailnet login the policy lets reach the node is an operator: fine on a personal tailnet; on a shared one, set it and grant it ([Tailscale](tailscale.md#2-grant-the-operator-app-capability-on-a-shared-tailnet)).                                                                                                                                                                |
+| `operator.mode`      | enum   | `off` (default), `serve` (the tailnet), or `funnel` (the tailnet and the public internet).                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `operator.web`       | URL    | The web app Serve sends every path outside `/api/v1/` to, and the MCP App sandbox's upstream. Required when any listener is on the tailnet.                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `guest.mode`         | enum   | As `operator.mode`; needs the `guest` block.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `guest.web`          | URL    | The guest web app. Required when `guest.mode` is not `off`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 What the node serves, on `<hostname>.<tailnet>.ts.net`:
 
-| Port    | Served when                    | `/api/v1/`                                     | Everything else  |
-| ------- | ------------------------------ | ---------------------------------------------- | ---------------- |
-| `443`   | `operator.mode` is not `off`   | the operator tailnet endpoint                  | `operator.web`   |
-| `10000` | `guest.mode` is not `off`      | the guest listener's own port                  | `guest.web`      |
-| `8443`  | any listener is on the tailnet | —                                              | `operator.web` (the MCP App sandbox) |
+| Port    | Served when                    | `/api/v1/`                    | Everything else                      |
+| ------- | ------------------------------ | ----------------------------- | ------------------------------------ |
+| `443`   | `operator.mode` is not `off`   | the operator tailnet endpoint | `operator.web`                       |
+| `10000` | `guest.mode` is not `off`      | the guest listener's own port | `guest.web`                          |
+| `8443`  | any listener is on the tailnet | —                             | `operator.web` (the MCP App sandbox) |
 
 Funnel opens a port only for a listener in `funnel` mode, and the sandbox port
 when any listener is. The serve configuration is set again on every start.
@@ -206,10 +206,12 @@ when any listener is. The serve configuration is set again on every start.
 **Identity on the operator listener.** Serve sends operator API requests to an
 internal endpoint on `127.0.0.1`, on a port the OS assigns, which only the
 embedded node can reach. There, and nowhere else, the gateway trusts the
-Tailscale identity headers (the trusted proxy check is that loopback bind): a
-login with `operatorCapability` is the principal `operator:<login>`; a login
-without it is refused 403 `forbidden` (authorization); a request with no login,
-which includes every Funnel request, is refused 401 `unauthenticated`
+Tailscale identity headers (the trusted proxy check is that loopback bind).
+Without `operatorCapability`, every login is the principal `operator:<login>`.
+With it, a login granted it is `operator:<login>`, a login without it is
+refused 403 `forbidden` (authorization), and Serve forwards the capability
+header to that endpoint. Either way a request with no login, which includes a
+tagged device and every Funnel request, is refused 401 `unauthenticated`
 (authentication). `/api/v1/healthz` stays open. The listener's direct port
 (`listen`) never reads `Tailscale-*` headers: whoever reaches it is the shared
 `operator`, as before. The guest listener never reads them either; guests use
@@ -263,16 +265,16 @@ Inherits shared fields. Additional fields:
 
 ### McpApps
 
-| Field                             | Type      | Description                                                                                                                                                                                                           |
-| --------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fallback.servers`                | map       | Per-server overrides for the gateway's own MCP client (used when the runtime has no native MCP Apps API). Keys are server names as the runtime reports them.                                                          |
-| `fallback.servers.<name>.url`     | HTTP URL  | Override the URL the gateway connects to for this server (e.g. an address the gateway reaches when it does not share the runtime's loopback). Kept as its WHATWG serialization with no trailing slash, the form a view's stable origin key hashes.                          |
-| `fallback.servers.<name>.headers` | map       | Per-header secret files. Each key is an HTTP header name; each value is `{ file: "/absolute/path" }`. The file's whole content becomes the header value. `url` must be HTTPS or loopback when headers are configured. |
-| `files.servers`                   | string[]  | MCP servers whose tool calls may serve files to App views. Max 64.                                                                                                                                                    |
-| `files.operator`                  | FolderSet | File access rules for operator connections.                                                                                                                                                                           |
-| `files.guest`                     | FolderSet | File access rules for guest connections.                                                                                                                                                                              |
-| `files.viewer.server`             | string    | MCP server that serves the Artifact viewer resource.                                                                                                                                                                  |
-| `files.viewer.resource`           | string    | `ui://` resource URI the viewer opens (e.g. `ui://aos-ui/artifact`).                                                                                                                                                  |
+| Field                             | Type      | Description                                                                                                                                                                                                                                        |
+| --------------------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fallback.servers`                | map       | Per-server overrides for the gateway's own MCP client (used when the runtime has no native MCP Apps API). Keys are server names as the runtime reports them.                                                                                       |
+| `fallback.servers.<name>.url`     | HTTP URL  | Override the URL the gateway connects to for this server (e.g. an address the gateway reaches when it does not share the runtime's loopback). Kept as its WHATWG serialization with no trailing slash, the form a view's stable origin key hashes. |
+| `fallback.servers.<name>.headers` | map       | Per-header secret files. Each key is an HTTP header name; each value is `{ file: "/absolute/path" }`. The file's whole content becomes the header value. `url` must be HTTPS or loopback when headers are configured.                              |
+| `files.servers`                   | string[]  | MCP servers whose tool calls may serve files to App views. Max 64.                                                                                                                                                                                 |
+| `files.operator`                  | FolderSet | File access rules for operator connections.                                                                                                                                                                                                        |
+| `files.guest`                     | FolderSet | File access rules for guest connections.                                                                                                                                                                                                           |
+| `files.viewer.server`             | string    | MCP server that serves the Artifact viewer resource.                                                                                                                                                                                               |
+| `files.viewer.resource`           | string    | `ui://` resource URI the viewer opens (e.g. `ui://aos-ui/artifact`).                                                                                                                                                                               |
 
 Each `FolderSet` (`files.operator` and `files.guest`) accepts:
 

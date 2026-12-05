@@ -39,8 +39,9 @@ import { openPushRegistrations } from "./push/registrations"
 import { createPushSender } from "./push/sender"
 import { deriveVapidPublicKey } from "./push/vapid"
 import type { OriginPolicy } from "./origins"
+import type { TailscaleState } from "../protocol/tailscale"
 import { createOperatorPrincipals } from "./tailscale/identity"
-import { tailnetOrigins } from "./tailscale/serve-config"
+import { tailnetOriginsUpdater } from "./tailscale/serve-config"
 import { CredentialValues } from "./redaction"
 import { appFileSettings, type AppFileOptions } from "./routes/app-files"
 import {
@@ -455,6 +456,16 @@ export async function createConfiguredGateway(
    * it identified, and every other request is the shared operator.
    */
   const operatorPrincipals = createOperatorPrincipals()
+  /**
+   * The node's state as the operator listener reports it: `off` where no node
+   * runs, `starting` until `serve` starts the node and observes it.
+   */
+  const nodeRuns =
+    config.tailscale !== undefined &&
+    (config.tailscale.operator.mode !== "off" ||
+      config.tailscale.guest.mode !== "off")
+  let readTailscale = (): TailscaleState =>
+    nodeRuns ? { state: "starting" } : { state: "off" }
   const acpService = createOperatorAcpService({
     runtimeInstance,
     attachmentStages,
@@ -470,6 +481,7 @@ export async function createConfiguredGateway(
     attachmentStages,
     files,
     principalOf: operatorPrincipals.principalOf,
+    tailscale: () => readTailscale(),
     ...(push
       ? {
           push: {
@@ -524,8 +536,9 @@ export async function createConfiguredGateway(
 
   /**
    * Each listener's origins: the configured ones, and once the node runs, its
-   * tailnet origin where the listener is on the tailnet. The policy reads the
-   * list on every request, so an origin added later holds from then on.
+   * tailnet origin for its latest DNS name where the listener is on the
+   * tailnet. The policy reads the list on every request, so an origin changed
+   * later holds from then on.
    */
   const operatorOrigins = [...listenerOrigins(config)]
   const guestOrigins = config.guest ? [...listenerOrigins(config.guest)] : []
@@ -556,16 +569,18 @@ export async function createConfiguredGateway(
             identify: operatorPrincipals.identifyTailnet(
               tailscale.operatorCapability
             ),
-            /** Adds the node's tailnet origins, once it runs under `dnsName`. */
-            addOrigins(dnsName: string) {
-              const added = tailnetOrigins(tailscale, dnsName)
-              for (const [origins, more] of [
-                [operatorOrigins, added.operator],
-                [guestOrigins, added.guest],
-              ] as const)
-                for (const origin of more)
-                  if (!origins.includes(origin)) origins.push(origin)
+            /** Reports the started node's state from now on. */
+            observe(state: () => TailscaleState) {
+              readTailscale = state
             },
+            /**
+             * Sets the node's tailnet origins each time it runs under
+             * `dnsName`, replacing those of the name it ran under before.
+             */
+            setOrigins: tailnetOriginsUpdater(tailscale, {
+              operator: operatorOrigins,
+              guest: guestOrigins,
+            }),
           },
         }
       : {}),

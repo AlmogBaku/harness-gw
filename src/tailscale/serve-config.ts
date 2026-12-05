@@ -35,7 +35,7 @@ const onTailnet = (mode: TailnetMode) => mode !== "off"
  * The Serve configuration for this deployment, given the node's DNS name.
  * Each listener on the tailnet gets its own HTTPS port: its API to the
  * gateway and every other path to its web app. Only the operator API forwards
- * the operator app capability. The sandbox port serves the operator's web app
+ * the operator app capability, and only when one is configured. The sandbox port serves the operator's web app
  * whenever any listener is on the tailnet, and Funnel opens exactly the ports
  * of the listeners in `funnel` mode, plus the sandbox when any is.
  */
@@ -65,7 +65,9 @@ export function serveConfig(
       {
         [`${HGW_API_PREFIX}/`]: {
           Proxy: api(targets.operatorEndpoint),
-          AcceptAppCaps: [tailscale.operatorCapability],
+          ...(tailscale.operatorCapability === undefined
+            ? {}
+            : { AcceptAppCaps: [tailscale.operatorCapability] }),
         },
         "/": { Proxy: operator.web! },
       },
@@ -105,5 +107,35 @@ export function tailnetOrigins(
     guest: onTailnet(tailscale.guest.mode)
       ? [`https://${dnsName}:${TAILNET_PORTS.guest}`]
       : [],
+  }
+}
+
+/**
+ * Keeps each listener's origin list holding the node's tailnet origins for
+ * the DNS name it was last called with: a changed name's origins replace the
+ * previous name's, which are removed, rather than adding up. An origin the
+ * list held before (a configured one) is never removed.
+ */
+export function tailnetOriginsUpdater(
+  tailscale: TailscaleConfig,
+  lists: { operator: string[]; guest: string[] }
+) {
+  let added: { operator: string[]; guest: string[] } = {
+    operator: [],
+    guest: [],
+  }
+  return (dnsName: string) => {
+    const next = tailnetOrigins(tailscale, dnsName)
+    const nowAdded: typeof added = { operator: [], guest: [] }
+    for (const key of ["operator", "guest"] as const) {
+      const list = lists[key]
+      for (const origin of added[key]) list.splice(list.indexOf(origin), 1)
+      for (const origin of next[key])
+        if (!list.includes(origin)) {
+          list.push(origin)
+          nowAdded[key].push(origin)
+        }
+    }
+    added = nowAdded
   }
 }

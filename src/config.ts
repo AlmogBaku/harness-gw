@@ -155,19 +155,25 @@ const TailnetListenerSchema = z.strictObject({
 })
 
 /**
- * The embedded Tailscale node: its name on the tailnet, its state, the auth
+ * The embedded Tailscale node: its name on the tailnet (absent, the machine's
+ * hostname with `-harness-gw`, `src/tailscale/node-name.ts`), its state, the auth
  * key it may first sign in with, the app capability that makes a login an
- * operator (a grant's `domain/path` name), and each listener's tailnet path.
+ * operator (a grant's `domain/path` name; absent, every tailnet login that
+ * reaches the node is one), and each listener's tailnet path.
  */
 const TailscaleSchema = z
   .strictObject({
-    hostname: z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u),
+    hostname: z
+      .string()
+      .regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u)
+      .optional(),
     stateDir: AbsoluteDirectorySchema,
     authKeyFile: AbsoluteSecretFileSchema.optional(),
     operatorCapability: z
       .string()
       .max(256)
-      .regex(/^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[A-Za-z0-9._~/-]+$/u),
+      .regex(/^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[A-Za-z0-9._~/-]+$/u)
+      .optional(),
     operator: TailnetListenerSchema.default({ mode: "off" }),
     guest: TailnetListenerSchema.default({ mode: "off" }),
   })

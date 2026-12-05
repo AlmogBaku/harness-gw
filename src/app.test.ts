@@ -228,6 +228,22 @@ describe("gateway", () => {
     expect(response.status).toBe(404)
   })
 
+  it("answers the Tailscale node's state on the operator listener, off where no node runs", async () => {
+    const runtime = new HermesServerAdapter({ request: vi.fn() })
+    const running = {
+      state: "running",
+      url: "https://aos.tail1234.ts.net",
+    } as const
+
+    const off = await app(runtime).request(`${origin}/api/v1/tailscale`)
+    const on = await app(runtime, { tailscale: () => running }).request(
+      `${origin}/api/v1/tailscale`
+    )
+
+    await expect(off.json()).resolves.toEqual({ state: "off" })
+    await expect(on.json()).resolves.toEqual(running)
+  })
+
   it("serves no browser wire beside runtime discovery and content", async () => {
     const runtime = new HermesServerAdapter({ request: vi.fn() })
     const gateway = app(runtime)

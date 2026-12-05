@@ -353,18 +353,27 @@ describe("gateway configuration and secret boundary", () => {
       )
   })
 
-  it("accepts a tailscale block, each listener off unless named", () => {
+  it("accepts a tailscale block, its hostname optional and each listener off unless named", () => {
     const parsed = parseGatewayConfig({
       ...validConfig(),
       tailscale: validTailscale(),
     }).tailscale
     expect(parsed).toEqual(validTailscale())
     const bare: Partial<ReturnType<typeof validTailscale>> = validTailscale()
+    delete bare.hostname
+    delete bare.operatorCapability
     delete bare.operator
     delete bare.guest
-    expect(
-      parseGatewayConfig({ ...validConfig(), tailscale: bare }).tailscale
-    ).toMatchObject({ operator: { mode: "off" }, guest: { mode: "off" } })
+    const parsedBare = parseGatewayConfig({
+      ...validConfig(),
+      tailscale: bare,
+    }).tailscale
+    expect(parsedBare).toMatchObject({
+      operator: { mode: "off" },
+      guest: { mode: "off" },
+    })
+    expect(parsedBare).not.toHaveProperty("hostname")
+    expect(parsedBare).not.toHaveProperty("operatorCapability")
   })
 
   it.each([

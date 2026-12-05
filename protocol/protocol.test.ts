@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 
 import {
   AgentAvatarSchema,
+  AgentCatalogEntrySchema,
   AgentCatalogResponseSchema,
   AgentUpdateRequestSchema,
   INTERACTION_PROTOCOL,
@@ -540,6 +541,14 @@ describe("AOS v1 normalized protocol", () => {
     expect(
       AgentUpdateRequestSchema.parse({ muted: false, revision: "rev-1" })
     ).toEqual({ muted: false, revision: "rev-1" })
+    expect(
+      AgentUpdateRequestSchema.parse({ position: 0, revision: "rev-1" })
+    ).toEqual({ position: 0, revision: "rev-1" })
+    for (const position of [-1, 1.5, "2", null])
+      expect(
+        AgentUpdateRequestSchema.safeParse({ position, revision: "rev-1" })
+          .success
+      ).toBe(false)
     expect(() =>
       AgentUpdateRequestSchema.parse({ visibility: "hidden" })
     ).toThrow()
@@ -550,6 +559,55 @@ describe("AOS v1 normalized protocol", () => {
     expect(() =>
       AgentUpdateRequestSchema.parse({ name: "Renamed", revision: "rev-1" })
     ).toThrow()
+  })
+
+  it("trims a written description and display name, lets an empty description clear, and refuses a blank or multi-line name", () => {
+    const parse = (fields: Record<string, unknown>) =>
+      AgentUpdateRequestSchema.safeParse({ ...fields, revision: "rev-1" })
+
+    expect(parse({ description: "  Finds sources  " }).data).toEqual({
+      description: "Finds sources",
+      revision: "rev-1",
+    })
+    expect(parse({ description: "" }).data?.description).toBe("")
+    expect(parse({ displayName: " Researcher " }).data?.displayName).toBe(
+      "Researcher"
+    )
+    for (const fields of [
+      { description: "x".repeat(4097) },
+      { displayName: "" },
+      { displayName: "   " },
+      { displayName: "x".repeat(257) },
+      { displayName: "Two\nlines" },
+      { displayName: 7 },
+    ])
+      expect(parse(fields).success).toBe(false)
+  })
+
+  it("takes an archive or an unarchive as a write of its own, and flags only an archived entry", () => {
+    expect(
+      AgentUpdateRequestSchema.parse({ archived: false, revision: "rev-1" })
+    ).toEqual({ archived: false, revision: "rev-1" })
+    expect(
+      AgentUpdateRequestSchema.safeParse({ archived: "yes", revision: "rev-1" })
+        .success
+    ).toBe(false)
+    const entry = {
+      summary: { kind: "ready", id: "agent-a", name: "Agent A" },
+      visibility: "visible",
+      selectable: false,
+      editable: false,
+      avatarEditable: false,
+      muteEditable: false,
+      archiveEditable: true,
+      revision: "rev-1",
+    }
+    expect(
+      AgentCatalogEntrySchema.safeParse({ ...entry, archived: true }).success
+    ).toBe(true)
+    expect(
+      AgentCatalogEntrySchema.safeParse({ ...entry, archived: false }).success
+    ).toBe(false)
   })
 
   it("addresses an ACP Agent update by agentId", () => {
@@ -573,6 +631,20 @@ describe("AOS v1 normalized protocol", () => {
         muted: true,
       })
     ).toEqual({ agentId: "agent-a", revision: "rev-1", muted: true })
+    expect(
+      HgwAgentUpdateRequestSchema.parse({
+        agentId: "agent-a",
+        revision: "rev-1",
+        position: 3,
+      })
+    ).toEqual({ agentId: "agent-a", revision: "rev-1", position: 3 })
+    expect(
+      HgwAgentUpdateRequestSchema.safeParse({
+        agentId: "agent-a",
+        revision: "rev-1",
+        position: -1,
+      }).success
+    ).toBe(false)
     expect(() =>
       HgwAgentUpdateRequestSchema.parse({ revision: "r", avatar: null })
     ).toThrow()

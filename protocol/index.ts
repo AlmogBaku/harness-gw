@@ -103,6 +103,33 @@ export const AgentAvatarSchema = z
   .string()
   .regex(/^[a-z0-9-]{1,32}\/[a-z0-9-]{1,32}$/)
 
+/**
+ * An Agent's place in the operator's order: lower comes first, and an Agent
+ * without one comes after every Agent with one, in catalog order. Runtimes
+ * store it in their native per-Agent slot, as they store visibility.
+ */
+export const AgentPositionSchema = z.number().int().nonnegative()
+
+/**
+ * An Agent's description as an update writes it: trimmed, at most 4096
+ * characters, the bound the catalog's own `description` carries. An empty
+ * string clears it.
+ */
+export const AgentDescriptionSchema = z.string().trim().max(4096)
+
+/**
+ * An Agent's display name as an update writes it: one trimmed line of 1 to 256
+ * characters, the bound the catalog's own `name` carries. It is never the
+ * Agent's id, which no update renames.
+ */
+export const AgentDisplayNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  // One line: no control character, so no line break.
+  .refine((value) => !/\p{Cc}/u.test(value), "One line of text")
+
 const AgentSummarySchema = z.strictObject({
   kind: z.literal("ready"),
   id: IdentifierSchema,
@@ -116,6 +143,8 @@ const AgentSummarySchema = z.strictObject({
   avatar: AgentAvatarSchema.optional(),
   /** The operator muted the Agent's notifications; absent when not. */
   muted: z.literal(true).optional(),
+  /** The Agent's place in the operator's order; absent when it has none. */
+  position: AgentPositionSchema.optional(),
   /**
    * The harness's own Agent metadata, passed through unread: the gateway never
    * looks inside it, so it is unvalidated harness data.
@@ -126,6 +155,8 @@ const AgentSummarySchema = z.strictObject({
 export const AgentCatalogEntrySchema = z.strictObject({
   summary: AgentSummarySchema,
   visibility: z.enum(["visible", "hidden"]),
+  /** The summary's `position`, beside the visibility it is stored with. */
+  position: AgentPositionSchema.optional(),
   selectable: z.boolean(),
   /** The visibility switch is shown. */
   editable: z.boolean(),
@@ -133,6 +164,33 @@ export const AgentCatalogEntrySchema = z.strictObject({
   avatarEditable: z.boolean(),
   /** The runtime can store whether this Agent is muted. */
   muteEditable: z.boolean(),
+  /**
+   * The runtime can store this Agent's `position`. Optional so a client built
+   * before it still parses an entry; an absent flag means it cannot.
+   */
+  positionEditable: z.boolean().optional(),
+  /**
+   * The runtime can store this Agent's description (`summary.description`).
+   * Optional like `positionEditable`; absent means it cannot.
+   */
+  descriptionEditable: z.boolean().optional(),
+  /**
+   * The runtime can store this Agent's display name (`summary.name`), a name
+   * of its own apart from the id. Optional like `positionEditable`; absent
+   * means it cannot.
+   */
+  displayNameEditable: z.boolean().optional(),
+  /**
+   * The runtime archived the Agent: it stays listed so it can be unarchived,
+   * is never selectable, and belongs in no roster whatever its visibility.
+   * Absent when it is not archived.
+   */
+  archived: z.literal(true).optional(),
+  /**
+   * The runtime can archive this Agent and unarchive it. Optional like
+   * `positionEditable`; absent means it cannot.
+   */
+  archiveEditable: z.boolean().optional(),
   revision: IdentifierSchema,
 })
 export type AgentCatalogEntry = z.infer<typeof AgentCatalogEntrySchema>
@@ -149,6 +207,14 @@ export const AgentUpdateFields = {
   avatar: AgentAvatarSchema.nullable().optional(),
   /** Mutes the Agent's notifications, or with `false` unmutes them. */
   muted: z.boolean().optional(),
+  /** Moves the Agent to this place in the operator's order. */
+  position: AgentPositionSchema.optional(),
+  /** Replaces the Agent's description; an empty string clears it. */
+  description: AgentDescriptionSchema.optional(),
+  /** Replaces the Agent's display name; its id never changes. */
+  displayName: AgentDisplayNameSchema.optional(),
+  /** Archives the Agent, or with `false` unarchives it; never deletes it. */
+  archived: z.boolean().optional(),
   revision: IdentifierSchema,
 }
 
@@ -157,17 +223,28 @@ export function writesAgentField(value: {
   visibility?: unknown
   avatar?: unknown
   muted?: unknown
+  position?: unknown
+  description?: unknown
+  displayName?: unknown
+  archived?: unknown
 }) {
   return (
     value.visibility !== undefined ||
     value.avatar !== undefined ||
-    value.muted !== undefined
+    value.muted !== undefined ||
+    value.position !== undefined ||
+    value.description !== undefined ||
+    value.displayName !== undefined ||
+    value.archived !== undefined
   )
 }
 
 export const AgentUpdateRequestSchema = z
   .strictObject(AgentUpdateFields)
-  .refine(writesAgentField, "At least one of visibility, avatar, muted")
+  .refine(
+    writesAgentField,
+    "At least one of visibility, avatar, muted, position, description, displayName, archived"
+  )
 export type AgentUpdateRequest = z.infer<typeof AgentUpdateRequestSchema>
 /** The fields an Agent update writes, without its observed revision. */
 export type AgentUpdatePatch = Omit<AgentUpdateRequest, "revision">

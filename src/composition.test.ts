@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
+import { version as packageVersion } from "../package.json"
 import { captureLogs } from "../test/support/log-capture"
 import type { HermesRpcTransport } from "./adapters/hermes/adapter"
 import { createHermesRuntime } from "./adapters/hermes/factory"
@@ -673,7 +674,7 @@ describe("configured gateway composition", () => {
     })
   })
 
-  it("keeps liveness up with a native link down and reports rejected Hermes credentials as not ready", async () => {
+  it("keeps liveness up, naming the gateway, with a native link down and reports rejected Hermes credentials as not ready", async () => {
     const configured = await createConfiguredGateway(await configuration(), {
       runtimeFactory: hermesRuntimeFactory(() => ({
         request: vi.fn(async () => {
@@ -692,7 +693,10 @@ describe("configured gateway composition", () => {
       "https://aos.example.test/api/v1/healthz"
     )
     expect(health.status).toBe(200)
+    // The marker a client identifies a gateway by, then the link's health.
     await expect(health.json()).resolves.toEqual({
+      service: "harness-gw",
+      version: packageVersion,
       status: "degraded",
       links: [
         {

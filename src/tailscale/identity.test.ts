@@ -8,9 +8,12 @@ const LOGIN = "dana@example.com"
 const GRANTED = JSON.stringify({ [CAPABILITY]: [{}] })
 
 describe("tailnet identity", () => {
-  it.each<[string, string, Record<string, string>, unknown]>([
+  it.each<
+    [string, string | undefined, string, Record<string, string>, unknown]
+  >([
     [
       "a login with the operator capability",
+      CAPABILITY,
       "/api/v1/acp",
       {
         "tailscale-user-login": LOGIN,
@@ -20,12 +23,14 @@ describe("tailnet identity", () => {
     ],
     [
       "a login without the capability header",
+      CAPABILITY,
       "/api/v1/acp",
       { "tailscale-user-login": LOGIN },
       { kind: "refused", status: 403, code: "forbidden" },
     ],
     [
       "a login granted other capabilities only",
+      CAPABILITY,
       "/api/v1/acp",
       {
         "tailscale-user-login": LOGIN,
@@ -37,6 +42,7 @@ describe("tailnet identity", () => {
     ],
     [
       "a capability header that is not JSON",
+      CAPABILITY,
       "/api/v1/acp",
       {
         "tailscale-user-login": LOGIN,
@@ -46,6 +52,7 @@ describe("tailnet identity", () => {
     ],
     [
       "a capability whose value is not a list",
+      CAPABILITY,
       "/api/v1/acp",
       {
         "tailscale-user-login": LOGIN,
@@ -55,6 +62,7 @@ describe("tailnet identity", () => {
     ],
     [
       "a capability header that is a list",
+      CAPABILITY,
       "/api/v1/acp",
       {
         "tailscale-user-login": LOGIN,
@@ -64,18 +72,21 @@ describe("tailnet identity", () => {
     ],
     [
       "no login, though the capability arrives",
+      CAPABILITY,
       "/api/v1/acp",
       { "tailscale-app-capabilities": GRANTED },
       { kind: "refused", status: 401, code: "unauthenticated" },
     ],
     [
       "an empty login",
+      CAPABILITY,
       "/api/v1/acp",
       { "tailscale-user-login": " ", "tailscale-app-capabilities": GRANTED },
       { kind: "refused", status: 401, code: "unauthenticated" },
     ],
     [
       "a Funnel request, even with a login and the capability",
+      CAPABILITY,
       "/api/v1/acp",
       {
         "tailscale-funnel-request": "?1",
@@ -86,19 +97,49 @@ describe("tailnet identity", () => {
     ],
     [
       "liveness, with no identity at all",
+      CAPABILITY,
       "/api/v1/healthz",
       {},
       { kind: "open" },
     ],
     [
       "readiness, which is not open",
+      CAPABILITY,
       "/api/v1/readyz",
       {},
       { kind: "refused", status: 401, code: "unauthenticated" },
     ],
-  ])("judges %s", (_case, pathname, headers, expected) => {
+    [
+      "any login, with no capability configured",
+      undefined,
+      "/api/v1/acp",
+      { "tailscale-user-login": LOGIN },
+      { kind: "operator", principalId: "operator:dana@example.com" },
+    ],
+    [
+      "no login, a tagged device's request, with no capability configured",
+      undefined,
+      "/api/v1/acp",
+      {},
+      { kind: "refused", status: 401, code: "unauthenticated" },
+    ],
+    [
+      "a Funnel request with a login, with no capability configured",
+      undefined,
+      "/api/v1/acp",
+      { "tailscale-funnel-request": "?1", "tailscale-user-login": LOGIN },
+      { kind: "refused", status: 401, code: "unauthenticated" },
+    ],
+    [
+      "liveness, with no capability configured",
+      undefined,
+      "/api/v1/healthz",
+      {},
+      { kind: "open" },
+    ],
+  ])("judges %s", (_case, capability, pathname, headers, expected) => {
     expect(
-      tailnetIdentity({ pathname, headers: new Headers(headers) }, CAPABILITY)
+      tailnetIdentity({ pathname, headers: new Headers(headers) }, capability)
     ).toEqual(expected)
   })
 })

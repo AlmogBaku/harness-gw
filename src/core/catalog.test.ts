@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { AgentCatalogEntry, Session } from "../../protocol"
 import { useFakeClock } from "../../test/support/fake-clock"
 import { captureLogs } from "../../test/support/log-capture"
-import { createCatalog } from "./catalog"
+import { createCatalog, inOperatorOrder } from "./catalog"
 import { failureOf, type PublicFailure } from "./failures"
 import * as ids from "./ids"
 import { READY_LINK } from "./link"
@@ -226,6 +226,37 @@ describe("createCatalog", () => {
     const found = await catalog.search(AGENT, "weekly")
 
     expect(found.rows.map(({ unread }) => unread)).toEqual([true])
+  })
+
+  it("orders Agents by position, then the unplaced in catalog order", () => {
+    const entry = (id: string, position?: number): AgentCatalogEntry => ({
+      summary: { kind: "ready", id, name: id },
+      visibility: "visible",
+      ...(position === undefined ? {} : { position }),
+      selectable: true,
+      editable: true,
+      avatarEditable: true,
+      muteEditable: true,
+      revision: id,
+    })
+
+    expect(
+      inOperatorOrder([
+        entry("unplaced-1"),
+        entry("third", 5),
+        entry("first", 0),
+        entry("unplaced-2"),
+        entry("second-a", 2),
+        entry("second-b", 2),
+      ]).map(({ summary }) => summary.id)
+    ).toEqual([
+      "first",
+      "second-a",
+      "second-b",
+      "third",
+      "unplaced-1",
+      "unplaced-2",
+    ])
   })
 
   it("tells the catalog and the Agent's listeners of a write, with the entry the runtime stored, and of no failed one", async () => {

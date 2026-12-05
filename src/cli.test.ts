@@ -257,7 +257,7 @@ describe("gateway executable", () => {
         },
       })
     )
-    // A node that runs at once, under its tailnet name.
+    // A node signed in before, which runs at once under its tailnet name.
     const dnsName = "aos.tail0000.ts.net"
     const library = {
       create: vi.fn(() => 1),
@@ -275,7 +275,7 @@ describe("gateway executable", () => {
       })),
       close: vi.fn(),
     } satisfies TailscaleLibrary
-    // The node's LocalAPI, which accepts the serve config.
+    // The node's LocalAPI, which accepts the serve config and hands out the certificate.
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response(null))
@@ -326,11 +326,18 @@ describe("gateway executable", () => {
       ([options]) => options
     )
     expect(start).toHaveBeenCalledTimes(3)
+    // The configured node name wins over the machine's hostname.
+    expect(library.setHostname).toHaveBeenCalledWith(1, "aos")
     expect(endpoint).toMatchObject({ host: "127.0.0.1", port: 0 })
     expect(direct!.identify).toBeUndefined()
     expect(guest!.identify).toBeUndefined()
     expect(library.setHostname).toHaveBeenCalledWith(1, "aos")
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
+    await vi.waitFor(() =>
+      expect(fetch).toHaveBeenCalledWith(
+        "http://127.0.0.1:41235/localapi/v0/serve-config",
+        expect.anything()
+      )
+    )
 
     const forged = {
       "tailscale-user-login": "dana@example.com",
@@ -606,6 +613,72 @@ describe("gateway executable", () => {
     await chmod(tokenFile, 0o644)
     await expect(check(configFile)).rejects.toThrow(tokenFile)
     expect(start).not.toHaveBeenCalled()
+  })
+
+  it("waits for the Tailscale sign-in, reading the operator listener every 2 s until the node runs", async () => {
+    const { configFile } = await gatewayConfig()
+    const signIn = "https://login.tailscale.com/a/0000synthetic"
+    const states = [
+      { state: "starting" },
+      { state: "needs_login", loginUrl: signIn },
+      { state: "needs_login", loginUrl: signIn },
+      { state: "running", url: "https://aos.tail1234.ts.net" },
+    ]
+    const fetch = vi.fn<(url: string) => Promise<Response>>(async () =>
+      Response.json(states.shift() ?? { state: "starting" })
+    )
+    const sleep = vi.fn(async () => undefined)
+    const writeOut = vi.fn()
+
+    await runGatewayCli(
+      ["bun", "harness-gw", "tailscale", "login", "--config", configFile],
+      {
+        createLogger: () => captureLogs().logger,
+        credentials: new CredentialValues(),
+        getenv: () => undefined,
+        fetch: fetch as unknown as typeof globalThis.fetch,
+        sleep,
+        writeOut,
+      }
+    )
+
+    expect(fetch).toHaveBeenCalledTimes(4)
+    expect(fetch.mock.calls[0]![0]).toBe(
+      "http://127.0.0.1:4100/api/v1/tailscale"
+    )
+    expect(sleep.mock.calls).toEqual([[2_000], [2_000], [2_000]])
+    const output = writeOut.mock.calls.map(([line]) => line).join("")
+    expect(output.split(signIn)).toHaveLength(2)
+    expect(output).toMatch(/Connected: https:\/\/aos\.tail1234\.ts\.net\n$/u)
+  })
+
+  it("fails Tailscale login where the gateway runs no node, and status where it is unreachable", async () => {
+    const { configFile } = await gatewayConfig()
+    const dependencies = {
+      createLogger: () => captureLogs().logger,
+      credentials: new CredentialValues(),
+      getenv: () => undefined,
+      sleep: vi.fn(async () => undefined),
+      writeOut: vi.fn(),
+    }
+    const off = vi.fn(async () => Response.json({ state: "off" }))
+    const down = vi.fn(async () => {
+      throw new TypeError("connection refused")
+    })
+
+    await expect(
+      runGatewayCli(
+        ["bun", "harness-gw", "tailscale", "login", "--config", configFile],
+        { ...dependencies, fetch: off as unknown as typeof globalThis.fetch }
+      )
+    ).rejects.toThrow(/tailscale block/u)
+    await expect(
+      runGatewayCli(
+        ["bun", "harness-gw", "tailscale", "status", "--config", configFile],
+        { ...dependencies, fetch: down as unknown as typeof globalThis.fetch }
+      )
+    ).rejects.toThrow(/unreachable at http:\/\/127\.0\.0\.1:4100/u)
+    expect(dependencies.sleep).not.toHaveBeenCalled()
   })
 
   it("requires an explicit configuration file to mint an invitation", async () => {

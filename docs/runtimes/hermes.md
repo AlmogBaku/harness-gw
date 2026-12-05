@@ -326,34 +326,43 @@ Agent summary's `_meta.aos`; a profile with no such namespace, or an empty one,
 carries no `_meta`. The copy is whole and unread: a client reads its own keys
 there, such as the `role: creator` marker AOS UI looks for, and the profile's
 visibility, editability, and pushes follow the same rules as every other
-profile's. Separately, the gateway reads the namespace's `avatar` and `muted`
-for the summary's own fields (below).
+profile's. Separately, the gateway reads the namespace's `avatar`, `muted`,
+and `position` for the summary's own fields (below).
 
 Every key in `ui_meta.aos` reaches the operator's browser, so it must never hold
 a path, a token, or any other private value.
 
-## Agent icons and mute
+## Agent icons, mute, and position
 
 Each Agent's icon is an opaque `silhouette/tone` token stored in
 `ui_meta.aos.avatar` of the profile. A stored value that does not match
 `/^[a-z0-9-]{1,32}\/[a-z0-9-]{1,32}$/` reads as no icon. A muted Agent has
 `ui_meta.aos.muted: true`, which the catalog reports as `summary.muted: true`;
-any other value reads as not muted.
+any other value reads as not muted. The operator's order is
+`ui_meta.aos.position`, a non-negative integer the catalog reports as
+`position` on the entry and its summary; any other value reads as no position.
+It sits in the AOS namespace rather than beside `hidden` in `hermes-bots`,
+whose keys belong to the Hermes desktop's Bot Mode, which keeps no order of its
+own.
 
 The Agent revision used for the compare-and-set is composite:
 `hermes-bots:N,aos:M`, where `N` and `M` are the per-namespace CAS counters
 that `profiles.list` returns in `ui_meta_revisions`.
 
-`_hgw/agents/update` writes the avatar, the mute, and visibility with one
+`_hgw/agents/update` writes the avatar, the mute, the position, and visibility
+with one
 `profiles.configure` call. That call sends only the `ui_meta` namespaces the
 patch touches, each paired with its current `ui_meta_expected_revisions` entry.
 The `aos` namespace is written whole from the stored keys, so every other key
-in it survives and a patch carrying both an avatar and a mute writes both.
+in it survives and a patch carrying an avatar, a mute, and a position writes
+all three. A reorder is one update per Agent that moves, each against that
+Agent's own revision.
 Passing `null` for the avatar removes that key, and `muted: false` removes
 `muted`. The update re-lists the profiles and fails unless they show every field
 it wrote.
 
-`avatarEditable` and `muteEditable` equal `editable` for every profile.
+`avatarEditable`, `muteEditable`, and `positionEditable` equal `editable` for
+every profile.
 
 Session `createdAt` comes from the Session row's `started_at` (epoch seconds).
 
@@ -362,9 +371,43 @@ icon for every visible, editable Agent: one `ui_meta.aos.avatar` key per
 profile, written through the same compare-and-set `profiles.configure` call
 visibility uses.
 
+## Agent description and display name
+
+`_hgw/agents/update` with `description` writes the profile's own
+`description` (in its `profile.yaml`) with one `profiles.configure` call
+carrying `{ name, description }`; Hermes also marks the description as no
+longer auto-written. An empty description stores an empty one, which the
+catalog reads as none. Hermes applies the description apart from `ui_meta`
+and keeps no compare-and-set for it, so the write travels alone, the gateway
+checks the observed Agent revision against the row it reads just before, and
+the last writer wins. The update fails unless Hermes reports
+`applied.description: true` and the re-listed profile shows the description.
+`descriptionEditable` is `true` for every profile.
+
+The catalog's name is the profile's Bot Mode title,
+`ui_meta['hermes-bots'].title`, when it is one line of at most 256
+characters; otherwise the profile's `display_name`; otherwise its id. The
+Hermes desktop names a profile the same way and its Edit Profile dialog
+writes that title, never the profile name, so the id never changes.
+`_hgw/agents/update` with `displayName` writes it the same way: one
+`profiles.configure` call carrying `{ name, ui_meta: { "hermes-bots": ... },
+ui_meta_expected_revisions }`, the whole `hermes-bots` namespace with only
+`title` replaced, compare-and-set on its revision as visibility is. The
+update fails unless the re-listed profile shows the new name.
+`displayNameEditable` follows `editable`, as visibility does: a profile whose
+row carries no `hermes-bots` revision offers none.
+
+## Agent archive
+
+A Hermes profile has no archive. Bot Mode's `hidden` only takes a profile out
+of the desktop's roster, and the desktop offers no archive beside it; Hermes
+deletes a profile, never archives it. So `archiveEditable` is `false` and an
+`archived` write is refused. Visibility stays the way to take a profile out of
+the roster.
+
 ## Operational behavior
 
-- Native profiles form the AOS Agent catalog and can expose Agent updates (visibility, avatar, and mute).
+- Native profiles form the AOS Agent catalog and can expose Agent updates (visibility, avatar, mute, position, description, and display name).
 - Native CLI or cron Sessions may appear in AOS even when the client did not create them.
 - Activity is workspace-wide: the feed covers every Session the connection may observe.
 - ACP v2 starts or resumes a run and carries its server-to-client event stream.

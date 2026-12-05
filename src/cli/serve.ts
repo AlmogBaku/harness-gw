@@ -1,3 +1,5 @@
+import { hostname as machineHostname } from "node:os"
+
 import { HGW_ACP_PATH, HGW_API_PREFIX } from "../../protocol/acp"
 import { createConfiguredGateway } from "../composition"
 import { loadGatewayConfig, nodeConfigFileAccess } from "../config-file"
@@ -6,8 +8,11 @@ import {
   type ShutdownSettlement,
   type SocketUpgrade,
 } from "../server"
+import { withinGrace } from "../grace"
 import { startTailscaleNode, type TailscaleNode } from "../tailscale/node"
+import { defaultNodeName } from "../tailscale/node-name"
 import { serveConfig } from "../tailscale/serve-config"
+import { openWorkerTailscaleLibrary } from "../tailscale/worker-library"
 import type { GatewayCliDependencies, GatewayLifecycle } from "./types"
 
 /** A listener answers its API and nothing else: pages belong to the client. */
@@ -26,13 +31,14 @@ function listenerApp(
   }
 }
 
-/** The library the image installs, loaded only by a deployment that uses it. */
-async function openTailscaleLibrary() {
-  return (await import("../tailscale/library")).openTailscaleLibrary()
-}
+/**
+ * How long shutdown waits for the node to close before it ends the library's
+ * worker, whatever call the worker is in.
+ */
+const TAILSCALE_CLOSE_GRACE_MS = 2_000
 
 /** The address a listener bound to `host` is reached at from its own host. */
-function loopbackUrl(host: string, port: number) {
+export function loopbackUrl(host: string, port: number) {
   if (host === "::1") return `http://[::1]:${port}`
   return `http://127.0.0.1:${port}`
 }
@@ -68,21 +74,32 @@ export async function serveGateway(
     tailnet !== undefined && tailnet.config.operator.mode !== "off"
   const listenerCount =
     1 + (configured.guest ? 1 : 0) + (operatorOnTailnet ? 1 : 0)
-  // A node runs only for a listener on the tailnet. Its library is opened
-  // before any listener starts, so a missing one fails startup.
+  // A node runs only for a listener on the tailnet. Its library is opened, on
+  // its own worker thread, before any listener starts, so a missing one fails
+  // startup; after that no library call runs on the listeners' thread.
   const nodeRuns =
     tailnet !== undefined &&
     (operatorOnTailnet || tailnet.config.guest.mode !== "off")
   const library = nodeRuns
-    ? await (dependencies.tailscaleLibrary ?? openTailscaleLibrary)()
+    ? await (dependencies.tailscaleLibrary ?? openWorkerTailscaleLibrary)()
     : undefined
   let node: TailscaleNode | undefined
   let runtimeClosed: Promise<void> | undefined
   /** One runtime is shared by every listener, so every shutdown path closes it once. */
   const closeRuntime = () =>
-    (runtimeClosed ??= Promise.resolve().then(() => {
-      // Nothing reaches the tailnet paths once the listeners have stopped.
-      node?.close()
+    (runtimeClosed ??= Promise.resolve().then(async () => {
+      // Nothing reaches the tailnet paths once the listeners have stopped. A
+      // node whose library never answers holds shutdown for the grace alone.
+      if (node) {
+        const current = node
+        await withinGrace(() => current.close(), TAILSCALE_CLOSE_GRACE_MS)
+      }
+      if (
+        library &&
+        "terminate" in library &&
+        typeof library.terminate === "function"
+      )
+        library.terminate()
       // Push delivery observes the runtime, so it stops before the runtime does.
       configured.push?.dispatcher.close()
       return configured.runtimeInstance.close()
@@ -169,7 +186,7 @@ export async function serveGateway(
     const guest = configured.config.guest
     node = startTailscaleNode({
       library,
-      hostname: tailnet.config.hostname,
+      hostname: tailnet.config.hostname ?? defaultNodeName(machineHostname()),
       stateDir: tailnet.config.stateDir,
       ...(tailnet.authKey === undefined ? {} : { authKey: tailnet.authKey }),
       serveConfig: (dnsName) =>
@@ -184,9 +201,10 @@ export async function serveGateway(
               }
             : {}),
         }),
-      onRunning: tailnet.addOrigins,
+      onRunning: tailnet.setOrigins,
       logger,
     })
+    tailnet.observe(node.state)
     node.ready.catch((err: unknown) =>
       logger.error({ err }, "tailscale.node.failed")
     )

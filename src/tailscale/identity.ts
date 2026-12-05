@@ -1,4 +1,4 @@
-import { HGW_API_PREFIX } from "../../protocol/acp"
+import { HGW_HEALTH_PATH } from "../../protocol/health"
 import { OPERATOR_PRINCIPAL, tailnetOperatorPrincipal } from "../core/principal"
 import { errorResponse } from "../routes/http"
 
@@ -9,10 +9,8 @@ export type TailnetIdentity =
   | { kind: "open" }
   /** Authentication failed: Tailscale vouched for no login. */
   | { kind: "refused"; status: 401; code: "unauthenticated" }
-  /** Authorization failed: the login lacks the operator app capability. */
+  /** Authorization failed: the login lacks the configured operator app capability. */
   | { kind: "refused"; status: 403; code: "forbidden" }
-
-const OPEN_PATH = `${HGW_API_PREFIX}/healthz`
 
 /** The identity headers Tailscale Serve sets, after removing any a client sent. */
 const LOGIN_HEADER = "tailscale-user-login"
@@ -48,21 +46,27 @@ function grants(header: string | null, capability: string) {
  * The rule for the operator tailnet endpoint, which only the embedded node's
  * Serve can reach (the trusted proxy check is that it listens on loopback).
  * Serve removes any identity header a client sent and sets its own, so these
- * headers are trusted here and nowhere else. A login with the operator app
- * capability is the operator `operator:<login>`; a login without it is
- * forbidden; no login, which includes every Funnel request from the public
- * internet, is unauthenticated. Liveness stays open.
+ * headers are trusted here and nowhere else. With an operator app `capability`
+ * configured, a login granted it is the operator `operator:<login>` and a
+ * login without it is forbidden; with none, every login is an operator, which
+ * fits a personal tailnet, where whoever the policy lets reach the node is its
+ * owner. No login, which includes a tagged device and every Funnel request
+ * from the public internet, is unauthenticated. Liveness stays open.
  */
 export function tailnetIdentity(
   request: { pathname: string; headers: Headers },
-  capability: string
+  capability: string | undefined
 ): TailnetIdentity {
-  if (request.pathname === OPEN_PATH) return { kind: "open" }
+  if (request.pathname === HGW_HEALTH_PATH) return { kind: "open" }
   const { headers } = request
   if (headers.has(FUNNEL_HEADER)) return UNAUTHENTICATED
   const login = headers.get(LOGIN_HEADER)?.trim()
   if (!login) return UNAUTHENTICATED
-  if (!grants(headers.get(CAPABILITIES_HEADER), capability)) return FORBIDDEN
+  if (
+    capability !== undefined &&
+    !grants(headers.get(CAPABILITIES_HEADER), capability)
+  )
+    return FORBIDDEN
   return { kind: "operator", principalId: tailnetOperatorPrincipal(login) }
 }
 
@@ -78,8 +82,11 @@ export function createOperatorPrincipals() {
     principalOf(request: Request) {
       return identified.get(request) ?? OPERATOR_PRINCIPAL
     },
-    /** The operator tailnet endpoint's check, for the operator `capability`. */
-    identifyTailnet(capability: string) {
+    /**
+     * The operator tailnet endpoint's check, for the operator `capability`
+     * when one is configured.
+     */
+    identifyTailnet(capability: string | undefined) {
       return (request: Request): Response | undefined => {
         const identity = tailnetIdentity(
           { pathname: new URL(request.url).pathname, headers: request.headers },

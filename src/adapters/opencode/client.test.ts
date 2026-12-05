@@ -266,6 +266,36 @@ describe("OpenCodeClient", () => {
     ])
   })
 
+  it("stores an Agent's position in OpenCode's global config, the one config route OpenCode loads", async () => {
+    const seen: Array<{ method: string; pathname: string; body: string }> = []
+    await withSubject(
+      (request) => {
+        seen.push({
+          method: request.method,
+          pathname: request.url.pathname,
+          body: request.body,
+        })
+        return Response.json({})
+      },
+      async (subject) => {
+        await expect(
+          subject.catalog.configureAgent("research", { position: 2 })
+        ).resolves.toBeUndefined()
+        await expect(
+          subject.catalog.configureAgent("", { position: 2 })
+        ).rejects.toBeInstanceOf(OpenCodeClientError)
+      }
+    )
+
+    expect(seen).toEqual([
+      {
+        method: "PATCH",
+        pathname: "/global/config",
+        body: JSON.stringify({ agent: { research: { position: 2 } } }),
+      },
+    ])
+  })
+
   it("returns a bounded public error instead of an upstream error body", async () => {
     await withSubject(
       () =>

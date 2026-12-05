@@ -143,10 +143,11 @@ capability reports available.
 
 ## Agent icons
 
-OpenCode has no native Agent write, so every `_hgw/agents/update` call,
-`muted` included, answers ACP's `-32602` invalid params, which the SDK reads as
-`AgentUpdateError` with the code `unsupported`, and `avatarEditable` and
-`muteEditable` are `false` for every Agent.
+OpenCode's Agent files stay operator-owned, so every `_hgw/agents/update`
+call except a lone `position` (see [Agent order](#agent-order)) or a lone
+`description` (see [Agent description](#agent-description)), `muted` included, answers ACP's `-32602` invalid params, which the SDK reads as
+`AgentUpdateError` with the code `unsupported`, and `editable`,
+`avatarEditable`, and `muteEditable` are `false` for every Agent.
 
 An operator may hand-write an `avatar: ring/blue` key in the Agent file's
 frontmatter. The gateway reads it from `request.body.avatar` and treats it as
@@ -166,10 +167,73 @@ Session `createdAt` comes from `time.created`.
 A follow-up ticket (ALM-16) will adopt `experimental.fs.write` once a released
 OpenCode ships it, enabling the gateway to store icons without frontmatter.
 
+## Agent order
+
+The operator's order is stored as `agent.<id>.position`, a non-negative
+integer, in OpenCode's global config, written with `PATCH /global/config`;
+`positionEditable` is `true` for every Agent. The instance route,
+`PATCH /config`, writes `<directory>/config.json`, which OpenCode 1.19.0 never
+loads, so the global config is the only config route that keeps the key.
+OpenCode merges the key into the global config file it already uses
+(`opencode.jsonc`, `opencode.json`, or `config.json` under its config
+directory), keeping every other key. Be aware of these effects:
+
+- The key sits in OpenCode's machine-wide config, so it applies to an Agent
+  of that name in every project the OpenCode server opens.
+- OpenCode treats an Agent key it does not know as a model option, so
+  `position` is sent to the model provider with every request the Agent
+  makes, as a hand-written `avatar` is. A provider that rejects unknown
+  request fields may then refuse the Agent's requests.
+- OpenCode reloads its instances after a global config change, as it does for
+  any config write.
+- The native write has no compare-and-set: the gateway checks the observed
+  revision against a read just before the write, and the last writer wins.
+
+A `position` write travels alone: a patch that also carries anything else is
+refused whole. The catalog reads the position back from `request.body.position`
+of the native Agent, where any value that is not a non-negative integer reads
+as none, and the update fails unless the re-read catalog shows the new
+position.
+
+## Agent description
+
+An Agent's description is OpenCode's own `description` Agent key. A
+`description` write stores `agent.<id>.description` in the same global config
+a position goes to (see [Agent order](#agent-order)); unlike `position` it is
+a key OpenCode knows, so it is not sent to the model provider. An empty
+description stores an empty one, which reads as none. OpenCode's project
+config and the Agent's own file win over the global config, so for an Agent
+whose description is set there, the write lands but the catalog still shows
+the project's, and the update fails unconfirmed. `descriptionEditable` is
+`true` for every Agent.
+
+An OpenCode Agent has no name apart from its id, so `displayNameEditable` is
+`false` and a `displayName` write is refused.
+
+## Agent archive
+
+OpenCode's own `disable` Agent key is the archive. `archived: true` stores
+`agent.<id>.disable: true` in the same global config a position goes to (see
+[Agent order](#agent-order)), and `archived: false` stores `false`. OpenCode
+deletes nothing: it drops a disabled Agent from its Agent list and no longer
+runs it, and the Agent's Sessions stay listed and readable.
+
+Because OpenCode no longer lists a disabled Agent, the catalog also reads
+OpenCode's resolved config (`GET /config`) and lists every Agent it disables
+as an archived entry: named by its id, with the config's description and
+`hidden`, `selectable: false`, and no write but `archived: false`. Only those
+keys of the config are read; the rest, which may hold provider credentials,
+is never kept or logged. The update fails unless the re-read catalog shows
+the Agent archived, or listed again. OpenCode's project config and the
+Agent's own file win over the global config, so an Agent they disable is
+listed archived but cannot be unarchived from here: the write lands and the
+update fails unconfirmed. `archiveEditable` is `true` for every Agent when
+the client can both read and write the config.
+
 ## Capability limits
 
 - OpenCode lists a Session from its create. One the gateway created and nobody prompted is left out of every list, and once nothing holds it (at once after `session/close`, else after 300 s) the gateway deletes it, after OpenCode's own reads show no message and no running turn; see `docs/protocol.md`, Session lifecycle methods. The adapter reads a Session's models only once its native row names a model. OpenCode names one only when a model is set on the Session, never from a prompt, and OpenCode 1.19 has no route that reports the model a Session without one will run (it resolves the configured `model`, else the newest supported one, privately). So a Session nobody set a model on has no `configOptions`, in its `session/new` answer or later, and no model picker. OpenCode's unreleased `GET /api/model/default` would let the adapter report it.
-- AOS reads the native Agent catalog, creates, renames, pins, archives, and deletes Sessions, and projects Session Todos, but Agent visibility, Agent icon writes, Activity, and context accounting are unavailable when OpenCode has no exact matching operation. Voice becomes available when the gateway `voice` block is configured; see [Use voice](https://github.com/AlmogBaku/aos-ui/blob/main/docs/chat-voice.md).
+- AOS reads the native Agent catalog, archives Agents through OpenCode's `disable` (see [Agent archive](#agent-archive)), creates, renames, pins, archives, and deletes Sessions, and projects Session Todos, but Agent visibility, Agent icon writes, Activity, and context accounting are unavailable when OpenCode has no exact matching operation. Voice becomes available when the gateway `voice` block is configured; see [Use voice](https://github.com/AlmogBaku/aos-ui/blob/main/docs/chat-voice.md).
 - Runs support streaming, reconnect, Stop, attachments, questions, and permissions. Edit/regenerate and active-turn steering are unavailable.
 - OpenCode bounds no question or answer, so an answer is sent as written: any typed text where the question takes it, and every choice of a multi-select beside typed text, with an empty value dropped and a value given twice sent once. Question, header, and option text is read up to 512 KiB a field; the question card shows a header's first 256 characters.
 - A compaction OpenCode runs during a turn shows again, with its summary, when the Session is reloaded. One still open when its turn ends closes as cancelled.

@@ -64,6 +64,10 @@ describe("OpenClaw workspace reads", () => {
         editable: false,
         avatarEditable: false,
         muteEditable: false,
+        positionEditable: false,
+        descriptionEditable: false,
+        displayNameEditable: false,
+        archiveEditable: false,
         revision: expect.any(String),
       },
     ])
@@ -801,7 +805,11 @@ describe("OpenClaw workspace reads", () => {
 /** Looks like a credential so any leak of the config payload is visible. */
 const SECRET = "sk-sentinel-0000-do-not-leak"
 
-type NativeAgent = { id: string; kind: "agent"; identity?: { avatar?: string } }
+type NativeAgent = {
+  id: string
+  kind: "agent"
+  identity?: { avatar?: string; name?: string }
+}
 
 /**
  * A gateway whose `config.patch` behaves like OpenClaw 2026.10.2's
@@ -816,7 +824,19 @@ function configuredGateway(input: {
 }) {
   const requests: Array<{ method: string; params: unknown }> = []
   let agents = input.agents
+  // The authored entries, in configured order, as `config.get` serves them,
+  // and the hash a reorder moves on.
+  let configured: Array<{
+    id: string
+    identity: { name: string }
+    description?: string
+  }> = input.configured.map((id) => ({ id, identity: { name: SECRET } }))
+  let hash = 1
   return {
+    /** Another writer changed the config after it was read. */
+    changeConfig: () => {
+      hash += 1
+    },
     requests,
     methods: () => requests.map((request) => request.method),
     request: wireRequest(async (method: string, params: unknown) => {
@@ -829,33 +849,79 @@ function configuredGateway(input: {
             exists: true,
             raw: `{ gateway: { auth: { token: "${SECRET}" } } }`,
             valid: true,
-            hash: "hash-1",
+            hash: `hash-${hash}`,
             sourceConfig: {
               gateway: { auth: { token: SECRET } },
-              agents: {
-                list: input.configured.map((id) => ({
-                  id,
-                  identity: { name: SECRET },
-                })),
-              },
+              agents: { list: configured },
             },
             config: { gateway: { auth: { token: SECRET } } },
           }
         )
+      if (
+        method === "config.patch" &&
+        (params as { replacePaths?: string[] }).replacePaths !== undefined
+      ) {
+        const { raw, baseHash } = params as { raw: string; baseHash: string }
+        if (baseHash !== `hash-${hash}`)
+          throw new OpenClawClientRequestError("rejected", false, {
+            cause: new Error(
+              "config changed since last load; re-run config.get and retry"
+            ),
+          })
+        configured = (
+          JSON.parse(raw) as { agents: { list: typeof configured } }
+        ).agents.list
+        hash += 1
+        return { ok: true }
+      }
       if (method === "config.patch") {
-        const patch = JSON.parse((params as { raw: string }).raw) as {
+        const { raw, baseHash } = params as { raw: string; baseHash: string }
+        if (baseHash !== `hash-${hash}`)
+          throw new OpenClawClientRequestError("rejected", false, {
+            cause: new Error(
+              "config changed since last load; re-run config.get and retry"
+            ),
+          })
+        const patch = JSON.parse(raw) as {
           agents: {
-            list: Array<{ id: string; identity: { avatar: string | null } }>
+            list: Array<{
+              id: string
+              description?: string | null
+              identity?: { avatar?: string | null; name?: string }
+            }>
           }
         }
         const entry = patch.agents.list[0]!
-        if (input.applyPatch !== false)
+        if (input.applyPatch === false) return { ok: true }
+        hash += 1
+        // The entry's own description, merged by id; null deletes it.
+        if (entry.description !== undefined) {
+          configured = configured.map((stored) => {
+            if (stored.id !== entry.id) return stored
+            const rest = { id: stored.id, identity: stored.identity }
+            return entry.description === null
+              ? rest
+              : { ...rest, description: entry.description }
+          })
+          return { ok: true }
+        }
+        // `agents.list` shows the entry's identity name as the Agent's.
+        const name = entry.identity?.name
+        if (name !== undefined) {
           agents = agents.map((agent) =>
             agent.id !== entry.id
               ? agent
-              : entry.identity.avatar === null
+              : { ...agent, identity: { ...agent.identity, name } }
+          )
+          return { ok: true }
+        }
+        if (entry.identity?.avatar !== undefined)
+          agents = agents.map((agent) =>
+            agent.id !== entry.id
+              ? agent
+              : entry.identity!.avatar === null
                 ? { id: agent.id, kind: agent.kind }
-                : { ...agent, identity: { avatar: entry.identity.avatar } }
+                : { ...agent, identity: { avatar: entry.identity!.avatar! } }
           )
         return { ok: true }
       }
@@ -1047,13 +1113,19 @@ describe("OpenClaw Agent avatars", () => {
       catalog.agents.find((agent) => agent.summary.id === id)!.revision
     native.requests.length = 0
 
-    // A patch that touches visibility or the mute is unsupported as a whole,
-    // so no mute is dropped beside an avatar that is written.
+    // A patch that touches visibility, the mute, or the position is
+    // unsupported as a whole, so none is dropped beside an avatar written.
     for (const patch of [
       { visibility: "hidden" as const },
       { visibility: "visible" as const, avatar: "ring/blue" },
       { muted: true },
       { avatar: "ring/blue", muted: false },
+      // A move is its own write, so it travels alone.
+      { avatar: "ring/blue", position: 1 },
+      { muted: true, position: 0 },
+      { position: -1 },
+      // OpenClaw keeps no archive for an Agent.
+      { archived: true },
     ]) {
       const error = await rejection(
         workspace.updateAgent("agent-a", patch, revisionOf("agent-a"))
@@ -1089,6 +1161,213 @@ describe("OpenClaw Agent avatars", () => {
         )
       ).rejects.toBeInstanceOf(ServerAgentUpdateUnsupportedError)
     expect(native.requests).toEqual([])
+  })
+
+  it("[CL1-WORKSPACE-022] reads each authored Agent's position from the configured order and moves one, sending every entry back unchanged", async () => {
+    const native = configuredGateway({
+      agents: [
+        { id: "agent-a", kind: "agent" },
+        { id: "agent-b", kind: "agent" },
+        { id: "agent-c", kind: "agent" },
+        { id: "main", kind: "agent" },
+      ],
+      configured: ["agent-a", "agent-b", "agent-c"],
+    })
+    const workspace = createOpenClawWorkspace({ client: native })
+    const places = (
+      catalog: Awaited<ReturnType<typeof workspace.listAgents>>
+    ) =>
+      Object.fromEntries(
+        catalog.agents.map(({ summary, position, positionEditable }) => [
+          summary.id,
+          { position, positionEditable },
+        ])
+      )
+    const before = await workspace.listAgents()
+    expect(places(before)).toEqual({
+      "agent-a": { position: 0, positionEditable: true },
+      "agent-b": { position: 1, positionEditable: true },
+      "agent-c": { position: 2, positionEditable: true },
+      // The implicit default Agent has no authored entry, so no place.
+      main: { position: undefined, positionEditable: false },
+    })
+    const revisionOf = (id: string) =>
+      before.agents.find(({ summary }) => summary.id === id)!.revision
+    native.requests.length = 0
+
+    const moved = await workspace.updateAgent(
+      "agent-c",
+      { position: 0 },
+      revisionOf("agent-c")
+    )
+
+    const patch = native.requests.find(
+      ({ method }) => method === "config.patch"
+    )!.params as { raw: string; baseHash: string; replacePaths: string[] }
+    expect(patch.baseHash).toBe("hash-1")
+    expect(patch.replacePaths).toEqual(["agents.list"])
+    expect(JSON.parse(patch.raw)).toEqual({
+      agents: {
+        list: ["agent-c", "agent-a", "agent-b"].map((id) => ({
+          id,
+          identity: { name: SECRET },
+        })),
+      },
+    })
+    expect(moved.agent).toMatchObject({
+      summary: { id: "agent-c", position: 0 },
+      position: 0,
+    })
+    expect(leaks(moved)).toBe(false)
+    expect(places(await workspace.listAgents())).toMatchObject({
+      "agent-c": { position: 0 },
+      "agent-a": { position: 1 },
+      "agent-b": { position: 2 },
+    })
+
+    // A place past the end is the last one.
+    const clamped = await workspace.updateAgent(
+      "agent-c",
+      { position: 99 },
+      revisionOf("agent-c")
+    )
+    expect(clamped.agent.position).toBe(2)
+
+    // Already there: confirmed without a write.
+    native.requests.length = 0
+    await workspace.updateAgent(
+      "agent-c",
+      { position: 7 },
+      revisionOf("agent-c")
+    )
+    expect(native.methods()).not.toContain("config.patch")
+
+    // The implicit default Agent cannot take a place.
+    const refused = await rejection(
+      workspace.updateAgent("main", { position: 0 }, revisionOf("main"))
+    )
+    expect(refused).toBeInstanceOf(ServerAgentUpdateUnsupportedError)
+    expect(native.methods()).not.toContain("config.patch")
+  })
+
+  it("[CL1-WORKSPACE-023] refuses a move as a conflict when the config changed after it was read", async () => {
+    const native = configuredGateway({
+      agents: [
+        { id: "agent-a", kind: "agent" },
+        { id: "agent-b", kind: "agent" },
+      ],
+      configured: ["agent-a", "agent-b"],
+    })
+    const workspace = createOpenClawWorkspace({
+      client: {
+        request: wireRequest(async (method: string, params: unknown) => {
+          // Another writer lands between this move's read and its write.
+          if (method === "config.patch") native.changeConfig()
+          return native.request(method, params)
+        }),
+      },
+    })
+    const revision = (await workspace.listAgents()).agents.find(
+      ({ summary }) => summary.id === "agent-b"
+    )!.revision
+
+    const error = await rejection(
+      workspace.updateAgent("agent-b", { position: 0 }, revision)
+    )
+
+    expect(error).toBeInstanceOf(OpenClawWorkspaceRevisionConflictError)
+    expect(leaks(error)).toBe(false)
+  })
+
+  it("[CL1-WORKSPACE-024] reads and writes an authored entry's description and identity name, never its id", async () => {
+    const native = configuredGateway({
+      agents: [
+        { id: "agent-a", kind: "agent" },
+        { id: "main", kind: "agent" },
+      ],
+      configured: ["agent-a"],
+    })
+    const workspace = createOpenClawWorkspace({ client: native })
+    const entryOf = async (id: string) =>
+      (await workspace.listAgents()).agents.find(
+        ({ summary }) => summary.id === id
+      )!
+    const before = await entryOf("agent-a")
+    expect(before).toMatchObject({
+      descriptionEditable: true,
+      displayNameEditable: true,
+    })
+    expect(before.summary).not.toHaveProperty("description")
+    expect(await entryOf("main")).toMatchObject({
+      descriptionEditable: false,
+      displayNameEditable: false,
+    })
+    const rawPatches = () =>
+      native.requests
+        .filter(({ method }) => method === "config.patch")
+        .map(({ params }) => params as { raw: string; baseHash: string })
+    native.requests.length = 0
+
+    const described = await workspace.updateAgent(
+      "agent-a",
+      { description: "Finds primary sources" },
+      before.revision
+    )
+    expect(described.agent.summary.description).toBe("Finds primary sources")
+    const renamed = await workspace.updateAgent(
+      "agent-a",
+      { displayName: "Researcher" },
+      described.agent.revision
+    )
+    expect(renamed.agent.summary).toMatchObject({
+      id: "agent-a",
+      name: "Researcher",
+    })
+    const cleared = await workspace.updateAgent(
+      "agent-a",
+      { description: "" },
+      renamed.agent.revision
+    )
+    expect(cleared.agent.summary).not.toHaveProperty("description")
+
+    expect(
+      rawPatches().map(({ raw, baseHash }) => [JSON.parse(raw), baseHash])
+    ).toEqual([
+      [
+        {
+          agents: {
+            list: [{ id: "agent-a", description: "Finds primary sources" }],
+          },
+        },
+        "hash-1",
+      ],
+      [
+        {
+          agents: {
+            list: [{ id: "agent-a", identity: { name: "Researcher" } }],
+          },
+        },
+        "hash-2",
+      ],
+      [{ agents: { list: [{ id: "agent-a", description: null }] } }, "hash-3"],
+    ])
+    expect(leaks(cleared)).toBe(false)
+
+    // Each travels alone, and the implicit default Agent takes neither.
+    native.requests.length = 0
+    for (const [agentId, patch] of [
+      ["agent-a", { description: "x", displayName: "y" }],
+      ["agent-a", { description: "x", avatar: "ring/blue" }],
+      ["agent-a", { displayName: "   " }],
+      ["main", { description: "x" }],
+      ["main", { displayName: "Main" }],
+    ] as const) {
+      const error = await rejection(
+        workspace.updateAgent(agentId, patch, (await entryOf(agentId)).revision)
+      )
+      expect(error).toBeInstanceOf(ServerAgentUpdateUnsupportedError)
+    }
+    expect(native.methods()).not.toContain("config.patch")
   })
 
   it("[CL1-WORKSPACE-019] rejects a stale Agent revision before reading the config", async () => {

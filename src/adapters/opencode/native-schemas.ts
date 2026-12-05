@@ -1,6 +1,10 @@
 import { z } from "zod"
 
-import { AgentAvatarSchema, StopReason } from "../../../protocol"
+import {
+  AgentAvatarSchema,
+  AgentPositionSchema,
+  StopReason,
+} from "../../../protocol"
 import { validIdentifier } from "../../core/identifier"
 
 const IdentifierSchema = z.string().refine(validIdentifier)
@@ -34,6 +38,55 @@ export function openCodeAgentAvatar(
 ) {
   const parsed = OpenCodeAgentAvatarRequestSchema.safeParse(request)
   return parsed.success ? parsed.data.body.avatar : undefined
+}
+
+const OpenCodeAgentPositionRequestSchema = z.object({
+  body: z.object({ position: AgentPositionSchema }),
+})
+
+/**
+ * The Agent's place in the operator's order: its `position` config key, which
+ * lands in the native request body as `avatar` does. Any other value reads as
+ * no position.
+ */
+export function openCodeAgentPosition(
+  request: Readonly<Record<string, unknown>>
+) {
+  const parsed = OpenCodeAgentPositionRequestSchema.safeParse(request)
+  return parsed.success ? parsed.data.body.position : undefined
+}
+
+const OpenCodeDisabledAgentSchema = z.object({
+  disable: z.literal(true),
+  description: z.string().max(4_096).optional().catch(undefined),
+  hidden: z.boolean().optional().catch(undefined),
+})
+
+/**
+ * The Agents OpenCode's resolved config disables, `agent.<id>.disable: true`:
+ * OpenCode drops each from its Agent list, so the config is the one place
+ * that still names it. Only the id, its description and `hidden` are read;
+ * the rest of the config may carry credentials and is never kept.
+ */
+export function openCodeDisabledAgents(
+  config: Readonly<Record<string, unknown>>
+) {
+  const agents = config.agent
+  if (agents === null || typeof agents !== "object" || Array.isArray(agents))
+    return []
+  return Object.entries(agents).flatMap(([id, value]) => {
+    if (!validIdentifier(id)) return []
+    const parsed = OpenCodeDisabledAgentSchema.safeParse(value)
+    if (!parsed.success) return []
+    const { description, hidden } = parsed.data
+    return [
+      {
+        id,
+        ...(description ? { description } : {}),
+        hidden: hidden === true,
+      },
+    ]
+  })
 }
 
 export type OpenCodeAgent = z.infer<typeof OpenCodeAgentSchema>

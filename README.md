@@ -33,8 +33,9 @@ guest   ── invite link ──────► guest listener ─────�
   who arrive with a signed, expiring invitation scoped to one Agent.
 - **Tailscale, optional.** An embedded Tailscale node gives a listener a
   tailnet path through Serve or Funnel beside its direct port; on the
-  operator listener each login with the operator app capability is its own
-  principal, `operator:<login>`.
+  operator listener each tailnet login (or, when one is configured, each login
+  granted the operator app capability) is its own principal,
+  `operator:<login>`.
 - **Approvals and questions** from the harness reach the client as ACP
   permission requests and elicitations, and answer back the same way.
 - **MCP Apps.** Tool results that carry a `ui://` view are served to the client

@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest"
 
 import { parseGatewayConfig, type TailnetMode } from "../config"
-import { serveConfig, tailnetOrigins } from "./serve-config"
+import {
+  serveConfig,
+  tailnetOrigins,
+  tailnetOriginsUpdater,
+} from "./serve-config"
 
 const DNS = "aos.tail1234.ts.net"
 const CAPABILITY = "example.com/cap/aos-operator"
@@ -10,8 +14,15 @@ const TARGETS = {
   guestListener: "http://127.0.0.1:4101",
 }
 
-/** A parsed tailscale block with these two modes, both web apps named. */
-function tailscale(operator: TailnetMode, guest: TailnetMode) {
+/**
+ * A parsed tailscale block with these two modes, both web apps named, and the
+ * operator capability unless `capability` is false.
+ */
+function tailscale(
+  operator: TailnetMode,
+  guest: TailnetMode,
+  { capability = true }: { capability?: boolean } = {}
+) {
   return parseGatewayConfig({
     version: 1,
     deploymentId: "production-a",
@@ -41,7 +52,7 @@ function tailscale(operator: TailnetMode, guest: TailnetMode) {
     tailscale: {
       hostname: "aos",
       stateDir: "/var/lib/harness-gw/tailscale",
-      operatorCapability: CAPABILITY,
+      ...(capability ? { operatorCapability: CAPABILITY } : {}),
       operator: { mode: operator, web: "http://web:4200" },
       guest: { mode: guest, web: "http://web:4201" },
     },
@@ -115,6 +126,18 @@ describe("serve config", () => {
     }
   )
 
+  it("forwards no app capability when none is configured", () => {
+    const config = serveConfig(
+      tailscale("serve", "off", { capability: false }),
+      DNS,
+      TARGETS
+    )
+    expect(config.Web[`${DNS}:443`]!.Handlers).toEqual({
+      "/api/v1/": { Proxy: "http://127.0.0.1:41234/api/v1/" },
+      "/": { Proxy: "http://web:4200" },
+    })
+  })
+
   it.each<[TailnetMode, TailnetMode, string[], string[]]>([
     ["serve", "off", [`https://${DNS}`], []],
     ["funnel", "serve", [`https://${DNS}`], [`https://${DNS}:10000`]],
@@ -129,4 +152,18 @@ describe("serve config", () => {
       })
     }
   )
+
+  it("replaces the previous DNS name's tailnet origins with the new name's, keeping the configured ones", () => {
+    const configured = "https://agents.example.com"
+    const lists = { operator: [configured], guest: [] as string[] }
+    const setOrigins = tailnetOriginsUpdater(tailscale("serve", "serve"), lists)
+
+    setOrigins(DNS)
+    setOrigins("aos-1.tail1234.ts.net")
+
+    expect(lists).toEqual({
+      operator: [configured, "https://aos-1.tail1234.ts.net"],
+      guest: ["https://aos-1.tail1234.ts.net:10000"],
+    })
+  })
 })

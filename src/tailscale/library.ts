@@ -29,6 +29,52 @@ const cString = (value: string) => Buffer.from(`${value}\0`)
 const fromBuffer = (buffer: Buffer) =>
   buffer.toString("utf8", 0, Math.max(0, buffer.indexOf(0)))
 
+/** glibc's `struct sigaction` on x86-64 and arm64: handler, mask, flags. */
+const SIGACTION_BYTES = 152
+const SIGACTION_FLAGS_OFFSET = 136
+/** Linux's signals, 1 to 64. */
+const SIGNALS = 64
+
+/**
+ * Loads the library and then gives back every signal handler it did not take
+ * over the flags it had. The Go runtime's library start adds `SA_ONSTACK` to
+ * every handler already installed (runtime/signal_unix.go, `initsig`), which
+ * includes the one JavaScriptCore suspends a thread with for its garbage
+ * collector. Bun's threads keep an alternate signal stack of their own, so that
+ * handler then runs on it, sees a stack pointer outside the thread's stack and
+ * backs off, and the collector retries for ever (WTF ThreadingPOSIX.cpp,
+ * `signalHandlerSuspendResume`): the whole process stops seconds later. Only a
+ * signal Go installed its own handler for keeps Go's change.
+ */
+function keepingSignalFlags<T>(load: () => T): T {
+  if (process.platform !== "linux") return load()
+  const libcLibrary = dlopen("libc.so.6", {
+    sigaction: {
+      args: [FFIType.i32, FFIType.ptr, FFIType.ptr],
+      returns: FFIType.i32,
+    },
+  })
+  const libc = libcLibrary.symbols
+  const read = (signal: number) => {
+    const action = Buffer.alloc(SIGACTION_BYTES)
+    return libc.sigaction(signal, null, ptr(action)) === 0 ? action : undefined
+  }
+  const before = Array.from({ length: SIGNALS }, (_, index) => read(index + 1))
+  const loaded = load()
+  before.forEach((action, index) => {
+    const now = action && read(index + 1)
+    if (!action || !now) return
+    const sameHandler = action.readBigUInt64LE(0) === now.readBigUInt64LE(0)
+    const flagsChanged =
+      action.readInt32LE(SIGACTION_FLAGS_OFFSET) !==
+      now.readInt32LE(SIGACTION_FLAGS_OFFSET)
+    if (sameHandler && flagsChanged)
+      libc.sigaction(index + 1, ptr(action), null)
+  })
+  libcLibrary.close()
+  return loaded
+}
+
 /**
  * Opens libtailscale by name from the default library path, where the image
  * installs it; outside the image the library path names its folder.
@@ -36,38 +82,40 @@ const fromBuffer = (buffer: Buffer) =>
 export function openTailscaleLibrary(
   name = `libtailscale.${suffix}`
 ): TailscaleLibrary {
-  const { symbols } = dlopen(name, {
-    tailscale_new: { args: [], returns: FFIType.i32 },
-    tailscale_set_dir: {
-      args: [FFIType.i32, FFIType.cstring],
-      returns: FFIType.i32,
-    },
-    tailscale_set_hostname: {
-      args: [FFIType.i32, FFIType.cstring],
-      returns: FFIType.i32,
-    },
-    tailscale_set_authkey: {
-      args: [FFIType.i32, FFIType.cstring],
-      returns: FFIType.i32,
-    },
-    tailscale_start: { args: [FFIType.i32], returns: FFIType.i32 },
-    tailscale_close: { args: [FFIType.i32], returns: FFIType.i32 },
-    tailscale_loopback: {
-      args: [FFIType.i32, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr],
-      returns: FFIType.i32,
-    },
-    tailscale_status_json: {
-      args: [FFIType.i32, FFIType.ptr],
-      returns: FFIType.i32,
-    },
-    tailscale_errmsg: {
-      args: [FFIType.i32, FFIType.ptr, FFIType.u64],
-      returns: FFIType.i32,
-    },
-    // The C library's own, which the Go runtime links: the status string is
-    // malloc'd and the caller frees it.
-    free: { args: [FFIType.ptr], returns: FFIType.void },
-  })
+  const { symbols } = keepingSignalFlags(() =>
+    dlopen(name, {
+      tailscale_new: { args: [], returns: FFIType.i32 },
+      tailscale_set_dir: {
+        args: [FFIType.i32, FFIType.cstring],
+        returns: FFIType.i32,
+      },
+      tailscale_set_hostname: {
+        args: [FFIType.i32, FFIType.cstring],
+        returns: FFIType.i32,
+      },
+      tailscale_set_authkey: {
+        args: [FFIType.i32, FFIType.cstring],
+        returns: FFIType.i32,
+      },
+      tailscale_start: { args: [FFIType.i32], returns: FFIType.i32 },
+      tailscale_close: { args: [FFIType.i32], returns: FFIType.i32 },
+      tailscale_loopback: {
+        args: [FFIType.i32, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr],
+        returns: FFIType.i32,
+      },
+      tailscale_status_json: {
+        args: [FFIType.i32, FFIType.ptr],
+        returns: FFIType.i32,
+      },
+      tailscale_errmsg: {
+        args: [FFIType.i32, FFIType.ptr, FFIType.u64],
+        returns: FFIType.i32,
+      },
+      // The C library's own, which the Go runtime links: the status string is
+      // malloc'd and the caller frees it.
+      free: { args: [FFIType.ptr], returns: FFIType.void },
+    })
+  )
 
   const check = (node: number, code: number, call: string) => {
     if (code === 0) return

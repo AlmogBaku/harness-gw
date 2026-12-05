@@ -2,6 +2,12 @@ import { randomUUID } from "node:crypto"
 import { Hono } from "hono"
 
 import type { Logger } from "../lifecycle"
+import {
+  HGW_HEALTH_PATH,
+  HGW_SERVICE_NAME,
+  type GatewayHealth,
+} from "../protocol/health"
+import type { TailscaleState } from "../protocol/tailscale"
 import { AttachmentStageRegistry } from "./core/attachment-stages"
 import type { GuestInvitationService } from "./auth/guest-invitation"
 import { OPERATOR_PRINCIPAL } from "./core/principal"
@@ -22,6 +28,8 @@ import { registerMcpAppRoutes } from "./routes/mcp-apps"
 import { errorResponse, type ErrorCode } from "./routes/http"
 import { registerPushRoutes } from "./routes/push"
 import { registerRuntimeRoute } from "./routes/runtime"
+import { registerTailscaleRoutes } from "./routes/tailscale"
+import { GATEWAY_VERSION } from "./version"
 
 /** The HTTP answer each kind of public failure travels as. */
 const FAILURE_RESPONSES: Readonly<
@@ -83,6 +91,11 @@ export type GatewayAppOptions = {
    * shared operator.
    */
   principalOf?: (request: Request) => string
+  /**
+   * The embedded Tailscale node's latest state, read afresh on every request.
+   * Absent means the deployment runs no node, which reads as `off`.
+   */
+  tailscale?: () => TailscaleState
 }
 
 /**
@@ -154,14 +167,18 @@ export function createGatewayApp(options: GatewayAppOptions) {
   }
 
   // A native link down degrades the process but answers 200 all the same: the
-  // container is not restarted for an upstream outage.
-  app.get("/api/v1/healthz", (context) => {
+  // container is not restarted for an upstream outage. `service` and
+  // `version` say what answers, so a client can tell a gateway from any other
+  // server at an address.
+  app.get(HGW_HEALTH_PATH, (context) => {
     const { links, gauges } = options.health()
     return context.json({
+      service: HGW_SERVICE_NAME,
+      version: GATEWAY_VERSION,
       status: links.every(({ state }) => state === "ready") ? "ok" : "degraded",
       links,
       gauges,
-    })
+    } satisfies GatewayHealth)
   })
   app.get("/api/v1/readyz", async (context) => {
     if (options.readiness) {
@@ -196,6 +213,10 @@ export function createGatewayApp(options: GatewayAppOptions) {
     app,
     options,
     options.principalOf ?? (() => OPERATOR_PRINCIPAL)
+  )
+  registerTailscaleRoutes(
+    app,
+    options.tailscale ?? (() => ({ state: "off" }) as const)
   )
   if (options.guestInvitations)
     registerInvitationRoutes(app, {

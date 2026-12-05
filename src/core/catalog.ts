@@ -32,6 +32,21 @@ const SESSION_LIST_LIMIT = 50
 const SESSION_PAGE_MAX = 100
 
 /**
+ * The Agents in the operator's order: by `position`, lowest first, then every
+ * Agent without one, each group keeping the runtime's own catalog order.
+ */
+export function inOperatorOrder(
+  agents: readonly AgentCatalogEntry[]
+): AgentCatalogEntry[] {
+  const rank = ({ position }: AgentCatalogEntry) =>
+    position ?? Number.POSITIVE_INFINITY
+  // A stable sort, so equal places and the unplaced keep catalog order.
+  return agents.toSorted((left, right) =>
+    rank(left) === rank(right) ? 0 : rank(left) - rank(right)
+  )
+}
+
+/**
  * The workspace a runtime holds, as members reach it: one per process, which
  * both listeners share. It owns the Session list and its rows, each with the
  * status its live execution overlays, and every change to them, so a row
@@ -254,7 +269,10 @@ export function createCatalog({
   return {
     rows,
     info: () => runtime.runtimeInfo(),
-    agents: () => runtime.listAgents(),
+    async agents() {
+      const catalog = await runtime.listAgents()
+      return { ...catalog, agents: inOperatorOrder(catalog.agents) }
+    },
     folder: (agentId) => runtime.agentFolder(agentId),
     async updateAgent(agentId, patch, revision) {
       const updated = await runtime.updateAgent(agentId, patch, revision)

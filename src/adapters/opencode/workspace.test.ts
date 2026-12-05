@@ -383,6 +383,264 @@ describe("OpenCode workspace operations", () => {
     }
   })
 
+  it("reads a position from the native request body, folds it into the revision, and offers it only to a client that can store one", async () => {
+    let body: Record<string, unknown> = { position: 3 }
+    const agents = async () => ({
+      data: [
+        {
+          id: "agent-a",
+          mode: "primary",
+          hidden: false,
+          permissions: [],
+          request: { body },
+        },
+      ],
+    })
+    const readOnly = createOpenCodeWorkspaceOperations({
+      client: stubClient({}, agents),
+    })
+    const writable = createOpenCodeWorkspaceOperations({
+      client: {
+        ...stubClient({}, agents),
+        catalog: { agents, configureAgent: async () => {} },
+      },
+    })
+
+    const placed = await readOnly.listAgents()
+    expect(placed.agents[0]).toMatchObject({
+      summary: { id: "agent-a", position: 3 },
+      position: 3,
+      positionEditable: false,
+      editable: false,
+    })
+    expect((await writable.listAgents()).agents[0]).toMatchObject({
+      positionEditable: true,
+      editable: false,
+    })
+
+    body = { position: 4 }
+    expect((await readOnly.listAgents()).agents[0]!.revision).not.toBe(
+      placed.agents[0]!.revision
+    )
+
+    for (const position of [-1, 1.5, "2"]) {
+      body = { position }
+      const [agent] = (await readOnly.listAgents()).agents
+      expect(agent).not.toHaveProperty("position")
+      expect(agent!.summary).not.toHaveProperty("position")
+    }
+  })
+
+  it("writes a position or a description against the observed revision and confirms it from a fresh catalog", async () => {
+    let stored: number | undefined
+    let description: string | undefined
+    const setAgentPosition = vi.fn(
+      async (
+        _agentId: string,
+        field: { position: number } | { description: string }
+      ) => {
+        if ("position" in field) stored = field.position
+        else description = field.description
+      }
+    )
+    const agents = async () => ({
+      data: [
+        {
+          id: "agent-a",
+          mode: "primary",
+          hidden: false,
+          permissions: [],
+          ...(description === undefined ? {} : { description }),
+          request: stored === undefined ? {} : { body: { position: stored } },
+        },
+      ],
+    })
+    const operations = createOpenCodeWorkspaceOperations({
+      client: {
+        ...stubClient({}, agents),
+        catalog: { agents, configureAgent: setAgentPosition },
+      },
+    })
+    const revision = (await operations.listAgents()).agents[0]!.revision
+
+    const moved = await operations.configureAgent(
+      "agent-a",
+      { position: 1 },
+      revision
+    )
+
+    expect(setAgentPosition.mock.calls).toEqual([["agent-a", { position: 1 }]])
+    expect(moved.agent).toMatchObject({ position: 1, summary: { position: 1 } })
+
+    // The revision moved with the write, so the one read before it is stale.
+    await expect(
+      operations.configureAgent("agent-a", { position: 0 }, revision)
+    ).rejects.toMatchObject({ name: "OpenCodeClientError", code: "conflict" })
+    // Already there: confirmed without a write.
+    await operations.configureAgent(
+      "agent-a",
+      { position: 1 },
+      moved.agent.revision
+    )
+    expect(setAgentPosition).toHaveBeenCalledOnce()
+
+    // OpenCode's own description key, read back as the summary's.
+    const described = await operations.configureAgent(
+      "agent-a",
+      { description: "Finds sources" },
+      moved.agent.revision
+    )
+    expect(setAgentPosition).toHaveBeenLastCalledWith("agent-a", {
+      description: "Finds sources",
+    })
+    expect(described.agent.summary.description).toBe("Finds sources")
+    // An empty description stores an empty one, which reads as none.
+    const cleared = await operations.configureAgent(
+      "agent-a",
+      { description: "" },
+      described.agent.revision
+    )
+    expect(cleared.agent.summary).not.toHaveProperty("description")
+
+    // A write the fresh catalog does not show is not confirmed.
+    setAgentPosition.mockImplementationOnce(async () => {})
+    await expect(
+      operations.configureAgent(
+        "agent-a",
+        { position: 5 },
+        cleared.agent.revision
+      )
+    ).rejects.toBeInstanceOf(OpenCodeWorkspaceUnavailableError)
+  })
+
+  it("archives an Agent through OpenCode's own `disable`, keeps it listed from the config, and unarchives it", async () => {
+    // OpenCode drops a disabled Agent from its list; the config still names it.
+    let disabled = false
+    const configure = vi.fn(
+      async (_agentId: string, field: Record<string, unknown>) => {
+        if ("disable" in field) disabled = field.disable === true
+      }
+    )
+    const agents = async () => ({
+      data: disabled
+        ? []
+        : [
+            {
+              id: "agent-a",
+              mode: "primary",
+              hidden: false,
+              permissions: [],
+              description: "Finds sources",
+              request: {},
+            },
+          ],
+    })
+    const config = async () => ({
+      provider: { canary: { options: { apiKey: "canary-secret" } } },
+      agent: {
+        "agent-a": {
+          description: "Finds sources",
+          ...(disabled ? { disable: true } : {}),
+        },
+        // Not one of OpenCode's Agent ids, or not disabled: never listed here.
+        "bad\nid": { disable: true },
+        "agent-b": { disable: false },
+      },
+    })
+    const operations = createOpenCodeWorkspaceOperations({
+      client: {
+        ...stubClient({}, agents),
+        catalog: { agents, config, configureAgent: configure },
+      },
+    })
+    const listed = (await operations.listAgents()).agents
+    expect(listed).toHaveLength(1)
+    expect(listed[0]).toMatchObject({ archiveEditable: true, selectable: true })
+    expect(listed[0]).not.toHaveProperty("archived")
+
+    const archived = await operations.configureAgent(
+      "agent-a",
+      { disable: true },
+      listed[0]!.revision
+    )
+
+    expect(configure.mock.calls).toEqual([["agent-a", { disable: true }]])
+    expect(archived.agent).toEqual({
+      summary: {
+        kind: "ready",
+        id: "agent-a",
+        name: "agent-a",
+        description: "Finds sources",
+        status: "unknown",
+        activity: "unknown",
+        visibility: "visible",
+      },
+      visibility: "visible",
+      selectable: false,
+      editable: false,
+      avatarEditable: false,
+      muteEditable: false,
+      positionEditable: false,
+      descriptionEditable: false,
+      displayNameEditable: false,
+      archived: true,
+      archiveEditable: true,
+      revision: expect.any(String),
+    })
+    expect(JSON.stringify(archived)).not.toContain("canary-secret")
+
+    // An archived Agent takes no other write; a stale revision is a conflict.
+    await expect(
+      operations.configureAgent(
+        "agent-a",
+        { position: 0 },
+        archived.agent.revision
+      )
+    ).rejects.toMatchObject({ name: "ServerAgentUpdateUnsupportedError" })
+    await expect(
+      operations.configureAgent(
+        "agent-a",
+        { disable: false },
+        listed[0]!.revision
+      )
+    ).rejects.toMatchObject({ name: "OpenCodeClientError", code: "conflict" })
+    expect(configure).toHaveBeenCalledOnce()
+
+    const restored = await operations.configureAgent(
+      "agent-a",
+      { disable: false },
+      archived.agent.revision
+    )
+    expect(configure).toHaveBeenLastCalledWith("agent-a", { disable: false })
+    expect(restored.agent).toMatchObject({ selectable: true })
+    expect(restored.agent).not.toHaveProperty("archived")
+
+    // An unarchive another config layer overrides is not confirmed.
+    disabled = true
+    configure.mockImplementationOnce(async () => {})
+    await expect(
+      operations.configureAgent(
+        "agent-a",
+        { disable: false },
+        (await operations.listAgents()).agents[0]!.revision
+      )
+    ).rejects.toBeInstanceOf(OpenCodeWorkspaceUnavailableError)
+
+    // A client that cannot read the config back archives nothing.
+    const blind = createOpenCodeWorkspaceOperations({
+      client: {
+        ...stubClient({}, agents),
+        catalog: { agents, configureAgent: configure },
+      },
+    })
+    disabled = false
+    const [entry] = (await blind.listAgents()).agents
+    expect(entry).toMatchObject({ archiveEditable: false })
+    await expect(
+      blind.configureAgent("agent-a", { disable: true }, entry!.revision)
+    ).rejects.toMatchObject({ name: "ServerAgentUpdateUnsupportedError" })
+  })
+
   it("projects the native pin state only from Session metadata", async () => {
     const operations = createOpenCodeWorkspaceOperations({
       client: stubClient({

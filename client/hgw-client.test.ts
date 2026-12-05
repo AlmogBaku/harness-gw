@@ -604,3 +604,30 @@ describe("MCP App routes", () => {
     expect(init?.body).toBeUndefined()
   })
 })
+
+describe("the Tailscale node's state", () => {
+  it("reads the node's state from its route, and refuses a sign-in URL that is not https", async () => {
+    const signIn = "https://login.tailscale.com/a/0000synthetic"
+    const fetcher = vi.fn<
+      (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+    >(async () =>
+      Response.json({ state: "needs_login", loginUrl: signIn, later: true })
+    )
+    const insecure = new HgwRemoteClient({
+      fetcher: vi.fn(async () =>
+        Response.json({
+          state: "needs_login",
+          loginUrl: "http://login.example.test/a/1",
+        })
+      ),
+    })
+
+    await expect(new HgwRemoteClient({ fetcher }).tailscale()).resolves.toEqual(
+      { state: "needs_login", loginUrl: signIn }
+    )
+    expect(fetcher.mock.calls[0]![0]).toBe("/api/v1/tailscale")
+    await expect(insecure.tailscale()).rejects.toMatchObject({
+      kind: "gateway-failure",
+    })
+  })
+})

@@ -429,6 +429,7 @@ describe("guest app", () => {
     ["GET", "/api/v1/push"],
     ["PUT", "/api/v1/push/subscriptions"],
     ["DELETE", "/api/v1/push/subscriptions"],
+    ["GET", "/api/v1/tailscale"],
   ])("answers the operator-only %s %s with 404", async (method, path) => {
     const subject = harness()
     const invite = await token(subject.invitationService)

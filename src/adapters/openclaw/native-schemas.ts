@@ -321,31 +321,143 @@ export function openClawAgentAvatarPatchParams(
 
 /**
  * What the gateway keeps from `config.get`: its hash and the ids with their own
- * authored `agents.list` entry. The payload carries credentials, so nothing
- * else survives this call, and an unusable payload reads as no entries.
+ * authored `agents.list` entry, in their configured order. The payload carries
+ * credentials, so nothing else survives this call, and an unusable payload
+ * reads as no entries.
  */
 export type OpenClawConfiguredAgents = Readonly<{
   hash: string | undefined
   agentIds: ReadonlySet<string>
+  /** The authored ids in `agents.list` order: an Agent's position is its index. */
+  order: readonly string[]
+  /**
+   * Each authored entry's own `description`, which `agents.list` does not
+   * carry. An operator's text, not a credential, so the reduced read keeps it.
+   */
+  descriptions: ReadonlyMap<string, string>
 }>
 
-export function parseOpenClawConfiguredAgents(
-  value: unknown
-): OpenClawConfiguredAgents {
-  if (!isRecord(value) || value.valid === false)
-    return { hash: undefined, agentIds: new Set() }
-  const hash = string(value.hash, 256)
+/**
+ * The authored `agents.list` of a `config.get` payload, as stored, and its
+ * ids, or `undefined` for a list the gateway cannot address by id: one too
+ * long, with an entry that has no id, or with an id twice.
+ */
+function configuredList(value: unknown) {
+  if (!isRecord(value) || value.valid === false) return undefined
   const agents = isRecord(value.sourceConfig)
     ? value.sourceConfig.agents
     : undefined
   const list = isRecord(agents) ? agents.list : undefined
-  const ids = Array.isArray(list)
-    ? list.map((entry) => (isRecord(entry) ? string(entry.id) : undefined))
-    : []
+  if (!Array.isArray(list) || list.length > MAX_NATIVE_COLLECTION)
+    return undefined
+  const ids = list.map((entry) =>
+    isRecord(entry) ? string(entry.id) : undefined
+  )
+  if (!ids.every((id) => id !== undefined) || new Set(ids).size !== ids.length)
+    return undefined
+  return { list: list as unknown[], ids: ids as string[] }
+}
+
+export function parseOpenClawConfiguredAgents(
+  value: unknown
+): OpenClawConfiguredAgents {
+  const hash =
+    isRecord(value) && value.valid !== false
+      ? string(value.hash, 256)
+      : undefined
   // A roster the gateway cannot merge by id is one the gateway never patches.
-  const mergeable =
-    ids.length <= MAX_NATIVE_COLLECTION && ids.every((id) => id !== undefined)
-  return { hash, agentIds: new Set(mergeable ? (ids as string[]) : []) }
+  const configured = configuredList(value)
+  const ids = configured?.ids ?? []
+  const descriptions = new Map<string, string>()
+  configured?.list.forEach((entry, index) => {
+    const description = isRecord(entry)
+      ? string(entry.description)?.trim()
+      : undefined
+    if (description) descriptions.set(ids[index]!, description)
+  })
+  return { hash, agentIds: new Set(ids), order: ids, descriptions }
+}
+
+/**
+ * Writes one authored entry's own `description`, or with `null` deletes the
+ * key, against `baseHash`. Merged into `agents.list` by id, as the avatar is.
+ */
+export function openClawAgentDescriptionPatchParams(
+  agentId: string,
+  description: string | null,
+  baseHash: string
+) {
+  return official(ConfigPatchParamsSchema, {
+    raw: JSON.stringify({ agents: { list: [{ id: agentId, description }] } }),
+    baseHash,
+  })
+}
+
+/**
+ * Writes one authored entry's `identity.name`, the name OpenClaw shows before
+ * the entry's `name` and its id, against `baseHash`. The id never changes.
+ */
+export function openClawAgentDisplayNamePatchParams(
+  agentId: string,
+  name: string,
+  baseHash: string
+) {
+  return official(ConfigPatchParamsSchema, {
+    raw: JSON.stringify({
+      agents: { list: [{ id: agentId, identity: { name } }] },
+    }),
+    baseHash,
+  })
+}
+
+/**
+ * Moves one Agent's authored entry to `position` in `agents.list`, clamped to
+ * the list, shifting the entries between, and sends every entry back exactly
+ * as `config.get` gave it: only the order changes. `replacePaths` lets the
+ * list be replaced whole, which a merge by id cannot reorder, and `baseHash`
+ * makes the write a compare-and-set: OpenClaw refuses it once the config has
+ * changed. OpenClaw restores any value `config.get` redacted from the stored
+ * config before it writes (`restoreRedactedValues` in `config.patch`).
+ *
+ * `config` is the whole `config.get` payload, which carries credentials: it is
+ * read here and in the caller's memory alone, never logged or kept.
+ * `undefined` when the Agent has no authored entry or the payload is
+ * unusable; `unchanged` when the entry already sits there.
+ */
+export function openClawAgentOrderPatch(
+  config: unknown,
+  agentId: string,
+  position: number
+):
+  | Readonly<{ index: number; params: ReturnType<typeof orderPatchParams> }>
+  | Readonly<{ index: number; params: undefined }>
+  | undefined {
+  const configured = configuredList(config)
+  const hash = isRecord(config) ? string(config.hash, 256) : undefined
+  const from = configured?.ids.indexOf(agentId) ?? -1
+  if (!configured || hash === undefined || from === -1) return undefined
+  const index = Math.min(position, configured.list.length - 1)
+  if (index === from) return { index, params: undefined }
+  const list = [...configured.list]
+  const [entry] = list.splice(from, 1)
+  list.splice(index, 0, entry)
+  return { index, params: orderPatchParams(list, hash) }
+}
+
+function orderPatchParams(list: unknown[], baseHash: string) {
+  return official(ConfigPatchParamsSchema, {
+    raw: JSON.stringify({ agents: { list } }),
+    baseHash,
+    replacePaths: ["agents.list"],
+  })
+}
+
+/** OpenClaw's refusal of a `config.patch` whose `baseHash` is stale. */
+export function isOpenClawStaleConfig(cause: unknown) {
+  return (
+    cause instanceof Error &&
+    cause.message.startsWith("config changed since last load")
+  )
 }
 
 export function openClawDeleteSessionParams(

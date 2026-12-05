@@ -33,6 +33,11 @@ import {
   type McpAppResourceReadRequest,
   type McpAppToolCallRequest,
 } from "../protocol/mcp-apps"
+import {
+  TAILSCALE_STATE_PATH,
+  TailscaleStateSchema,
+  type TailscaleState,
+} from "../protocol/tailscale"
 
 import { tolerant } from "./tolerant"
 import type { StagedAttachment } from "./workspace"
@@ -40,7 +45,7 @@ import type { StagedAttachment } from "./workspace"
 /**
  * The normalized gateway's REST surface, which carries bytes and deployment
  * metadata only: attachments, artifacts, MCP App views, speech, transcription,
- * and the runtime descriptor. Every conversation, Session, and Agent concern travels over ACP.
+ * the runtime descriptor, and the Tailscale node's state. Every conversation, Session, and Agent concern travels over ACP.
  */
 
 type Schema<T> = Pick<z.ZodType<T>, "safeParse">
@@ -189,6 +194,15 @@ export class HgwRemoteClient {
   /** What this deployment offers for alerts while no tab is open. */
   pushInfo(signal?: AbortSignal) {
     return this.#read("/push", PushInfoSchema, { signal })
+  }
+
+  /**
+   * The gateway's embedded Tailscale node: whether it runs, waits for a
+   * sign-in at `loginUrl`, or is on the tailnet at `url`. Operator listener
+   * only; a guest's, or a gateway before this route, answers 404.
+   */
+  tailscale(signal?: AbortSignal): Promise<TailscaleState> {
+    return this.#read(TAILSCALE_STATE_PATH, TailscaleStateSchema, { signal })
   }
 
   /**
