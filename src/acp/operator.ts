@@ -24,6 +24,11 @@ export type OperatorAcpServiceOptions = {
   presence?: PresenceRegistry
   /** The workspace catalog the guest listener shares, with its row cache. */
   catalog: Catalog
+  /**
+   * Which principal an upgrade belongs to: the operator the tailnet endpoint
+   * identified, else the shared operator, as it is by default.
+   */
+  principalOf?: (request: Request) => string
   now?: () => number
 }
 
@@ -39,6 +44,7 @@ export function createOperatorAcpService({
   logger,
   presence,
   catalog,
+  principalOf = () => OPERATOR_PRINCIPAL,
   now = Date.now,
 }: OperatorAcpServiceOptions) {
   const role = "operator" as const
@@ -49,7 +55,7 @@ export function createOperatorAcpService({
   })
   const service = createAcpService({
     role,
-    principalId: OPERATOR_PRINCIPAL,
+    principalOf,
     agent: createHgwAcpAgent,
     agentAddress: {
       path: HGW_ACP_PATH,

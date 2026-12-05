@@ -32,7 +32,7 @@ import { invitedArtifact, projectedArtifact } from "./content"
  * The subject a guest path names. An Artifact reads as the guest content
  * route reads it; given the request's `authorization`, its name and type are
  * the projected ones, and one the projection refuses fails as unavailable.
- * A file read by pass alone has no authorization.
+ * A file read by token alone has no authorization.
  */
 function guestSubject(
   runtime: ServerRuntime,
@@ -53,7 +53,7 @@ function guestSubject(
         scope.providerSessionId,
         artifactId
       )
-      // The pass is the authorization: only a filtered open or renewal of this
+      // The token is the authorization: only a filtered open or renewal of this
       // Artifact earned it, and it never outlives the invitation.
       if (!authorization) return artifact
       const projected = projectedArtifact(artifact, agentId, ref, authorization)
@@ -162,7 +162,7 @@ export function registerGuestMcpAppRoutes(app: Hono, routes: GuestRoutes) {
         // One invitation reads one file at a time.
         fileReads: (signal) => fileReads.take(identity.invitationId, signal),
         files,
-        // A pass ends with the invitation that earned it.
+        // A token ends with the invitation that earned it.
         notAfter: identity.authorizationExpiresAt,
       })
       if (outcome.ok)

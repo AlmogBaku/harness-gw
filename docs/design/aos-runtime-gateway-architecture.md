@@ -132,7 +132,7 @@ x-frame-options: DENY
 ```
 
 Origin is guarded at the server level: `guardOrigins` (`src/origins.ts`),
-called from `src/server.ts` before socket matching, answers 421 to a request
+called from `src/server.ts` before identity and socket matching, answers 421 to a request
 whose `Host` names neither the host and port of one of the listener's
 `allowedOrigins` (defaults to the listener's `publicOrigin`) nor `localhost`,
 `127.0.0.1` or `[::1]`, then refuses an upgrade or any non-GET/HEAD/OPTIONS
@@ -156,8 +156,17 @@ secret bytes never appear in config, logs, or responses.
 
 ### 4.1 Operator listener
 
-No application login. Network access grants full operator context; `principalId`
-defaults to `"operator"` (`src/acp/service.ts`). Routes: `/api/v1/*`,
+No application login on the direct path: network access to the listener's
+port grants full operator context as the shared principal `"operator"`
+(`src/core/principal.ts`), and that port never reads `Tailscale-*` headers.
+With `tailscale.operator.mode` `serve` or `funnel`, the listener also has a
+tailnet path: the embedded node's Serve forwards `/api/v1/` to a second
+listener of the same app and socket on `127.0.0.1`, on an OS-assigned port,
+whose `identify` check (`src/tailscale/identity.ts`) runs after the origin
+check and before any route or upgrade. A login with the operator app
+capability is `operator:<login>`; a login without it is 403, no login (Funnel
+included) is 401. The app and the ACP service read the principal through one
+function (`principalOf`), which only that check fills. Routes: `/api/v1/*`,
 `/api/v1/acp` (WebSocket, `src/cli/serve.ts`). Everything outside `/api/v1` is
 404; static assets and `/runtime-config.json` are served by the client, not the
 gateway.

@@ -2236,7 +2236,7 @@ describe("Agent updates", () => {
   })
 })
 
-describe("Session rooms", () => {
+describe("Session channel", () => {
   it("shows an open Session another browser's prompt, then its stream", async () => {
     const test = await harness({ providerIds: true })
     await test.list()
@@ -3629,7 +3629,7 @@ describe("Session rooms", () => {
   })
 
   it.each([
-    ["a browser the room brought in", "other"],
+    ["another browser in the Session's channel", "other"],
     ["the sender", "test"],
   ] as const)(
     "shows %s the prompt again when it reopens the Session from the start",

@@ -3595,7 +3595,7 @@ describe("Hermes server adapter", () => {
       expect(request).not.toHaveBeenCalled()
     })
 
-    // A setup's own plan is the setup's: the guest lane forwards the plan.
+    // A setup's own plan is the setup's: the guest listener forwards the plan.
     it.each([
       ["an invited Session's setup", "aos-invite:guest_ref", false],
       ["any other Session's", "Owned", true],

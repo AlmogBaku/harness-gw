@@ -102,11 +102,11 @@ export type AcpServiceOptions = {
   /** Where a refused upgrade writes its one line. */
   logger?: Logger
   /**
-   * Who every connection on this listener belongs to. It keys per-operator
-   * state the gateway holds outside one connection, so each listener states it
-   * rather than letting a role stand in for an identity.
+   * Who a connection belongs to, from its upgrade request. It keys
+   * per-operator state the gateway holds outside one connection, so each
+   * listener states it rather than letting a role stand in for an identity.
    */
-  principalId: string
+  principalOf(request: Request): string
   /** How this listener shows a failure; as written by default. */
   publicErrors?: PublicErrors
   /**
@@ -125,7 +125,6 @@ export type AcpServiceOptions = {
  * Hosts one ACP v2 listener over WebSocket as the single normalized connection.
  */
 export function createAcpService(options: AcpServiceOptions) {
-  const { principalId } = options
   const clock = options.clock ?? defaultClock
   /** The connections open on this listener, which the health gauges count. */
   const connections = new Set<string>()
@@ -174,7 +173,7 @@ export function createAcpService(options: AcpServiceOptions) {
     if ("refused" in target) return target
     const connectionId = randomUUID()
     return {
-      principalId,
+      principalId: options.principalOf(request),
       role: options.role,
       connectionId,
       headers: { [CONNECTION_ID_HEADER]: connectionId },

@@ -182,13 +182,13 @@ These operations have different authority and retry semantics:
 | ------------------------ | ------------------------ | ---------------------------------------------------------------------------------- |
 | Send while idle          | Coordinator and adapter  | Admit one new native user turn.                                                    |
 | Browser follow-up queue  | Assistant UI             | Retain FIFO user intent until the Session can accept it.                           |
-| Active-turn steering     | Coordinator control lane | Correct the current native execution without starting another turn.                |
+| Active-turn steering     | Coordinator control path | Correct the current native execution without starting another turn.                |
 | Provider-queued steering | Native runtime           | The steering request was accepted for later application; do not send another copy. |
 | Native command           | Adapter                  | Execute a catalog-recognized provider operation with its native result semantics.  |
 
 Steering requires an exact active `turnId`, a unique request ID, text-only
 input, and the controller's authorization. Stop and steering serialize through
-the same control lane. Steering is unavailable while idle, stopping,
+the same control path. Steering is unavailable while idle, stopping,
 uncertain, or waiting for input.
 
 Discover commands from the native catalog. A leading slash alone does not make

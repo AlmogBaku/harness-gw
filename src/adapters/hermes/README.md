@@ -97,7 +97,7 @@ semantics; adapter tests protect Hermes mapping and transport mechanics.
 - A live Session id equals its stored id, and that id is public. The numbers
   Hermes gives a Session (revision, execution generation, subscription id) and
   the socket generation are adapter-private; a write presents the Session's
-  current revision and execution generation, and a refusal for a stale one
+  current revision and execution generation, and a rejection of a stale one
   returns the current numbers. Only model and effort writes are sent again once
   on them; a fork, a rewind and every other write are not.
 - One WebSocket multiplexes many Sessions. Releasing a Session attachment must

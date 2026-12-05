@@ -193,7 +193,7 @@ export function createMcpAppsFallback(
 
   /**
    * What one view request reached upstream; never its arguments, and of a
-   * file address only its path, never the pass in its query. A read without a
+   * file address only its path, never the token in its query. A read without a
    * tool call logs no `toolCallId`.
    */
   function logged(

@@ -65,7 +65,7 @@ function acpGateway(handshakeDeadlineMs?: number) {
         path: HGW_ACP_PATH,
         service: createAcpService({
           role: "operator",
-          principalId: OPERATOR_PRINCIPAL,
+          principalOf: () => OPERATOR_PRINCIPAL,
           agent: initializeOnlyAgent,
           connection: connectionContext,
           handshakeDeadlineMs,

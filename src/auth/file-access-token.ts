@@ -4,43 +4,44 @@ import { decodeProtectedHeader, jwtVerify, SignJWT } from "jose"
 import { z } from "zod"
 
 /**
- * Passes that open one tool call's files, or one published Artifact's bytes,
- * to an MCP App. A view reads from its host's sandbox origin, which no login
- * reaches, so each file address carries a pass.
- * The key never leaves this process, so a restart ends every pass.
+ * File access tokens: short-lived, scoped HS256 JWTs that open one tool
+ * call's files, or one published Artifact's bytes, to an MCP App view. A view
+ * reads from its host's sandbox origin, which no login reaches, so each file
+ * address carries a token.
+ * The key never leaves this process, so a restart ends every token.
  */
 
 const ALGORITHM = "HS256"
-const TOKEN_TYPE = "aos-file-pass+jwt"
+const TOKEN_TYPE = "aos-file-access+jwt"
 const TOKEN_ISSUER = "harness-gw"
 const TOKEN_AUDIENCE = "aos-app-files"
 const MAX_TOKEN_BYTES = 4 * 1_024
 const MAX_UNIX_SECONDS = 4_102_444_800
-/** A pass's longest life: 10 minutes. */
+/** A token's longest life: 10 minutes. */
 const LIFETIME_SECONDS = 600
 
 /**
- * What a pass opens, for one role: one tool call's files, or one published
- * Artifact's bytes. A pass for one kind never opens the other.
+ * What a token opens, for one role: one tool call's files, or one published
+ * Artifact's bytes. A token for one kind never opens the other.
  */
-export type FilePassScope = {
+export type FileAccessScope = {
   role: "operator" | "guest"
   agentId: string
   /** The Session as its listener names it: a public id, or a guest's ref. */
   sessionId: string
 } & ({ toolCallId: string } | { artifactId: string })
 
-export type FilePassService = {
+export type FileAccessTokenService = {
   /**
-   * A pass for one subject that ends after 10 minutes, or at `notAfter` (Unix
+   * A token for one subject that ends after 10 minutes, or at `notAfter` (Unix
    * seconds) when that comes first; `expiresAt` is in Unix seconds too.
    */
   issue(
-    scope: FilePassScope,
+    scope: FileAccessScope,
     notAfter?: number
-  ): Promise<{ pass: string; expiresAt: number }>
-  /** Whether `pass` opens exactly this subject now. */
-  opens(pass: string, scope: FilePassScope): Promise<boolean>
+  ): Promise<{ token: string; expiresAt: number }>
+  /** Whether `token` opens exactly this subject now. */
+  opens(token: string, scope: FileAccessScope): Promise<boolean>
 }
 
 const UnixSecondsSchema = z.number().int().min(0).max(MAX_UNIX_SECONDS)
@@ -57,7 +58,7 @@ const ClaimsSchema = z.strictObject({
   subject: z.string(),
 })
 
-function subjectClaims(scope: FilePassScope) {
+function subjectClaims(scope: FileAccessScope) {
   return "toolCallId" in scope
     ? { kind: "call" as const, subject: scope.toolCallId }
     : { kind: "artifact" as const, subject: scope.artifactId }
@@ -74,9 +75,9 @@ function nowSeconds(clock: () => number) {
   return seconds
 }
 
-export function createFilePassService(
+export function createFileAccessTokenService(
   options: { now?: () => number } = {}
-): FilePassService {
+): FileAccessTokenService {
   const secret = randomBytes(32)
   const clock = options.now ?? Date.now
   return {
@@ -92,20 +93,20 @@ export function createFilePassService(
         session: scope.sessionId,
         ...subjectClaims(scope),
       })
-      const pass = await new SignJWT(claims)
+      const token = await new SignJWT(claims)
         .setProtectedHeader({ alg: ALGORITHM, typ: TOKEN_TYPE })
         .sign(secret)
-      return { pass, expiresAt: claims.exp }
+      return { token, expiresAt: claims.exp }
     },
 
-    async opens(pass, scope) {
+    async opens(token, scope) {
       if (
-        typeof pass !== "string" ||
-        Buffer.byteLength(pass, "utf8") > MAX_TOKEN_BYTES
+        typeof token !== "string" ||
+        Buffer.byteLength(token, "utf8") > MAX_TOKEN_BYTES
       )
         return false
       try {
-        const header = decodeProtectedHeader(pass)
+        const header = decodeProtectedHeader(token)
         if (
           Object.keys(header).length !== 2 ||
           header.alg !== ALGORITHM ||
@@ -113,7 +114,7 @@ export function createFilePassService(
         )
           return false
         const current = nowSeconds(clock)
-        const verified = await jwtVerify(pass, secret, {
+        const verified = await jwtVerify(token, secret, {
           algorithms: [ALGORITHM],
           audience: TOKEN_AUDIENCE,
           issuer: TOKEN_ISSUER,

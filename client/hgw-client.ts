@@ -291,7 +291,7 @@ export class HgwRemoteClient {
       : view
   }
 
-  /** Fresh addresses, each under a new pass, for the files a view reads. */
+  /** Fresh addresses, each under a new token, for the files a view reads. */
   async renewMcpAppFiles(sessionId: string, subject: McpAppSubject) {
     return this.#absoluteFiles(
       await this.#read(

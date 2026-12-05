@@ -244,7 +244,7 @@ export function createGuestAcpService(options: GuestAcpServiceOptions) {
   const role = "guest" as const
   const service = createAcpService({
     role,
-    principalId: role,
+    principalOf: () => role,
     agent: createHgwAcpAgent,
     // A guest reads a failure's public code, never what the host knows of it.
     publicErrors: PUBLIC_ERRORS,

@@ -138,6 +138,59 @@ const PushSchema = z
     message: "At least one of vapid or apns must be present",
   })
 
+/**
+ * How a listener reaches the tailnet: not at all, through Tailscale Serve to
+ * the tailnet alone, or through Funnel to the public internet as well.
+ */
+export const TAILNET_MODES = ["off", "serve", "funnel"] as const
+export type TailnetMode = (typeof TAILNET_MODES)[number]
+
+/**
+ * One listener's tailnet path: its mode and the web app Serve sends every
+ * path outside the API to.
+ */
+const TailnetListenerSchema = z.strictObject({
+  mode: z.enum(TAILNET_MODES).default("off"),
+  web: HttpUrlSchema.optional(),
+})
+
+/**
+ * The embedded Tailscale node: its name on the tailnet, its state, the auth
+ * key it may first sign in with, the app capability that makes a login an
+ * operator (a grant's `domain/path` name), and each listener's tailnet path.
+ */
+const TailscaleSchema = z
+  .strictObject({
+    hostname: z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u),
+    stateDir: AbsoluteDirectorySchema,
+    authKeyFile: AbsoluteSecretFileSchema.optional(),
+    operatorCapability: z
+      .string()
+      .max(256)
+      .regex(/^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[A-Za-z0-9._~/-]+$/u),
+    operator: TailnetListenerSchema.default({ mode: "off" }),
+    guest: TailnetListenerSchema.default({ mode: "off" }),
+  })
+  .superRefine((tailscale, context) => {
+    // The MCP App sandbox is served from the operator's web app whenever any
+    // listener is on the tailnet.
+    const onTailnet =
+      tailscale.operator.mode !== "off" || tailscale.guest.mode !== "off"
+    if (onTailnet && tailscale.operator.web === undefined)
+      context.addIssue({
+        code: "custom",
+        path: ["operator", "web"],
+        message: "operator.web is required when a listener is on the tailnet",
+      })
+    if (tailscale.guest.mode !== "off" && tailscale.guest.web === undefined)
+      context.addIssue({
+        code: "custom",
+        path: ["guest", "web"],
+        message:
+          "guest.web is required when the guest listener is on the tailnet",
+      })
+  })
+
 const ListenerSchema = z.union([
   z.strictObject({
     host: z.enum(["127.0.0.1", "::1"]),
@@ -391,6 +444,7 @@ export const GatewayConfigSchema = z
       })
       .optional(),
     push: PushSchema.optional(),
+    tailscale: TailscaleSchema.optional(),
     voice: VoiceSchema.optional(),
     mcpApps: McpAppsSchema.optional(),
     log: z
@@ -427,6 +481,16 @@ export const GatewayConfigSchema = z
         path: ["guest", "allowedOrigins"],
         message: "Guest and operator listeners must not share an origin",
       })
+    if (
+      config.tailscale &&
+      config.tailscale.guest.mode !== "off" &&
+      !config.guest
+    )
+      context.addIssue({
+        code: "custom",
+        path: ["tailscale", "guest", "mode"],
+        message: "A guest tailnet path needs the guest listener",
+      })
   })
 
 export type GatewayConfig = z.infer<typeof GatewayConfigSchema>
@@ -434,6 +498,7 @@ export type RuntimeConfig = GatewayConfig["runtime"]
 export type RuntimeLimits = GatewayConfig["limits"]
 export type PushConfig = NonNullable<GatewayConfig["push"]>
 export type ApnsConfig = NonNullable<PushConfig["apns"]>
+export type TailscaleConfig = NonNullable<GatewayConfig["tailscale"]>
 export type VoiceConfig = NonNullable<GatewayConfig["voice"]>
 export type McpAppsConfig = NonNullable<GatewayConfig["mcpApps"]>
 export type VoiceTranscriptionConfig = NonNullable<VoiceConfig["transcription"]>
