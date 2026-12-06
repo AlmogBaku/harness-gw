@@ -17,7 +17,7 @@ RUN --mount=type=cache,target=/root/go/pkg/mod \
 
 # The gateway compiled into one executable (scripts/build-binary.mjs), so
 # neither the image nor a release archive carries Bun or node_modules.
-FROM oven/bun:1.4.3-debian@sha256:923bedb355f7746666659f71e724998159a5c8c54bd1cb1030e1975a0698415b AS build
+FROM oven/bun:1.4.3-debian AS build
 WORKDIR /app
 COPY package.json bun.lock ./
 RUN --mount=type=cache,target=/root/.bun/install/cache \
