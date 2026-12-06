@@ -1,10 +1,12 @@
 name: Release
 
-# A v* tag publishes @harness-gw/sdk to npm and the gateway image to GHCR,
-# both with provenance, once a reviewer approves the release environment.
-# release-please.yml starts it on the tag its release pull request created;
-# a tag pushed by hand starts it too. Run on anything but a v* tag naming
-# package.json's version, it stops at the first check.
+# A v* tag publishes @harness-gw/sdk to npm, the gateway image to GHCR and
+# the gateway's executables to the tag's GitHub release, all with provenance,
+# once a reviewer approves the release environment. release-please.yml starts
+# it on the tag its release pull request created, whose GitHub release it has
+# already made; a tag pushed by hand starts it too, and gets its GitHub
+# release here. Run on anything but a v* tag naming package.json's version,
+# it stops at the first check.
 on:
   push:
     tags: ["v*"]
@@ -22,7 +24,9 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
     permissions:
-      contents: read
+      # To attach the executables to the release: one job, so the image's
+      # build reuses their export's cache.
+      contents: write
       id-token: write
       packages: write
       attestations: write
@@ -46,6 +50,30 @@ jobs:
       - run: bun run test
       - run: bun run test:gate
       - run: bun run build
+      # arm64 too: the first live deployment runs on an arm64 host.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # The executable and library the image holds, for hosts without Docker,
+      # as artifact/linux_<arch>/. Built before anything is published, so a
+      # build that fails leaves nothing half released; the image's build
+      # below reuses this one's cache.
+      - name: Export the executables
+        run: |
+          docker buildx build --target artifact \
+            --platform linux/amd64,linux/arm64 --provenance=false \
+            --output "type=local,dest=$RUNNER_TEMP/artifact" .
+      # No version in the names, so releases/latest/download/<name> stays put.
+      - name: Archive the executables
+        run: |
+          mkdir "$RUNNER_TEMP/executables"
+          cd "$RUNNER_TEMP/executables"
+          for arch in amd64 arm64; do
+            name="harness-gw-linux-$arch"
+            from="$RUNNER_TEMP/artifact/linux_$arch"
+            install -D -m 0755 "$from/harness-gw" "$name/harness-gw"
+            install -m 0644 "$from/libtailscale.so" "$from/LICENSE" "$name/"
+            tar --owner=0 --group=0 --numeric-owner -czf "$name.tar.gz" "$name"
+          done
       # Trusted publishing: npm exchanges this job's OIDC token, so no npm
       # token exists anywhere, and provenance is attached automatically.
       - run: npm publish --access public --provenance
@@ -60,9 +88,6 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}
-      # arm64 too: the first live deployment runs on an arm64 host.
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
@@ -81,3 +106,19 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/executables/*.tar.gz
+      # release-please made the tag's release before it started this run; a
+      # tag pushed by hand has none yet.
+      - name: Attach the executables to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            "$RUNNER_TEMP"/executables/*.tar.gz

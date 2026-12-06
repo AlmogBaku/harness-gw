@@ -31,10 +31,22 @@ jobs:
       - run: bun run lint
       - run: bun run format:check
       - run: bun run test
-      - run: bun run test:bun
       - run: bun run test:gate
       - run: bun run build
       - run: docker build --tag harness-gw:ci .
+      # The executable and library a release archive holds, from the same
+      # build, so the executable's tests load the real library beside it.
+      - run: docker buildx build --target artifact --output "type=local,dest=$RUNNER_TEMP/artifact" .
+      - run: bun run test:bun
+        env:
+          HGW_LIBTAILSCALE_DIR: ${{ runner.temp }}/artifact
+      # Deployments run the image's CLI and, in their healthchecks, `bun`; a
+      # gateway on the tailnet opens the library by name.
+      - name: Smoke the image
+        run: |
+          docker run --rm harness-gw:ci --help
+          test "$(docker run --rm --entrypoint bun harness-gw:ci -e 'console.log(1)')" = 1
+          docker run --rm --entrypoint bun harness-gw:ci -e 'require("bun:ffi").dlopen("libtailscale.so", { tailscale_new: { args: [], returns: "i32" } })'
 
   # release-please picks the next version from commit messages, so every
   # commit a pull request adds must be one it can read (AGENTS.md).

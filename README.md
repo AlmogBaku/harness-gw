@@ -96,8 +96,24 @@ You need a running harness. Hermes is the primary one; see
 > in the image) or by root, and must not be group- or world-writable. The
 > gateway refuses to start otherwise.
 
-Without Docker, run the same CLI from a checkout with `bun run serve --config
-<file>`. With no `--config`, the gateway reads `HARNESS_GW_CONFIG_FILE`, then
+Without Docker, download the executable from the latest release. It needs
+neither Bun nor Docker, and its commands are the same as the image's. It is
+built for Linux (glibc) on amd64 and arm64; musl systems such as Alpine and
+macOS are not supported. Each archive unpacks to one folder holding
+`harness-gw`, `libtailscale.so` and `LICENSE`:
+
+```bash
+arch=amd64   # or arm64
+curl -fsSLO "https://github.com/AlmogBaku/harness-gw/releases/latest/download/harness-gw-linux-$arch.tar.gz"
+tar -xzf "harness-gw-linux-$arch.tar.gz"
+"./harness-gw-linux-$arch/harness-gw" config check --config config.yaml
+"./harness-gw-linux-$arch/harness-gw" serve --config config.yaml
+```
+
+Verify an archive with `gh attestation verify <file> --repo
+AlmogBaku/harness-gw`. Or run the same CLI from a checkout with `bun run serve
+--config <file>`. With no `--config`, the gateway reads
+`HARNESS_GW_CONFIG_FILE`, then
 `${XDG_CONFIG_HOME:-$HOME/.config}/harness-gw/config.yaml`.
 
 ## Use the SDK
@@ -187,8 +203,9 @@ the Conventional Commits merged since the last release (it starts once `v1.0.0`,
 the first release, is tagged by hand). Merging it tags
 `v<version>` and starts `release.yml` on that tag. After the protected
 `release` environment is approved, `release.yml` publishes `@harness-gw/sdk` to
-npm with provenance and pushes a multi-arch image to GHCR, tagged with the
-version and its major, with a build attestation. Commit messages are therefore
+npm with provenance, pushes a multi-arch image to GHCR, tagged with the
+version and its major, with a build attestation, and attaches the gateway's
+executable for each architecture to the GitHub release, attested the same way. Commit messages are therefore
 checked: `bun install` turns on a `commit-msg` hook, and CI checks every commit
 a pull request adds (`AGENTS.md`, Commits and releases).
 

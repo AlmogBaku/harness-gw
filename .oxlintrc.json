@@ -141,6 +141,7 @@
         "src/**/*.ts",
         "protocol/**/*.ts",
         "test/**/*.ts",
+        "scripts/**/*.mjs",
         "*.config.ts"
       ],
       "env": { "node": true },

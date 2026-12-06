@@ -1,4 +1,6 @@
 import { CString, dlopen, FFIType, ptr, suffix, type Pointer } from "bun:ffi"
+import { existsSync } from "node:fs"
+import { dirname, join } from "node:path"
 
 /** The address and credential of a started node's LocalAPI on loopback. */
 export type TailscaleLoopback = { address: string; localApiCredential: string }
@@ -76,12 +78,18 @@ function keepingSignalFlags<T>(load: () => T): T {
 }
 
 /**
- * Opens libtailscale by name from the default library path, where the image
- * installs it; outside the image the library path names its folder.
+ * The library beside the gateway's executable, where a release archive puts
+ * it, or else its name, which the default library path resolves: the image
+ * installs it there, and elsewhere the library path names its folder.
  */
-export function openTailscaleLibrary(
-  name = `libtailscale.${suffix}`
-): TailscaleLibrary {
+function libraryName(): string {
+  const name = `libtailscale.${suffix}`
+  const beside = join(dirname(process.execPath), name)
+  return existsSync(beside) ? beside : name
+}
+
+/** Opens libtailscale, from beside the executable or the library path. */
+export function openTailscaleLibrary(name = libraryName()): TailscaleLibrary {
   const { symbols } = keepingSignalFlags(() =>
     dlopen(name, {
       tailscale_new: { args: [], returns: FFIType.i32 },

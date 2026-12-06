@@ -15,7 +15,9 @@ The gateway can run an embedded Tailscale node and give each listener a
   capability.
 
 The fields are in [configuration](configuration.md#tailscale). This page is
-what the tailnet needs. Mount the state directory (`tailscale.stateDir`) and
+what the tailnet needs. The library, `libtailscale.so`, ships in the image and
+sits beside `harness-gw` in the release archive; keep the two files together.
+Mount the state directory (`tailscale.stateDir`) and
 the auth-key file (`tailscale.authKeyFile`) however you run the gateway: the
 directory must be writable by the gateway user and survive restarts, and the
 key file owner-only. The examples use the tailnet `tail1234.ts.net`, the
@@ -193,7 +195,8 @@ origins in the web app's own configuration.
 
 ## Risks
 
-- libtailscale states no support level; the image pins one commit.
+- libtailscale states no support level; the image and the release
+  archive pin one commit.
 - The node runs inside the gateway process: a crash in it stops the gateway. A
   call that blocks stops only its worker thread.
 - The operator tailnet endpoint trusts the identity headers because it listens
