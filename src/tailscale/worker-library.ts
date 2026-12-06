@@ -49,6 +49,20 @@ export type WorkerTailscaleLibraryOptions = {
   callTimeoutMs?: number
 }
 
+/**
+ * Set by the build of the executable (scripts/build-binary.mjs), where a
+ * module has no file of its own: the worker and the library are entries of
+ * the executable, named by their paths from the repository's root.
+ */
+declare const HGW_COMPILED: boolean | undefined
+const COMPILED = typeof HGW_COMPILED !== "undefined" && HGW_COMPILED
+const WORKER = COMPILED
+  ? "./src/tailscale/library-worker.ts"
+  : new URL("./library-worker.ts", import.meta.url)
+const LIBRARY = COMPILED
+  ? "./library.ts"
+  : new URL("./library.ts", import.meta.url).href
+
 const METHODS = [
   "create",
   "setDir",
@@ -70,12 +84,12 @@ export async function openWorkerTailscaleLibrary(
   options: WorkerTailscaleLibraryOptions = {}
 ): Promise<WorkerTailscaleLibrary> {
   const {
-    module = new URL("./library.ts", import.meta.url).href,
+    module = LIBRARY,
     exportName = "openTailscaleLibrary",
     args = [],
     callTimeoutMs = CALL_TIMEOUT_MS,
   } = options
-  const worker = new Worker(new URL("./library-worker.ts", import.meta.url), {
+  const worker = new Worker(WORKER, {
     workerData: { module, exportName, args } satisfies LibraryWorkerData,
   })
   // The listeners keep the process alive; a worker stuck in a call must not.
