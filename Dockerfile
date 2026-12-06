@@ -36,7 +36,7 @@ COPY --from=build /out/harness-gw /harness-gw
 COPY --from=libtailscale /out/libtailscale.so /libtailscale.so
 COPY LICENSE /LICENSE
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:12-slim
 # libtailscale is Go, and checks the control server against the system's roots.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
