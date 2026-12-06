@@ -100,7 +100,8 @@ Without Docker, download the executable from the latest release. It needs
 neither Bun nor Docker, and its commands are the same as the image's. It is
 built for Linux (glibc) on amd64 and arm64; musl systems such as Alpine and
 macOS are not supported. Each archive unpacks to one folder holding
-`harness-gw`, `libtailscale.so` and `LICENSE`:
+`harness-gw`, `libtailscale.so`, `LICENSE` and `THIRD_PARTY_LICENSES`, the
+licences of the software the first two are built from:
 
 ```bash
 arch=amd64   # or arm64

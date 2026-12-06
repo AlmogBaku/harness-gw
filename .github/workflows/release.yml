@@ -71,7 +71,8 @@ jobs:
             name="harness-gw-linux-$arch"
             from="$RUNNER_TEMP/artifact/linux_$arch"
             install -D -m 0755 "$from/harness-gw" "$name/harness-gw"
-            install -m 0644 "$from/libtailscale.so" "$from/LICENSE" "$name/"
+            install -m 0644 "$from/libtailscale.so" "$from/LICENSE" \
+              "$from/THIRD_PARTY_LICENSES" "$name/"
             tar --owner=0 --group=0 --numeric-owner -czf "$name.tar.gz" "$name"
           done
       # Trusted publishing: npm exchanges this job's OIDC token, so no npm

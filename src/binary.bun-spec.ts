@@ -3,7 +3,7 @@
  * process. Runs under `bun test` because only Bun compiles one.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test"
-import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -18,14 +18,14 @@ beforeAll(async () => {
 })
 afterAll(() => rm(dir, { recursive: true, force: true }))
 
-function build(outfile: string, entry?: string) {
+function build(outfile: string, ...options: string[]) {
   const built = Bun.spawnSync({
     cmd: [
       process.execPath,
       "scripts/build-binary.mjs",
       "--outfile",
       outfile,
-      ...(entry ? ["--entry", entry] : []),
+      ...options,
     ],
     cwd: REPOSITORY_ROOT,
     stderr: "pipe",
@@ -69,11 +69,22 @@ runtime:
     expect(checked.exitCode).toBe(0)
   }, 60_000)
 
+  it("lists the licence of each package it holds", async () => {
+    const licenses = join(dir, "licenses.txt")
+    build(join(dir, "licensed"), "--licenses", licenses)
+
+    const text = await readFile(licenses, "utf8")
+    // One the gateway names itself, and one that only a dependency brings.
+    expect(text).toMatch(/^hono@\S+ \(MIT\)$/m)
+    expect(text).toMatch(/^ws@\S+ \(MIT\)$/m)
+    expect(text).toContain("Permission is hereby granted, free of charge")
+  }, 60_000)
+
   it.skipIf(!LIBTAILSCALE_DIR)(
     "loads libtailscale from beside itself, on the worker thread",
     async () => {
       const probe = join(dir, "probe", "tailscale-worker-probe")
-      build(probe, "test/support/tailscale-worker-probe.ts")
+      build(probe, "--entry", "test/support/tailscale-worker-probe.ts")
       await copyFile(
         join(LIBTAILSCALE_DIR!, "libtailscale.so"),
         join(dir, "probe", "libtailscale.so")
