@@ -167,8 +167,8 @@ request preview a device registered in the last 30 days is told. Configuring
 ### Tailscale
 
 Optional. The gateway runs an embedded Tailscale node (libtailscale, which the
-image ships) and, for each listener whose mode is `serve` or `funnel`, adds a
-tailnet path beside the listener's direct path. See
+image and the release archive ship) and, for each listener whose mode is
+`serve` or `funnel`, adds a tailnet path beside the listener's direct path. See
 [docs/tailscale.md](tailscale.md) for what the tailnet needs.
 
 ```yaml

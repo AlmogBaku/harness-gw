@@ -4,3 +4,6 @@
 !src
 !protocol
 !lifecycle
+!scripts/build-binary.mjs
+!scripts/go-licenses.sh
+!LICENSE

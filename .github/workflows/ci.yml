@@ -16,14 +16,14 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: 1.4.3
       # Vitest runs on Node, and the gateway needs Node 24's DisposableStack.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@v7.1.0
         with:
           node-version: 24
       - run: bun install --frozen-lockfile --ignore-scripts
@@ -31,10 +31,22 @@ jobs:
       - run: bun run lint
       - run: bun run format:check
       - run: bun run test
-      - run: bun run test:bun
       - run: bun run test:gate
       - run: bun run build
       - run: docker build --tag harness-gw:ci .
+      # The executable and library a release archive holds, from the same
+      # build, so the executable's tests load the real library beside it.
+      - run: docker buildx build --target artifact --output "type=local,dest=$RUNNER_TEMP/artifact" .
+      - run: bun run test:bun
+        env:
+          HGW_LIBTAILSCALE_DIR: ${{ runner.temp }}/artifact
+      # Deployments run the image's CLI and, in their healthchecks, `bun`; a
+      # gateway on the tailnet opens the library by name.
+      - name: Smoke the image
+        run: |
+          docker run --rm harness-gw:ci --help
+          test "$(docker run --rm --entrypoint bun harness-gw:ci -e 'console.log(1)')" = 1
+          docker run --rm --entrypoint bun harness-gw:ci -e 'require("bun:ffi").dlopen("libtailscale.so", { tailscale_new: { args: [], returns: "i32" } })'
 
   # release-please picks the next version from commit messages, so every
   # commit a pull request adds must be one it can read (AGENTS.md).
@@ -42,14 +54,14 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: 1.4.3
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@v7.1.0
         with:
           node-version: 24
       - run: bun install --frozen-lockfile --ignore-scripts

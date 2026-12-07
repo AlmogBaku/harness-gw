@@ -41,7 +41,7 @@ jobs:
             echo "::notice::$tag is not tagged yet; release-please waits for it."
             echo "tagged=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: googleapis/release-please-action@v5.0.0
         id: release
         if: steps.last.outputs.tagged == 'true'
         with:
