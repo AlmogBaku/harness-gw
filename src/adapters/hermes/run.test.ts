@@ -4274,6 +4274,36 @@ describe("HermesRunEngine", () => {
     expect(events.at(-1)).toMatchObject({ kind: TurnEventKind.TurnEnded })
   })
 
+  it.each([
+    [
+      "Hermes' interrupt notice",
+      "Operation interrupted: waiting for model response (2.7s elapsed).",
+      [],
+    ],
+    ["the model's partial reply", "Partial answer", ["Partial answer"]],
+  ])(
+    "shows %s of a turn stopped before any reply only if it is prose",
+    async (_, text, shown) => {
+      const { engine, publish } = settlement(["idle", "working"])
+      const handle = await engine.start(scope, input())
+      const turn = nativeTurn("stored-session", 1)
+      publish(turn.messageStart("reply"))
+
+      await expect(handle.stop()).resolves.toBe("stopping")
+      publish(turn.complete("reply", text, "interrupted"))
+      publish(turn.idle())
+
+      const events = await collect(handle)
+      expect(
+        ofKind(events, TurnEventKind.MessageChunk).map((e) => e.text)
+      ).toEqual(shown)
+      expect(events.at(-1)).toEqual({
+        kind: TurnEventKind.TurnEnded,
+        stopReason: StopReason.Cancelled,
+      })
+    }
+  )
+
   it("reports a native interruption AOS never requested as stopped", async () => {
     // Another client stopped the turn: the gateway asked for nothing, so only Hermes'
     // own `interrupted` outcome says the open tools were cut short.
