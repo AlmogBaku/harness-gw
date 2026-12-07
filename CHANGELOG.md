@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.0](https://github.com/AlmogBaku/harness-gw/compare/v1.1.0...v1.2.0) (2026-12-07)
+
+
+### Features
+
+* **hermes:** leave one-shot runs out of the Session list unless configured ([6923748](https://github.com/AlmogBaku/harness-gw/commit/692374860cc3f583e8500273c003b4407240d048))
+* **hermes:** leave one-shot runs out of the Session list unless configured ([8b863b6](https://github.com/AlmogBaku/harness-gw/commit/8b863b65885c05d245e880f4ccf2d7fc63b9ea7d))
+
 ## [1.1.0](https://github.com/AlmogBaku/harness-gw/compare/v1.0.0...v1.1.0) (2026-12-05)
 
 
