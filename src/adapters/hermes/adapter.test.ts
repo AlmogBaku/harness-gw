@@ -644,7 +644,7 @@ describe("Hermes server adapter", () => {
       const { sessions } = await adapter.searchSessions("alpha", "plan")
 
       expect(http.mock.calls.map(([path]) => path)).toEqual([
-        "/api/sessions/search?q=plan&profile=alpha&limit=100&exclude_sources=cron%2Ctool%2Ckanban%2Csubagent",
+        "/api/sessions/search?q=plan&profile=alpha&limit=100&exclude_sources=cron%2Ctool%2Ckanban%2Coneshot%2Csubagent",
       ])
       expect(sessions).toHaveLength(1)
       expect(sessions[0]).toMatchObject({
@@ -2348,7 +2348,7 @@ describe("Hermes server adapter", () => {
   it("uses the bounded native recent catalog and exposes only stable stored identities", async () => {
     const http = vi.fn(async (path: string) => {
       expect(path).toBe(
-        "/api/sessions?profile=researcher&limit=50&offset=0&order=recent&archived=include&exclude_sources=cron%2Ctool%2Ckanban"
+        "/api/sessions?profile=researcher&limit=50&offset=0&order=recent&archived=include&exclude_sources=cron%2Ctool%2Ckanban%2Coneshot"
       )
       return {
         sessions: [

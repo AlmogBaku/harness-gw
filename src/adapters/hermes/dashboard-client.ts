@@ -56,9 +56,29 @@ export type HermesNativeMessagePage = {
   [key: string]: unknown
 }
 
+/**
+ * Sources whose Sessions are no conversation of the list or search: cron and
+ * kanban runs, tool-spawned ones, and, unless the deployment lists them,
+ * finite one-shot runs, which Hermes leaves untitled and out of its own
+ * pickers (`agent/oneshot_footprint.py`; Hermes Desktop's
+ * `SIDEBAR_EXCLUDED_SOURCES`).
+ */
+function excludedSources(listOneshot: boolean) {
+  return listOneshot
+    ? ["cron", "tool", "kanban"]
+    : ["cron", "tool", "kanban", "oneshot"]
+}
+
 /** Thin server-side wrapper for the Hermes dashboard HTTP routes AOS uses. */
 export class HermesDashboardClient {
-  constructor(private readonly http: HermesDashboardHttp) {}
+  readonly #excluded: readonly string[]
+
+  constructor(
+    private readonly http: HermesDashboardHttp,
+    { listOneshotSessions = false }: { listOneshotSessions?: boolean } = {}
+  ) {
+    this.#excluded = excludedSources(listOneshotSessions)
+  }
 
   listSessions(profile: string, limit: number, offset: number) {
     const query = new URLSearchParams({
@@ -67,7 +87,7 @@ export class HermesDashboardClient {
       offset: String(offset),
       order: "recent",
       archived: "include",
-      exclude_sources: "cron,tool,kanban",
+      exclude_sources: this.#excluded.join(","),
     })
     return this.http(
       `/api/sessions?${query}`
@@ -85,7 +105,7 @@ export class HermesDashboardClient {
       q: query,
       profile,
       limit: String(limit),
-      exclude_sources: "cron,tool,kanban,subagent",
+      exclude_sources: [...this.#excluded, "subagent"].join(","),
     })
     return this.http(`/api/sessions/search?${params}`)
   }

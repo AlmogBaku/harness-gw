@@ -253,6 +253,13 @@ const RuntimeSchema = z.discriminatedUnion("kind", [
     baseUrl: HttpUrlSchema,
     tokenFile: AbsoluteSecretFileSchema,
     sessionIdleMs: z.number().int().min(1_000).max(86_400_000),
+    /**
+     * Whether a finite one-shot run (`hermes chat --oneshot`, `-q`, `-z`)
+     * is listed and found by search. Hermes stores each as a Session of
+     * source `oneshot`, gives it no title, and keeps it out of its own
+     * pickers; off, so does the gateway. A one-shot Session still opens by id.
+     */
+    listOneshotSessions: z.boolean().default(false),
   }),
   z.strictObject({
     ...RuntimeFields,

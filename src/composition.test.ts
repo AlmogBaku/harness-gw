@@ -58,6 +58,7 @@ async function configuration(withGuest = false) {
       tokenFile,
       sessionIdleMs: 300_000,
       mediaArtifacts: true,
+      listOneshotSessions: false,
     },
     limits: {
       activeExecutions: 256,

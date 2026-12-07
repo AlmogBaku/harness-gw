@@ -311,6 +311,12 @@ export const GATEWAY_ENV_OVERRIDES: readonly GatewayEnvOverride[] = [
     appliesWhen: "hermes",
   },
   {
+    path: ["runtime", "listOneshotSessions"],
+    suffix: "RUNTIME_LIST_ONESHOT_SESSIONS",
+    type: "boolean",
+    appliesWhen: "hermes",
+  },
+  {
     path: ["runtime", "directory"],
     suffix: "RUNTIME_DIRECTORY",
     type: "string",

@@ -37,6 +37,7 @@ describe("Hermes runtime shutdown", () => {
       tokenFile,
       sessionIdleMs: 300_000,
       mediaArtifacts: true,
+      listOneshotSessions: false,
     } as const
   }
 

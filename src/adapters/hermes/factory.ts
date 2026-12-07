@@ -29,6 +29,8 @@ export type HermesRuntimeParts = Pick<
     sessionIdleMs: number
     /** `runtime.mediaArtifacts`; on unless the deployment turns it off. */
     mediaArtifacts?: boolean
+    /** `runtime.listOneshotSessions`; off unless the deployment turns it on. */
+    listOneshotSessions?: boolean
   }>
 
 /**
@@ -40,6 +42,7 @@ export function composeHermesRuntime({
   logger,
   sessionIdleMs,
   mediaArtifacts,
+  listOneshotSessions,
   mcpServerOverrides,
 }: HermesRuntimeParts) {
   // Eager dial: the gateway owns its redial ladder from here, so a Hermes that
@@ -62,6 +65,7 @@ export function composeHermesRuntime({
       new HermesServerAdapter(transport, {
         sessionIdleMs,
         media: { mediaArtifacts },
+        listOneshotSessions,
         log: logger,
         mcp: { client: mcpAppClient, logger },
       })
@@ -107,6 +111,7 @@ export async function createHermesRuntime(
       logger,
       sessionIdleMs: config.sessionIdleMs,
       mediaArtifacts: config.mediaArtifacts,
+      listOneshotSessions: config.listOneshotSessions,
       mcpServerOverrides: dependencies.mcpServerOverrides,
     }),
     limits,
