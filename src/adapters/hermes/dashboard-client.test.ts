@@ -19,7 +19,7 @@ describe("Hermes dashboard client", () => {
 
     expect(http.mock.calls).toEqual([
       [
-        "/api/sessions?profile=research+profile&limit=50&offset=10&order=recent&archived=include&exclude_sources=cron%2Ctool%2Ckanban",
+        "/api/sessions?profile=research+profile&limit=50&offset=10&order=recent&archived=include&exclude_sources=cron%2Ctool%2Ckanban%2Coneshot",
       ],
       ["/api/sessions/stored%2F1?profile=research%20profile"],
       [
@@ -27,6 +27,25 @@ describe("Hermes dashboard client", () => {
       ],
     ])
   })
+
+  it.each([
+    [false, "cron,tool,kanban,oneshot"],
+    [true, "cron,tool,kanban"],
+  ])(
+    "with one-shot runs listed: %s, leaves out %s from the list and search",
+    async (listOneshotSessions, excluded) => {
+      const http = vi.fn<HermesDashboardHttp>(async () => ({ ok: true }))
+      const client = new HermesDashboardClient(http, { listOneshotSessions })
+
+      await client.listSessions("alpha", 50, 0)
+      await client.searchSessions("alpha", "plan", 100)
+
+      const excludes = http.mock.calls.map(([path]) =>
+        new URL(path, "http://hermes").searchParams.get("exclude_sources")
+      )
+      expect(excludes).toEqual([excluded, `${excluded},subagent`])
+    }
+  )
 
   it("fences each Session write with the counters Hermes reports and a fresh request id", async () => {
     const http = vi.fn<HermesDashboardHttp>(async (path) =>

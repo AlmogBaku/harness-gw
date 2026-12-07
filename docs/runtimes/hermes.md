@@ -408,7 +408,7 @@ the roster.
 ## Operational behavior
 
 - Native profiles form the AOS Agent catalog and can expose Agent updates (visibility, avatar, mute, position, description, and display name).
-- Native CLI or cron Sessions may appear in AOS even when the client did not create them.
+- Sessions started outside AOS, such as from the Hermes CLI or TUI or a messaging platform, appear in AOS too. Cron, kanban and tool-spawned Sessions and delegated subagents never do, and neither do finite one-shot runs (`hermes chat --oneshot`, `-q`, `-z`) unless `runtime.listOneshotSessions` is on; a one-shot Session still opens by its id.
 - Activity is workspace-wide: the feed covers every Session the connection may observe.
 - ACP v2 starts or resumes a run and carries its server-to-client event stream.
   Stop (`session/cancel`) and steering (`_hgw/session/steer`) travel over the

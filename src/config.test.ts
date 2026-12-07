@@ -87,17 +87,25 @@ function validTailscale() {
 }
 
 describe("gateway configuration and secret boundary", () => {
-  it("accepts the minimal server-token-only V1 configuration, turning native media into Artifacts unless told not to", () => {
+  it("accepts the minimal server-token-only V1 configuration, turning native media into Artifacts and leaving one-shot runs unlisted unless told otherwise", () => {
     const config = validConfig()
     const parsed = {
       ...config,
-      runtime: { ...config.runtime, mediaArtifacts: true },
+      runtime: {
+        ...config.runtime,
+        mediaArtifacts: true,
+        listOneshotSessions: false,
+      },
     }
     expect(parseGatewayConfig(config)).toEqual(parsed)
     expect(parseGatewayConfig({ ...config, log: {} })).toEqual(parsed)
     const off = {
       ...config,
-      runtime: { ...config.runtime, mediaArtifacts: false },
+      runtime: {
+        ...config.runtime,
+        mediaArtifacts: false,
+        listOneshotSessions: true,
+      },
     }
     expect(parseGatewayConfig(off)).toEqual(off)
   })

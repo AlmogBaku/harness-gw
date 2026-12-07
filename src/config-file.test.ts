@@ -215,6 +215,7 @@ const MINIMAL_CONFIG = {
     tokenFile: "/run/secrets/hermes-token",
     sessionIdleMs: 300_000,
     mediaArtifacts: true,
+    listOneshotSessions: false,
   },
   limits: {
     activeExecutions: 256,
@@ -553,6 +554,7 @@ const EVERY_OVERRIDE: Record<string, string> = {
   RUNTIME_TOKEN_FILE: "/run/secrets/hermes-token",
   RUNTIME_SESSION_IDLE_MS: "300000",
   RUNTIME_MEDIA_ARTIFACTS: "false",
+  RUNTIME_LIST_ONESHOT_SESSIONS: "true",
   LIMITS_ACTIVE_EXECUTIONS: "256",
   LIMITS_GUEST_ACTIVE_EXECUTIONS: "32",
   LIMITS_OPERATOR_EVENT_PEERS: "256",

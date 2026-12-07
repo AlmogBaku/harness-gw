@@ -814,6 +814,8 @@ export class HermesServerAdapter implements ServerRuntime {
       rawHistoryPage?: number
       /** Whether the media an Agent delivers becomes Artifacts; on by default. */
       media?: HermesMediaOptions
+      /** Whether one-shot CLI runs are listed and searched; off by default. */
+      listOneshotSessions?: boolean
       /** The clock an invitation's setup turn is timed on. */
       clock?: Clock
       /** How long that turn may run; `GUEST_SETUP_MS`. */
@@ -830,7 +832,9 @@ export class HermesServerAdapter implements ServerRuntime {
     this.#retry = options.retry ?? DEFAULT_RETRY_SCHEDULE
     this.#rawHistoryPage = options.rawHistoryPage ?? RAW_HISTORY_PAGE
     this.#dashboard = transport.http
-      ? new HermesDashboardClient((path, init) => transport.http!(path, init))
+      ? new HermesDashboardClient((path, init) => transport.http!(path, init), {
+          listOneshotSessions: options.listOneshotSessions ?? false,
+        })
       : undefined
     if (transport.http && transport.stream)
       this.readFile = createHermesFileReader(
