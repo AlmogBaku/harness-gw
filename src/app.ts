@@ -162,9 +162,10 @@ export function createGatewayApp(options: GatewayAppOptions) {
       publicSessionId
     )
     if (!providerSessionId) throw new ServerSessionNotFoundError()
-    await selected.getSession(agentId, providerSessionId)
-    return providerSessionId
+    const session = await selected.getSession(agentId, providerSessionId)
+    return { providerSessionId, session }
   }
+  const principalOf = options.principalOf ?? (() => OPERATOR_PRINCIPAL)
 
   // A native link down degrades the process but answers 200 all the same: the
   // container is not restarted for an upstream outage. `service` and
@@ -208,12 +209,14 @@ export function createGatewayApp(options: GatewayAppOptions) {
     requireRuntime,
     requireScopedSession
   )
-  registerMcpAppRoutes(app, options, requireRuntime, requireScopedSession)
-  registerPushRoutes(
+  registerMcpAppRoutes(
     app,
     options,
-    options.principalOf ?? (() => OPERATOR_PRINCIPAL)
+    requireRuntime,
+    requireScopedSession,
+    principalOf
   )
+  registerPushRoutes(app, options, principalOf)
   registerTailscaleRoutes(
     app,
     options.tailscale ?? (() => ({ state: "off" }) as const)

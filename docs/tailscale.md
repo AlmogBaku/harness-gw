@@ -76,7 +76,7 @@ capability to the people who operate this gateway:
 With the key set, a login that reaches the gateway without the grant is
 refused 403 `forbidden`. With it or without it, a request with no login (a
 tagged device, or anyone through Funnel) is refused 401 `unauthenticated`, and
-`/api/v1/healthz` stays open. Serve forwards the capability header only when
+`/api/v1/healthz` and `/api/v1/mcp-apps/keys` stay open. Serve forwards the capability header only when
 the key is set. It removes any identity header a client sends before it sets
 its own, and only the node can reach the endpoint that reads them.
 

@@ -3,6 +3,7 @@ import { describe, expect, it, onTestFinished } from "vitest"
 import { captureLogs } from "../../../test/support/log-capture"
 import { createGatewayApp } from "../../app"
 import { createFileAccessTokenService } from "../../auth/file-access-token"
+import { createViewIdentityService } from "../../auth/view-identity"
 import { createAppFileCalls } from "../../core/app-files"
 import { appFileSettings } from "../../routes/app-files"
 import { coordinatedRuntime } from "../create-coordinator"
@@ -138,6 +139,7 @@ function hermesGateway() {
     files: {
       ...appFileSettings(undefined),
       fileTokens: createFileAccessTokenService(),
+      viewIdentity: createViewIdentityService(),
       calls: createAppFileCalls(),
       logger,
     },

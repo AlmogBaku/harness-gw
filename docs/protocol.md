@@ -83,7 +83,7 @@ Serve vouches for the login: every login is the principal `operator:<login>`,
 or, with an operator app capability configured, a login granted it is and a
 login without it gets HTTP 403 `forbidden`. A request with no login (a tagged
 device), or any Funnel request, gets HTTP 401 `unauthenticated`
-(`/api/v1/healthz` stays open). The wire is the same on both
+(`/api/v1/healthz` and `/api/v1/mcp-apps/keys` stay open). The wire is the same on both
 paths ([configuration](configuration.md#tailscale)).
 
 A request to a socket path that is not a WebSocket handshake (RFC 6455 §4.2.1)
@@ -206,7 +206,8 @@ The `initialize` response's `_meta.hgw` (`HgwInitializeMetaSchema`):
     "readState": true,
     "focus": true,
     "guestProjection": true,
-    "historyPages": true
+    "historyPages": true,
+    "viewIdentity": true
   }
 }
 ```
@@ -266,6 +267,7 @@ The guest listener advertises (`GUEST_EXTENSIONS`, `src/guest/acp.ts`):
 | `focus`           | `false` |
 | `guestProjection` | `true`  |
 | `historyPages`    | `true`  |
+| `viewIdentity`    | `true`  |
 
 The invited Session's capabilities report slash commands, models, and context
 usage unavailable, and steering and rewind as the runtime reports them.
@@ -1481,6 +1483,7 @@ Session.
 | `PUT`    | `/api/v1/push/subscriptions`                                        | operator | Register a push device                                 |
 | `DELETE` | `/api/v1/push/subscriptions`                                        | operator | Remove a push device                                   |
 | `GET`    | `/api/v1/tailscale`                                                 | operator | The embedded Tailscale node's state                    |
+| `GET`    | `/api/v1/mcp-apps/keys`                                             | both     | The keys view identities are signed with, as a JWKS    |
 
 On the guest listener the operator-only routes answer 404.
 
@@ -1488,7 +1491,8 @@ On the guest listener the operator-only routes answer 404.
 answers `service: "harness-gw"` (`HGW_SERVICE_NAME`) and `version`, the
 gateway's release (`HGW_VERSION`), and no other server is expected to answer
 that marker. `GatewayHealthSchema` (`protocol/health.ts`) reads the marker and
-`status`, and lets the rest through. It is the one route the tailnet path
+`status`, and lets the rest through. Beside the view identity keys
+([A view's identity](#a-views-identity)), it is the one route the tailnet path
 leaves open to a request with no login, so a client can ask any address, such
 as each device on a tailnet, whether a gateway answers there before it signs
 anyone in. The marker is an HTTP addition that leaves the ACP wire alone.
@@ -1505,11 +1509,11 @@ tool call's view and `…/artifacts/:artifactId/app` for a published Artifact's:
 
 | Method | Path below the view        | Purpose                                                                                                                   |
 | ------ | -------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `GET`  | (the view itself)          | Open the view: its resource, CSP domains and file addresses                                                               |
+| `GET`  | (the view itself)          | Open the view: its resource, CSP domains, file addresses and identity                                                     |
 | `POST` | `/tools/call`              | A tool call's view calls its own server's tools                                                                           |
 | `POST` | `/resources/read`          | Read one of the view server's `ui://` resources, or one of the view's own file addresses through that server              |
 | `POST` | `/ui/update-model-context` | A tool call's view sets what the model reads of it (see [A view's context for the model](#a-views-context-for-the-model)) |
-| `POST` | `/files`                   | Renew the view's file addresses                                                                                           |
+| `POST` | `/files`                   | Renew the view's file addresses and identity                                                                              |
 | `GET`  | `/files/:argument?token=…` | Read the file an argument names, with the token its address holds                                                         |
 
 ### Hosting MCP App views
@@ -1673,6 +1677,79 @@ listeners:
 No other answer names a `reason`. The SDK client's `readMcpAppResource`
 rejects such an answer with `McpAppFileReadError`, an `HgwClientError` that
 carries the `reason`.
+
+### A view's identity
+
+A runtime forwards a view's `tools/call` to its server with only the tool's
+name and arguments, so the server cannot tell who called. The gateway signs
+each tool call's view an identity for that: an EdDSA JWT that the host page
+hands its view, the view passes to its own server as a tool argument the
+server names, and the server verifies against the gateway's public keys
+(`protocol/view-identity.ts`, `src/auth/view-identity.ts`,
+`appFiles` in `src/routes/app-files.ts`). Nothing in it belongs to one App;
+any MCP App server may read it. A client looks for it only where
+`extensions.viewIdentity` is `true`.
+
+- **Where it rides:** `files.identity` (`ViewIdentitySchema`,
+  `{ token, expiresAt }`), beside the addresses, in a tool call's view
+  (`GET …/app`) and in its renewal (`POST …/app/files`), both
+  `McpAppFilesSchema`. Its `expiresAt` is the addresses', and renewing them
+  renews it. A published Artifact's view never carries one.
+- **When:** only for a call whose server is in `mcpApps.files.servers`, with
+  at least one argument the listener's role may read by its folder rules: an
+  operator's identity judges the path as written, and a guest's also judges
+  its real path. A role served no folders, as a guest is by default, gets
+  none.
+- **Header:** `{ "alg": "EdDSA", "kid": "<the key's id>" }`.
+
+The claims (`ViewIdentityClaimsSchema`); a verifier drops any claim it does
+not know:
+
+| Claim          | Value                                                                                                                                                                                                                       |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `iss`          | `harness-gw` (`VIEW_IDENTITY_ISSUER`)                                                                                                                                                                                       |
+| `aud`          | The call's server as the configuration names it; any name a harness gives `aos-ui`, such as `aos_ui`, is `aos-ui`                                                                                                           |
+| `sub`          | Who opened the view: `operator` on the operator listener's direct path, `operator:<login>` on its tailnet path, `guest:<token id>` for a guest                                                                              |
+| `agent`        | The Agent id                                                                                                                                                                                                                |
+| `session`      | The first 16 hex digits of the SHA-256 of the Agent id, a NUL character, and the native Session id: one value for a Session's operator and every guest of it, whose paths name it apart. The native id itself never appears |
+| `sessionTitle` | The Session's title, on the operator listener only; absent for an untitled Session and for a guest, who is never shown it                                                                                                   |
+| `files`        | Each argument the role may read, to `artifactFileId` (`@harness-gw/sdk/node`) of its path as the call wrote it; an argument it may not read is left out                                                                     |
+| `iat`          | When it was signed, in Unix seconds                                                                                                                                                                                         |
+| `exp`          | The file addresses' expiry, in Unix seconds: 10 minutes at most, and never past a guest's invitation                                                                                                                        |
+
+**Keys.** Every listener answers `GET /api/v1/mcp-apps/keys`
+(`MCP_APP_KEYS_PATH`) to any request, with no login or invitation, and the
+tailnet path leaves it open as it does liveness. The answer is a JWKS of the
+public key alone:
+
+```json
+{
+  "keys": [
+    {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "<public key>",
+      "kid": "<key id>",
+      "alg": "EdDSA",
+      "use": "sig"
+    }
+  ]
+}
+```
+
+Each gateway process generates one Ed25519 key pair under a random `kid`, and
+both listeners sign with it. A restart signs under a new key, and identities
+signed before stop verifying; a view gets a fresh one when it renews its
+files.
+
+**Verifying.** `createViewIdentityVerifier({ keysUrls, audience, fetch?, now? })`
+from `@harness-gw/sdk/node` returns `{ verify(token) }`, which resolves to the
+claims, or to `undefined` for anything else. `audience` is the server's own
+`aud`. It fetches the keys from the first of `keysUrls` that answers 200 and
+keeps them; a token under a `kid` it does not hold, as after a restart,
+fetches them again, at most once per 10 s. It checks the signature, that
+`alg` is `EdDSA`, `iss`, `aud`, `exp`, and the claims' shape, refuses a token
+longer than `MAX_VIEW_IDENTITY_TOKEN_LENGTH`, and logs nothing.
 
 ### A view's context for the model
 
@@ -1979,5 +2056,6 @@ texts as their arguments, and the app ships the strings:
 
 `protocol/node.ts` is the server-only `@harness-gw/sdk/node`: the ids a server
 derives, `mcpAppStableOriginKey` and `artifactFileId`, with Node's own crypto,
-and `canonicalUrl`, the form the key hashes. No other protocol module imports
-it, so `@harness-gw/sdk/protocol` still loads in a browser.
+`canonicalUrl`, the form the key hashes, and `createViewIdentityVerifier`,
+with `jose`. No other protocol module imports it, so
+`@harness-gw/sdk/protocol` still loads in a browser.

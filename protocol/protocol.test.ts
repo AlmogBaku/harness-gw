@@ -981,7 +981,7 @@ describe("AOS v1 normalized protocol", () => {
     })
   })
 
-  it("reads an older gateway's extensions as offering no history pages", () => {
+  it("reads an older gateway's extensions as offering no history pages and no view identity", () => {
     const extensions = {
       steer: true,
       rewind: true,
@@ -993,11 +993,17 @@ describe("AOS v1 normalized protocol", () => {
       focus: true,
       guestProjection: true,
     }
-    expect(HgwExtensionsSchema.parse(extensions).historyPages).toBe(false)
+    expect(HgwExtensionsSchema.parse(extensions)).toMatchObject({
+      historyPages: false,
+      viewIdentity: false,
+    })
     expect(
-      HgwExtensionsSchema.parse({ ...extensions, historyPages: true })
-        .historyPages
-    ).toBe(true)
+      HgwExtensionsSchema.parse({
+        ...extensions,
+        historyPages: true,
+        viewIdentity: true,
+      })
+    ).toMatchObject({ historyPages: true, viewIdentity: true })
   })
 
   it("keeps the hgw extension to its method and error-code footprint", () => {

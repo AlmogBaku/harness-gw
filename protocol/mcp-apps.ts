@@ -6,6 +6,8 @@ import {
 } from "@modelcontextprotocol/core"
 import { z } from "zod"
 
+import { ViewIdentitySchema } from "./view-identity"
+
 /**
  * MCP Apps (spec 2026-01-26) as the gateway hands them to the browser. A tool
  * declares its view with `_meta.ui.resourceUri`; the gateway resolves that
@@ -71,11 +73,14 @@ export type McpUiPermissions = z.infer<typeof McpUiPermissionsSchema>
  * tool argument that names a file, and when the addresses expire. `open`
  * carries it only for a call with such an argument, whose path it withholds
  * from `toolInput`; `addresses` is empty where the role may read no files.
- * `POST …/app/files` renews it.
+ * A tool call's view whose role may read at least one of them also gets its
+ * `identity`, which expires with the addresses; a published Artifact's view
+ * never does. `POST …/app/files` renews both.
  */
 export const McpAppFilesSchema = z.strictObject({
   addresses: z.record(z.string(), z.string().startsWith("/").max(8_192)),
   expiresAt: z.iso.datetime().optional(),
+  identity: ViewIdentitySchema.optional(),
 })
 export type McpAppFiles = z.infer<typeof McpAppFilesSchema>
 

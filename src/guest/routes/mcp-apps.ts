@@ -6,6 +6,7 @@ import type {
   GuestAuthorization,
   GuestOperation,
 } from "../../auth/guest-invitation"
+import { guestPrincipalId } from "../../auth/guest-request"
 import * as ids from "../../core/ids"
 import {
   ServerSessionNotFoundError,
@@ -24,6 +25,7 @@ import {
   JSON_TYPE,
   mcpAppParams,
   mcpAppRoutes,
+  registerMcpAppKeysRoute,
 } from "../../routes/mcp-apps"
 import { emptyError, invitationError, type GuestRoutes } from "../context"
 import { invitedArtifact, projectedArtifact } from "./content"
@@ -71,7 +73,8 @@ function guestSubject(
 /**
  * The guest listener's MCP App views: the invite's own Session only, read like
  * its artifacts, and a view's tool call authorized like the guest's own
- * message.
+ * message. A view identity names the guest by its invitation's principal,
+ * and never the operator's Session title, which a guest is not shown.
  */
 export function registerGuestMcpAppRoutes(app: Hono, routes: GuestRoutes) {
   const limit = createMcpAppLimits(
@@ -93,6 +96,7 @@ export function registerGuestMcpAppRoutes(app: Hono, routes: GuestRoutes) {
     "/api/v1/agents/:agentId/sessions/:sessionId",
     Boolean(files)
   )
+  if (files) registerMcpAppKeysRoute(app, files.options)
   if (files)
     for (const path of filePaths)
       app.get(path, async (context) => {
@@ -164,6 +168,7 @@ export function registerGuestMcpAppRoutes(app: Hono, routes: GuestRoutes) {
         files,
         // A token ends with the invitation that earned it.
         notAfter: identity.authorizationExpiresAt,
+        principal: guestPrincipalId(authorization),
       })
       if (outcome.ok)
         return "stream" in outcome

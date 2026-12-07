@@ -103,6 +103,13 @@ describe("tailnet identity", () => {
       { kind: "open" },
     ],
     [
+      "the view identity keys, with no identity at all",
+      CAPABILITY,
+      "/api/v1/mcp-apps/keys",
+      {},
+      { kind: "open" },
+    ],
+    [
       "readiness, which is not open",
       CAPABILITY,
       "/api/v1/readyz",

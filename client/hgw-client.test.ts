@@ -563,18 +563,26 @@ describe("MCP App routes", () => {
     expect(fetcher).not.toHaveBeenCalled()
   })
 
-  it("hands a view absolute file addresses and renews them with a bare POST", async () => {
+  it("hands a view absolute file addresses and its identity, and renews both with a bare POST", async () => {
     const files = `/api/v1/agents/researcher/sessions/opaque-session-1${APP_PATH}/files`
+    const identity = (token: string) => ({
+      token,
+      expiresAt: "2026-09-30T12:10:00.000Z",
+    })
     const fetcher = vi.fn<
       (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
     >(async (input) =>
       String(input).endsWith("/app/files")
-        ? Response.json({ addresses: { path: `${files}/path?token=next` } })
+        ? Response.json({
+            addresses: { path: `${files}/path?token=next` },
+            identity: identity("synthetic.next.identity"),
+          })
         : Response.json({
             html: "<p>app</p>",
             files: {
               addresses: { path: `${files}/path?token=first` },
               expiresAt: "2026-09-30T12:10:00.000Z",
+              identity: identity("synthetic.first.identity"),
             },
           })
     )
@@ -591,12 +599,14 @@ describe("MCP App routes", () => {
       files: {
         addresses: { path: `https://aos.example${files}/path?token=first` },
         expiresAt: "2026-09-30T12:10:00.000Z",
+        identity: identity("synthetic.first.identity"),
       },
     })
     await expect(
       client.renewMcpAppFiles(SESSION_ID, { toolCallId: "call/1" })
     ).resolves.toEqual({
       addresses: { path: `https://aos.example${files}/path?token=next` },
+      identity: identity("synthetic.next.identity"),
     })
     const [renewal, init] = fetcher.mock.calls[1] ?? []
     expect(String(renewal)).toBe(files)

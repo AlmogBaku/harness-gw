@@ -179,6 +179,11 @@ export const HgwExtensionsSchema = readObject({
   guestProjection: z.boolean(),
   /** `session/resume` accepts `replayFrom: { type: "_hgw/before" }`. */
   historyPages: z.boolean().default(false),
+  /**
+   * A tool call's view files may carry a signed `identity`
+   * (`McpAppFilesSchema`), whose keys `MCP_APP_KEYS_PATH` serves.
+   */
+  viewIdentity: z.boolean().default(false),
 })
 export type HgwExtensions = z.infer<typeof HgwExtensionsSchema>
 

@@ -213,7 +213,7 @@ With it, a login granted it is `operator:<login>`, a login without it is
 refused 403 `forbidden` (authorization), and Serve forwards the capability
 header to that endpoint. Either way a request with no login, which includes a
 tagged device and every Funnel request, is refused 401 `unauthenticated`
-(authentication). `/api/v1/healthz` stays open. The listener's direct port
+(authentication). `/api/v1/healthz` and `/api/v1/mcp-apps/keys` stay open. The listener's direct port
 (`listen`) never reads `Tailscale-*` headers: whoever reaches it is the shared
 `operator`, as before. The guest listener never reads them either; guests use
 invitations on both paths.

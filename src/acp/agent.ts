@@ -127,6 +127,7 @@ function operatorExtensions(catalog: Catalog): HgwExtensions {
     focus: true,
     guestProjection: false,
     historyPages: true,
+    viewIdentity: true,
   }
 }
 

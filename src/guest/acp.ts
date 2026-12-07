@@ -79,6 +79,7 @@ const GUEST_EXTENSIONS = {
   focus: false,
   guestProjection: true,
   historyPages: true,
+  viewIdentity: true,
 } satisfies HgwExtensions
 
 /** The longest delay one timer holds; a longer one fires at once. */

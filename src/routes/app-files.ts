@@ -1,11 +1,15 @@
+import { createHash } from "node:crypto"
 import { posix } from "node:path"
 
 import type { Logger } from "../../lifecycle"
 import type { McpAppFiles, McpAppView } from "../../protocol/mcp-apps"
+import { artifactFileId } from "../../protocol/node"
+import type { ViewIdentity } from "../../protocol/view-identity"
 import type {
   FileAccessScope,
   FileAccessTokenService,
 } from "../auth/file-access-token"
+import type { ViewIdentityService } from "../auth/view-identity"
 import type { McpAppsConfig } from "../config"
 import {
   readablePath,
@@ -16,8 +20,13 @@ import {
   type AppFileCalls,
   type AppFolderSet,
 } from "../core/app-files"
+import { isAosUiServerName } from "../core/aos-tool-names"
 import { coreFailure } from "../core/failures"
-import type { ServerRuntime, SessionScope } from "../core/runtime"
+import type {
+  ServerFileReader,
+  ServerRuntime,
+  SessionScope,
+} from "../core/runtime"
 import { encodedFilename } from "./http"
 
 /**
@@ -32,11 +41,19 @@ import { encodedFilename } from "./http"
  * A published Artifact opens in the configured viewer the same way, with one
  * address, `path`, for its own bytes. Those are read by id as the listener's
  * content route reads them, so no folder rule applies.
+ *
+ * A tool call's view whose role may read at least one of its files also gets
+ * a signed identity beside its addresses, for its own server to verify; a
+ * published Artifact's view gets none.
  */
 
-/** The file route's settings, and the services its tokens and lookups use. */
+/**
+ * The file route's settings, and the services its tokens, view identities,
+ * and lookups use.
+ */
 export type AppFileOptions = ReturnType<typeof appFileSettings> & {
   fileTokens: FileAccessTokenService
+  viewIdentity: ViewIdentityService
   calls: AppFileCalls
   logger: Logger
 }
@@ -93,6 +110,10 @@ export type AppFileContext = {
   files?: AppFileGrant
   /** When the listener's own login ends, in Unix seconds; a token ends by then. */
   notAfter?: number
+  /** Who sent the request, as a view identity's `sub` names them. */
+  principal: string
+  /** The Session's title, where the listener shows it; a view identity names it. */
+  sessionTitle?: string
 }
 
 type FolderSetConfig = NonNullable<McpAppsConfig["files"]>["operator"]
@@ -228,12 +249,15 @@ export function isOwnFileAddress(context: AppFileContext, uri: string) {
   )
 }
 
-/** One address per name under one token for the subject, for the listener's role. */
+/**
+ * One address per name under one token for the subject, for the listener's
+ * role, and when the token ends, in Unix seconds.
+ */
 async function addressed(
   context: AppFileContext,
   grant: AppFileGrant,
   names: readonly string[]
-): Promise<McpAppFiles> {
+): Promise<{ files: McpAppFiles; expiresAt: number }> {
   const { scope } = context
   const { token, expiresAt } = await grant.options.fileTokens.issue(
     {
@@ -246,27 +270,88 @@ async function addressed(
   )
   const base = filesBase(context, grant)
   return {
-    addresses: Object.fromEntries(
-      names.map((name) => [
-        name,
-        `${base}/${encodeURIComponent(name)}?token=${token}`,
-      ])
-    ),
-    expiresAt: new Date(expiresAt * 1_000).toISOString(),
+    files: {
+      addresses: Object.fromEntries(
+        names.map((name) => [
+          name,
+          `${base}/${encodeURIComponent(name)}?token=${token}`,
+        ])
+      ),
+      expiresAt: new Date(expiresAt * 1_000).toISOString(),
+    },
+    expiresAt,
   }
 }
 
-/** The one address an Artifact's view reads its bytes from. */
-export function artifactFiles(
+/** The one address an Artifact's view reads its bytes from, and no identity. */
+export async function artifactFiles(
   context: AppFileContext,
   grant: AppFileGrant
 ): Promise<McpAppFiles> {
-  return addressed(context, grant, [ARTIFACT_FILE_ARGUMENT])
+  return (await addressed(context, grant, [ARTIFACT_FILE_ARGUMENT])).files
+}
+
+/**
+ * A Session as a view identity names it: 16 hex digits of a SHA-256 of its
+ * Agent and native id. Both listeners name it alike, though a guest's path
+ * names its invitation's reference, and the native id never leaves.
+ */
+function identitySession(scope: SessionScope) {
+  return createHash("sha256")
+    .update(`${scope.agentId}\u0000${scope.providerSessionId}`)
+    .digest("hex")
+    .slice(0, 16)
+}
+
+/**
+ * The identity `call`'s view gets beside its addresses, ending when they do:
+ * none unless the folders let the listener's role read at least one of its
+ * files, judged as a read judges the path as written, and its real path
+ * where the role needs one. `files` names those arguments alone, each by
+ * `artifactFileId` of its written path. A real path the runtime does not
+ * answer for leaves its argument out, so the view still opens.
+ */
+async function viewIdentity(
+  context: AppFileContext,
+  grant: AppFileGrant,
+  call: AppFileCall,
+  reader: ServerFileReader,
+  agentFolder: string | undefined,
+  expiresAt: number
+): Promise<ViewIdentity | undefined> {
+  const { scope, request } = context
+  const realPath =
+    grant.requiresRealPath && reader.realPath
+      ? (path: string) => reader.realPath!(scope, path, request.signal)
+      : undefined
+  const readable = await Promise.all(
+    [...call.servable].map(async ([name, written]) => {
+      const verdict = await readablePath(
+        grant.sets,
+        agentFolder,
+        written,
+        realPath
+      ).catch(() => undefined)
+      return verdict?.ok ? [[name, artifactFileId(written)] as const] : []
+    })
+  )
+  const files = Object.fromEntries(readable.flat())
+  if (Object.keys(files).length === 0) return undefined
+  return grant.options.viewIdentity.mint({
+    aud: isAosUiServerName(call.server) ? "aos-ui" : call.server,
+    sub: context.principal,
+    agent: scope.agentId,
+    session: identitySession(scope),
+    ...(context.sessionTitle && { sessionTitle: context.sessionTitle }),
+    files,
+    exp: expiresAt,
+  })
 }
 
 /**
  * The files `call` offers its view: one address per servable argument, under
- * one token for the listener's role. Empty where the listener reads none.
+ * one token for the listener's role, and the view's identity where it earns
+ * one. Empty where the listener reads none.
  */
 export async function appFiles(
   context: AppFileContext,
@@ -279,14 +364,23 @@ export async function appFiles(
     call.servable.size === 0 ||
     !reader ||
     (grant.requiresRealPath && !reader.realPath) ||
-    !serverAllowed(grant.options.servers, call.server) ||
-    !servesFiles(
-      grant.sets,
-      await agentFolderOf(runtime, grant.sets, scope.agentId)
-    )
+    !serverAllowed(grant.options.servers, call.server)
   )
     return { addresses: {} }
-  return addressed(context, grant, [...call.servable.keys()])
+  const agentFolder = await agentFolderOf(runtime, grant.sets, scope.agentId)
+  if (!servesFiles(grant.sets, agentFolder)) return { addresses: {} }
+  const { files, expiresAt } = await addressed(context, grant, [
+    ...call.servable.keys(),
+  ])
+  const identity = await viewIdentity(
+    context,
+    grant,
+    call,
+    reader,
+    agentFolder,
+    expiresAt
+  )
+  return identity ? { ...files, identity } : files
 }
 
 /**

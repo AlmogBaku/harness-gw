@@ -11,6 +11,7 @@ import {
 } from "./adapters/create-runtime"
 import { createGatewayApp } from "./app"
 import { createFileAccessTokenService } from "./auth/file-access-token"
+import { createViewIdentityService } from "./auth/view-identity"
 import { createAppFileCalls } from "./core/app-files"
 import { AttachmentStageRegistry } from "./core/attachment-stages"
 import {
@@ -396,13 +397,15 @@ export async function createConfiguredGateway(
       : {}),
   })
   /**
-   * One set of MCP App file settings, file access token key, and looked-up
-   * calls per process, which both listeners share: a token names the role it
-   * admits.
+   * One set of MCP App file settings, file access token key, view identity
+   * key pair, and looked-up calls per process, which both listeners share: a
+   * token names the role it admits, and one key set verifies either
+   * listener's view identities.
    */
   const files: AppFileOptions = {
     ...appFileSettings(config.mcpApps?.files),
     fileTokens: createFileAccessTokenService(clock),
+    viewIdentity: createViewIdentityService(clock),
     calls: createAppFileCalls(),
     logger: dependencies.logger,
   }

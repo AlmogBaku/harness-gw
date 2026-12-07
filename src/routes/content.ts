@@ -54,7 +54,7 @@ export function registerContentRoutes(
     runtime: ServerRuntime,
     agentId: string,
     sessionId: string
-  ) => Promise<string>
+  ) => Promise<unknown>
 ) {
   const sessionContentPath = "/api/v1/agents/:agentId/sessions/:sessionId"
 

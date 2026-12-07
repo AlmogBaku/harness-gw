@@ -1,3 +1,5 @@
+import type { Env, Hono } from "hono"
+
 import {
   CallToolResultSchema,
   McpAppModelContextRequestSchema,
@@ -9,6 +11,8 @@ import {
   type McpAppFileReadFailure,
   type McpAppView,
 } from "../../protocol/mcp-apps"
+import { MCP_APP_KEYS_PATH } from "../../protocol/view-identity"
+import type { Session } from "../../protocol"
 import type { GatewayAppOptions } from "../app"
 import { coreFailure } from "../core/failures"
 import * as ids from "../core/ids"
@@ -30,6 +34,7 @@ import {
   subjectId,
   type AppFileContext,
   type AppFileGrant,
+  type AppFileOptions,
   type AppSubject,
   type AppTarget,
 } from "./app-files"
@@ -49,7 +54,8 @@ import type { GatewayRouteApp } from "./types"
  * configured viewer instead, with no tool call: its view reads only the
  * viewer server's `ui://` resources and calls no tool. Either view may also
  * read its own file addresses through its server, which reads them back from
- * the file route.
+ * the file route. Every listener serves the keys a tool call's view identity
+ * is signed with at `MCP_APP_KEYS_PATH`, to any request.
  */
 
 const MCP_APP_PATH = "/tool-calls/:toolCallId/app"
@@ -420,6 +426,19 @@ export function mcpAppRoutes(
   }
 }
 
+/**
+ * The public keys view identities are signed with, as a JWKS, on one
+ * listener: asked for by an MCP App server, with no login of any kind.
+ */
+export function registerMcpAppKeysRoute<E extends Env>(
+  app: Hono<E>,
+  files: AppFileOptions
+) {
+  app.get(MCP_APP_KEYS_PATH, async (context) =>
+    context.json(await files.viewIdentity.jwks())
+  )
+}
+
 export function registerMcpAppRoutes(
   app: GatewayRouteApp,
   options: GatewayAppOptions,
@@ -428,7 +447,8 @@ export function registerMcpAppRoutes(
     runtime: ServerRuntime,
     agentId: string,
     sessionId: string
-  ) => Promise<ids.ProviderSessionId>
+  ) => Promise<{ providerSessionId: ids.ProviderSessionId; session: Session }>,
+  principalOf: (request: Request) => string
 ) {
   const limit = createMcpAppLimits(options.clock, options.files?.ratePerSecond)
   const fileReads = createFileReadQueue(OPERATOR_FILE_READS)
@@ -452,6 +472,7 @@ export function registerMcpAppRoutes(
           read: (scope) =>
             runtime.artifact(scope.agentId, scope.sessionId, target.artifactId),
         }
+  if (files) registerMcpAppKeysRoute(app, files.options)
   if (files)
     for (const path of filePaths)
       app.get(path, async (context) => {
@@ -472,11 +493,9 @@ export function registerMcpAppRoutes(
           login: async () => true,
           scope: async () => ({
             agentId,
-            providerSessionId: await requireScopedSession(
-              runtime,
-              agentId,
-              sessionId
-            ),
+            providerSessionId: (
+              await requireScopedSession(runtime, agentId, sessionId)
+            ).providerSessionId,
             sessionId: ids.sessionId(sessionId),
           }),
         })
@@ -487,7 +506,7 @@ export function registerMcpAppRoutes(
       const target = mcpAppParams(context.req.param())
       if (!target) return errorResponse("not_found", 404)
       const { agentId, sessionId } = target
-      const providerSessionId = await requireScopedSession(
+      const { providerSessionId, session } = await requireScopedSession(
         runtime,
         agentId,
         sessionId
@@ -509,6 +528,8 @@ export function registerMcpAppRoutes(
         allow: limit(operation),
         fileReads: (signal) => fileReads.take("", signal),
         files,
+        principal: principalOf(context.req.raw),
+        ...(session.title === undefined ? {} : { sessionTitle: session.title }),
       })
       if (outcome.ok)
         return "stream" in outcome

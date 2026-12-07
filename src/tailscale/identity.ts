@@ -1,11 +1,15 @@
 import { HGW_HEALTH_PATH } from "../../protocol/health"
+import { MCP_APP_KEYS_PATH } from "../../protocol/view-identity"
 import { OPERATOR_PRINCIPAL, tailnetOperatorPrincipal } from "../core/principal"
 import { errorResponse } from "../routes/http"
 
 /** What one request on the operator tailnet endpoint is, by its identity headers. */
 export type TailnetIdentity =
   | { kind: "operator"; principalId: string }
-  /** Liveness, which a probe reads with no identity. */
+  /**
+   * Liveness, which a probe reads with no identity, and the view identity
+   * keys, which an MCP App server reads with none.
+   */
   | { kind: "open" }
   /** Authentication failed: Tailscale vouched for no login. */
   | { kind: "refused"; status: 401; code: "unauthenticated" }
@@ -23,6 +27,11 @@ const UNAUTHENTICATED = {
   code: "unauthenticated",
 } as const
 const FORBIDDEN = { kind: "refused", status: 403, code: "forbidden" } as const
+/** The paths any request reaches, a login or none. */
+const OPEN_PATHS: ReadonlySet<string> = new Set([
+  HGW_HEALTH_PATH,
+  MCP_APP_KEYS_PATH,
+])
 
 /**
  * Whether Serve's capability header grants `capability`: a JSON object from
@@ -51,13 +60,14 @@ function grants(header: string | null, capability: string) {
  * login without it is forbidden; with none, every login is an operator, which
  * fits a personal tailnet, where whoever the policy lets reach the node is its
  * owner. No login, which includes a tagged device and every Funnel request
- * from the public internet, is unauthenticated. Liveness stays open.
+ * from the public internet, is unauthenticated. Liveness and the view
+ * identity keys stay open.
  */
 export function tailnetIdentity(
   request: { pathname: string; headers: Headers },
   capability: string | undefined
 ): TailnetIdentity {
-  if (request.pathname === HGW_HEALTH_PATH) return { kind: "open" }
+  if (OPEN_PATHS.has(request.pathname)) return { kind: "open" }
   const { headers } = request
   if (headers.has(FUNNEL_HEADER)) return UNAUTHENTICATED
   const login = headers.get(LOGIN_HEADER)?.trim()

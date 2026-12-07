@@ -1,5 +1,7 @@
 // @vitest-environment node
 
+import { createHash } from "node:crypto"
+
 import { SignJWT } from "jose"
 import { describe, expect, it, vi } from "vitest"
 
@@ -8,6 +10,9 @@ import { artifactIds } from "../../test/support/history-artifacts"
 import { captureLogs } from "../../test/support/log-capture"
 import { INTERACTION_PROTOCOL } from "../../protocol"
 import type { McpAppFiles, McpAppView } from "../../protocol/mcp-apps"
+import { artifactFileId, createViewIdentityVerifier } from "../../protocol/node"
+import { MCP_APP_KEYS_PATH } from "../../protocol/view-identity"
+import { createGatewayApp } from "../app"
 import {
   createFileAccessTokenService,
   type FileAccessScope,
@@ -16,6 +21,7 @@ import {
   createGuestInvitationService,
   type GuestInvitationService,
 } from "../auth/guest-invitation"
+import { createViewIdentityService } from "../auth/view-identity"
 import { createAppFileCalls } from "../core/app-files"
 import type {
   RuntimeInstance,
@@ -242,6 +248,7 @@ function harness(options: { existing?: boolean; files?: AppFileOptions } = {}) {
       now: () => NOW,
     }),
     runtime,
+    instance,
     served: instance.runtime,
     engine,
     resolveInvitedSession,
@@ -850,6 +857,7 @@ function fileHarness(
   const files: AppFileOptions = {
     ...appFileSettings(configured),
     fileTokens: createFileAccessTokenService({ now: () => NOW }),
+    viewIdentity: createViewIdentityService({ now: () => NOW }),
     calls: createAppFileCalls(),
     logger: captureLogs().logger,
   }
@@ -903,6 +911,22 @@ async function openGuestView(
   return (await response.json()) as McpAppView
 }
 
+/**
+ * The claims of `files`' identity, as the `aos-ui` server verifies them
+ * against the keys `listener` serves to a request that sends nothing.
+ */
+function identityClaims(
+  listener: { request: (url: string) => Response | Promise<Response> },
+  files: McpAppFiles | undefined
+) {
+  return createViewIdentityVerifier({
+    keysUrls: [`${ORIGIN}${MCP_APP_KEYS_PATH}`],
+    audience: "aos-ui",
+    fetch: async (url) => listener.request(url),
+    now: () => NOW,
+  }).verify(files?.identity?.token)
+}
+
 describe("guest MCP App files", () => {
   const address = (argument: string) =>
     expect.stringMatching(
@@ -942,6 +966,7 @@ describe("guest MCP App files", () => {
       {
         addresses: { path: address("path"), notes: address("notes") },
         expiresAt: expect.any(String),
+        identity: { token: expect.any(String), expiresAt: expect.any(String) },
       },
       200,
     ],
@@ -973,6 +998,19 @@ describe("guest MCP App files", () => {
     const { files } = await openGuestView(subject, invite)
 
     expect(files?.expiresAt).toBe(ends)
+    // Its identity ends with the invitation too, and names only the file the
+    // operator's folders allow as well.
+    expect(files?.identity?.expiresAt).toBe(ends)
+    expect(await identityClaims(subject.app, files)).toEqual({
+      iss: "harness-gw",
+      aud: "aos-ui",
+      sub: `guest:${createHash("sha256").update(invite).digest("base64url")}`,
+      agent: AGENT,
+      session: expect.stringMatching(/^[0-9a-f]{16}$/u),
+      files: { path: artifactFileId("/srv/agent/report.pdf") },
+      iat: NOW / 1_000,
+      exp: NOW / 1_000 + 60,
+    })
     const read = (path?: string) => subject.app.request(`${ORIGIN}${path}`)
     expect((await read(files?.addresses.path)).status).toBe(200)
     // The guest folders allow it, but the operator's do not.
@@ -992,7 +1030,50 @@ describe("guest MCP App files", () => {
       })
     const renewed = await renew(ORIGIN)
     expect(renewed.status).toBe(200)
-    expect(((await renewed.json()) as McpAppFiles).expiresAt).toBe(ends)
+    const renewal = (await renewed.json()) as McpAppFiles
+    expect(renewal.expiresAt).toBe(ends)
+    expect(renewal.identity?.expiresAt).toBe(ends)
+  })
+
+  it("names one Session alike in its guest's view identity and its operator's, and shows only the operator its title", async () => {
+    const subject = fileHarness({ guest: { agentFolder: true } })
+    const invite = await token(subject.invitationService)
+    // The operator listener over the same runtime and file settings, as one
+    // gateway process composes both.
+    const operator = createGatewayApp({
+      runtimeInstance: subject.instance,
+      files: subject.files,
+      logger: captureLogs().logger,
+      health: () => ({
+        links: [],
+        gauges: {
+          sockets: 0,
+          memberships: 0,
+          executions: 0,
+          uncertain: 0,
+          deadlinesFired: 0,
+          journalBytes: 0,
+        },
+      }),
+    })
+    const opened = await operator.request(
+      `${ORIGIN}/api/v1/agents/${AGENT}/sessions/${PUBLIC}/tool-calls/call-1/app`
+    )
+    expect(opened.status).toBe(200)
+
+    const owner = await identityClaims(
+      operator,
+      ((await opened.json()) as McpAppView).files
+    )
+    const guest = await identityClaims(
+      subject.app,
+      (await openGuestView(subject, invite)).files
+    )
+
+    expect(owner).toMatchObject({ sub: "operator", sessionTitle: "Invite" })
+    expect(guest?.sub).toMatch(/^guest:/u)
+    expect(guest?.session).toBe(owner?.session)
+    expect(guest).not.toHaveProperty("sessionTitle")
   })
 
   it("forwards a view's read of its own file address, and tells the guest why one failed", async () => {

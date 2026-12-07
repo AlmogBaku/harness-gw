@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto"
+
 import { describe, expect, it, onTestFinished, vi } from "vitest"
 
 import { useFakeClock } from "../test/support/fake-clock"
@@ -8,6 +10,8 @@ import type {
   McpAppFiles,
   McpAppView,
 } from "../protocol/mcp-apps"
+import { artifactFileId, createViewIdentityVerifier } from "../protocol/node"
+import { MCP_APP_KEYS_PATH } from "../protocol/view-identity"
 import { createGatewayApp, type GatewayAppOptions } from "./app"
 import {
   HermesAuthenticationError,
@@ -28,6 +32,7 @@ import {
   createFileAccessTokenService,
   type FileAccessScope,
 } from "./auth/file-access-token"
+import { createViewIdentityService } from "./auth/view-identity"
 import { createAppFileCalls } from "./core/app-files"
 import { AttachmentStageRegistry } from "./core/attachment-stages"
 import {
@@ -573,6 +578,7 @@ function fileGateway(
     files?: Partial<AppFileOptions>
     clock?: () => number
     viewer?: null
+    principalOf?: GatewayAppOptions["principalOf"]
   } = {}
 ) {
   const runtime = new HermesServerAdapter({ request: vi.fn() })
@@ -642,6 +648,9 @@ function fileGateway(
     fileTokens: createFileAccessTokenService({
       now: () => Date.UTC(2026, 0, 1),
     }),
+    viewIdentity: createViewIdentityService({
+      now: () => Date.UTC(2026, 0, 1),
+    }),
     calls: createAppFileCalls(),
     logger: logs.logger,
     ...setup.files,
@@ -650,6 +659,7 @@ function fileGateway(
     files,
     logger: logs.logger,
     ...(setup.clock ? { clock: setup.clock } : {}),
+    ...(setup.principalOf ? { principalOf: setup.principalOf } : {}),
   })
   return {
     gateway,
@@ -687,13 +697,18 @@ function post(gateway: ReturnType<typeof app>, path: string, body?: unknown) {
 const SANDBOX_ORIGIN = "https://sandbox.example.com"
 
 describe("MCP App files", () => {
-  const offer = {
+  /** `call-1`'s address for its `path`, with no identity beside it. */
+  const unsigned = {
     addresses: {
       path: expect.stringMatching(
         /^\/api\/v1\/agents\/researcher\/sessions\/stored\/tool-calls\/call-1\/app\/files\/path\?token=[\w.-]+$/u
       ),
     },
     expiresAt: expect.any(String),
+  }
+  const offer = {
+    ...unsigned,
+    identity: { token: expect.any(String), expiresAt: expect.any(String) },
   }
   const chart: McpToolCall = {
     server: "aos-ui",
@@ -728,6 +743,13 @@ describe("MCP App files", () => {
       { call: { ...reportCall, server: "search" } },
       { addresses: {} },
       404,
+    ],
+    // Its address is offered, but with no file to read, no identity.
+    [
+      "a call whose one file lies outside the folders",
+      { call: { ...reportCall, input: { path: "/srv/other/report.pdf" } } },
+      unsigned,
+      403,
     ],
     [
       "a native tool named present_artifact",
@@ -1035,6 +1057,89 @@ describe("MCP App files", () => {
     expect(
       (await gateway.request(`${origin}${files.addresses.path}`)).status
     ).toBe(200)
+  })
+
+  it("signs the view an identity its server verifies against the listener's keys, on open and on renewal, naming only the files the operator may read", async () => {
+    const principal = "operator:dana@example.com"
+    const { gateway } = fileGateway({
+      call: {
+        ...reportCall,
+        // A harness's own name for `aos-ui`, which the identity normalizes.
+        server: "aos_ui",
+        input: { path: REPORT, outside: "/srv/other/report.pdf", title: "Q3" },
+      },
+      principalOf: () => principal,
+    })
+    const verifier = createViewIdentityVerifier({
+      keysUrls: [`${origin}${MCP_APP_KEYS_PATH}`],
+      audience: "aos-ui",
+      fetch: async (url) => gateway.request(url),
+      now: () => Date.UTC(2026, 0, 1),
+    })
+    const signed = async (files: McpAppFiles | undefined) => {
+      // It ends when the addresses beside it do.
+      expect(files?.identity?.expiresAt).toBe(files?.expiresAt)
+      expect(await verifier.verify(files?.identity?.token)).toEqual({
+        iss: "harness-gw",
+        aud: "aos-ui",
+        sub: principal,
+        agent: "researcher",
+        session: createHash("sha256")
+          .update("researcher\u0000stored")
+          .digest("hex")
+          .slice(0, 16),
+        sessionTitle: "Owned",
+        files: { path: artifactFileId(REPORT) },
+        iat: Date.UTC(2026, 0, 1) / 1_000,
+        exp: Date.parse(files?.expiresAt ?? "") / 1_000,
+      })
+    }
+
+    await signed((await openView(gateway)).files)
+    await signed(
+      (await (await post(gateway, `${appPath()}/files`)).json()) as McpAppFiles
+    )
+  })
+
+  it("addresses an admitted server's identity to that server alone", async () => {
+    const { gateway } = fileGateway({
+      call: { ...reportCall, server: "search" },
+      files: { servers: ["aos-ui", "search"] },
+    })
+    const verifier = (audience: string) =>
+      createViewIdentityVerifier({
+        keysUrls: [`${origin}${MCP_APP_KEYS_PATH}`],
+        audience,
+        fetch: async (url) => gateway.request(url),
+        now: () => Date.UTC(2026, 0, 1),
+      })
+
+    const token = (await openView(gateway)).files?.identity?.token
+
+    expect(await verifier("aos-ui").verify(token)).toBeUndefined()
+    expect(await verifier("search").verify(token)).toMatchObject({
+      aud: "search",
+    })
+  })
+
+  it("serves the keys view identities are signed with to a request that sends nothing, its public key alone", async () => {
+    const { gateway } = fileGateway()
+
+    const response = await gateway.request(`${origin}${MCP_APP_KEYS_PATH}`)
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({
+      keys: [
+        {
+          kty: "OKP",
+          crv: "Ed25519",
+          x: expect.any(String),
+          kid: expect.any(String),
+          alg: "EdDSA",
+          use: "sig",
+        },
+      ],
+    })
   })
 
   it("forwards a view's read of its own file address from any origin, and reads every other address as before", async () => {
@@ -1361,7 +1466,8 @@ describe("Published Artifact views", () => {
     const response = await gateway.request(`${origin}${artifactPath()}`)
     expect(response.status).toBe(200)
     const view = (await response.json()) as McpAppView
-    // Read from no path, as an OpenClaw `MEDIA:` file is, it has no `fileId`.
+    // Read from no path, as an OpenClaw `MEDIA:` file is, it has no `fileId`;
+    // a published Artifact's view gets no identity either.
     expect(view).toEqual({
       html: "<p>viewer</p>",
       domain: VIEWER_DOMAIN,
