@@ -4532,6 +4532,26 @@ describe("HermesRunEngine", () => {
     })
   })
 
+  it("reports a provider content-policy refusal as one", async () => {
+    // The shape Hermes sent for a Bedrock refusal: its classification, with
+    // no error text the gateway could pass on.
+    await expect(
+      failedTurn({
+        failure_reason: "content_policy_blocked",
+        error_surface: {
+          layer: "provider",
+          code: "content_policy_blocked",
+          retryable: false,
+        },
+      })
+    ).resolves.toContainEqual({
+      kind: TurnEventKind.TurnFailed,
+      message:
+        "Hermes' model provider refused this turn under its content policy. Ask something else or switch models with /model; if the next message is refused too, continue in a new Session.",
+      code: "HGW_PROVIDER_RUN_FAILED",
+    })
+  })
+
   it("reports a retryable provider failure", async () => {
     await expect(
       failedTurn({

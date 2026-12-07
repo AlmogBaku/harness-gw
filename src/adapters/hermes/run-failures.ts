@@ -154,6 +154,13 @@ export const TURN_FAILURES = {
     code: "HGW_PROVIDER_BILLING_FAILED",
     message: "Hermes reported a billing or quota problem.",
   },
+  // A provider safety filter refuses the same prompt again, and Hermes leaves
+  // the refused message out, so the copy names the way forward, not a retry.
+  contentPolicyBlocked: {
+    code: "HGW_PROVIDER_RUN_FAILED",
+    message:
+      "Hermes' model provider refused this turn under its content policy. Ask something else or switch models with /model; if the next message is refused too, continue in a new Session.",
+  },
   // Hermes marks a rejection retryable without knowing whether it is
   // deterministic (a model that refuses this request shape rejects it again),
   // so the copy instructs rather than promising a successful retry.
@@ -259,6 +266,11 @@ export function withDetail(
 function turnFailureHeadline(failure: NativeFailure): TurnFailure {
   const code = failure.code?.toLowerCase() ?? ""
   if (code === "agent_init_failed") return TURN_FAILURES.agentUnavailable
+  if (
+    failure.failureReason === "content_policy_blocked" ||
+    code === "content_policy_blocked"
+  )
+    return TURN_FAILURES.contentPolicyBlocked
   if (failure.layer === "billing" || /billing|quota|insufficient/u.test(code))
     return TURN_FAILURES.billingFailed
   if (failure.retryable === true) return TURN_FAILURES.retryableFailure
