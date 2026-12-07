@@ -48,7 +48,11 @@ import {
   projectHermesToolCall,
   projectHermesToolOutcome,
 } from "./tool-data"
-import { hermesAdmissionMessageId, hermesCompactionId } from "./history"
+import {
+  hermesAdmissionMessageId,
+  hermesCompactionId,
+  isInterruptNotice,
+} from "./history"
 import type { HermesPublishedArtifacts } from "./published-artifacts"
 import type { HermesChildSessions } from "./child-sessions"
 import {
@@ -1535,8 +1539,15 @@ export class HermesTurnEngine {
     // A failed turn's `text` is the model's own prose only while `partial` marks
     // it as such. Without that flag Hermes composed the copy explaining the
     // failure, which the gateway publishes as a failure and never as an assistant
-    // message.
-    if (finalText && (active.turn !== "failed" || payload.partial === true)) {
+    // message. A stopped turn's interrupt notice is Hermes' too, hidden live as
+    // history hides it.
+    const hermesOwn =
+      active.turn === "failed"
+        ? payload.partial !== true
+        : active.turn === "interrupted" &&
+          finalText !== undefined &&
+          isInterruptNotice(finalText)
+    if (finalText && !hermesOwn) {
       this.#responseId(active)
       this.#appendSuffix(active, finalText)
     }

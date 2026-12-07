@@ -210,14 +210,6 @@ const FAILED_TURN_NOTICES: readonly string[] = [
   "This turn did not complete. Some actions may already have run; verify their effects before resending.",
 ]
 
-/**
- * The row Hermes appends when a stopped turn's tail is a tool result:
- * `agent/message_sanitization.py` `close_interrupted_tool_sequence` writes the
- * turn's interrupt text, or a bare "Operation interrupted.", as an assistant
- * row with no model call behind it, so no `finish_reason`. A failed-turn notice
- * closes a turn the same way. Either is Hermes' record that the turn ended
- * early, not assistant prose.
- */
 /** `messages.display_kind` of the boundary row a failed turn closes with. */
 const FAILED_TURN_DISPLAY_KIND = "failed_turn"
 
@@ -256,12 +248,29 @@ function failureOutcome(metadata: Record<string, unknown>) {
   }
 }
 
+/**
+ * Hermes' own note on a turn it stopped: "Operation interrupted: waiting for
+ * model response (…)" (`agent/turn_api_call.py`), one naming an API error
+ * (`agent/turn_api_error.py`), or a bare "Operation interrupted.". Hermes calls
+ * it cancellation metadata, not prose, and keeps it off its own surfaces
+ * (`gateway/run.py`, `acp_adapter/server.py`).
+ */
+export function isInterruptNotice(text: string): boolean {
+  return text.trim().startsWith("Operation interrupted")
+}
+
+/**
+ * The row Hermes appends when a stopped turn's tail is a tool result:
+ * `agent/message_sanitization.py` `close_interrupted_tool_sequence` writes the
+ * turn's interrupt notice as an assistant row with no model call behind it, so
+ * no `finish_reason`. A failed-turn notice closes a turn the same way. Either
+ * is Hermes' record that the turn ended early, not assistant prose.
+ */
 function isInterruptMarker(value: JsonRecord, text: string): boolean {
   return (
     value.finish_reason == null &&
     !(Array.isArray(value.tool_calls) && value.tool_calls.length > 0) &&
-    (text.startsWith("Operation interrupted") ||
-      FAILED_TURN_NOTICES.includes(text.trim()))
+    (isInterruptNotice(text) || FAILED_TURN_NOTICES.includes(text.trim()))
   )
 }
 
