@@ -115,6 +115,7 @@ const PAIRS = [
   ["/density", "Toggle compact display"],
   ["/writing-plans", "Write an implementation plan"],
   ["/retry", "Retry the last message"],
+  ["/reload", "Reload MCP servers or skills"],
   ["/branch", "Branch the session"],
   ["/compress", "Compress context"],
 ]
@@ -123,6 +124,7 @@ const CANON = {
   "/h": "/help",
   "/compress": "/compress",
   "/compact": "/compress",
+  "/reload": "/reload",
   "/redraw": "/redraw",
   "/model": "/model",
   "/quit": "/quit",
@@ -140,8 +142,9 @@ const DISPOSED_CATALOG = {
   commands: {
     "/help": surface(null, true),
     "/h": surface(null, true),
-    // `slash.exec` refuses these three; AOS runs the last two itself.
+    // `slash.exec` refuses these; AOS runs all but the first itself.
     "/retry": surface(null, false),
+    "/reload": surface("advanced", false),
     "/branch": surface(null, false),
     "/compress": surface(null, false),
     "/compact": surface(null, false),
@@ -166,7 +169,15 @@ it.each([
   [
     "with each command's surface",
     DISPOSED_CATALOG,
-    ["help", "insights", "writing-plans", "branch", "compress", "compact"],
+    [
+      "help",
+      "insights",
+      "writing-plans",
+      "reload",
+      "branch",
+      "compress",
+      "compact",
+    ],
   ],
   [
     "without surfaces, as an older Hermes",
@@ -464,6 +475,98 @@ it.each([
     )
   }
 )
+
+it.each([
+  [
+    "/reload skills",
+    "skills.reload",
+    {},
+    { output: "Reloading skills...\n12 skill(s) available", result: {} },
+    "Reloading skills...\n12 skill(s) available",
+  ],
+  [
+    "/reload mcp now",
+    "reload.mcp",
+    { confirm: true },
+    { status: "reloaded", message: "MCP servers reconciled (added: docs)" },
+    "MCP servers reconciled (added: docs)",
+  ],
+  [
+    // Unconfirmed: Hermes reloads nothing, and the answer says how to confirm.
+    "/reload mcp",
+    "reload.mcp",
+    {},
+    {
+      status: "confirm_required",
+      message: "Reloading MCP refreshes every chat of this profile.",
+    },
+    "Reloading MCP refreshes every chat of this profile.\nSend /reload mcp now to confirm.",
+  ],
+])(
+  "runs %s through the Session's %s, answering in Hermes' words",
+  async (text, method, params, result, output) => {
+    const request = vi.fn(async (called: string) => {
+      if (called === "commands.catalog") return DISPOSED_CATALOG
+      if (called === method) return result
+      throw new Error("unexpected RPC")
+    })
+
+    const outcome = await nativeFor(request).submit({
+      scope,
+      text,
+      turnId: "run",
+    })
+
+    expect(outcome).toEqual({
+      acknowledgement: "accepted",
+      completion: { output },
+    })
+    expect(request).toHaveBeenCalledWith(method, {
+      ...params,
+      session_id: "stored",
+      profile: "writer",
+    })
+    expect(request.mock.calls.map(([called]) => called)).not.toContain(
+      "slash.exec"
+    )
+  }
+)
+
+it("refuses a bare /reload, which re-reads the terminal's .env, naming what runs here", async () => {
+  const request = vi.fn<HermesRpcTransport["request"]>(
+    async () => DISPOSED_CATALOG
+  )
+
+  const outcome = await nativeFor(request).submit({
+    scope,
+    text: "/reload",
+    turnId: "run",
+  })
+
+  expect(outcome).toEqual({
+    acknowledgement: "rejected",
+    reason: "command-unsupported",
+    detail: "Use /reload skills or /reload mcp.",
+  })
+  expect(request.mock.calls.map(([method]) => method)).toEqual([
+    "commands.catalog",
+  ])
+})
+
+it("reports Hermes' refusal of a reload as a rejected command", async () => {
+  const request = vi.fn(async (method: string) => {
+    if (method === "commands.catalog") return DISPOSED_CATALOG
+    throw gatewayRefusal("permission_denied")
+  })
+
+  const outcome = await nativeFor(request).submit({
+    scope,
+    text: "/reload skills",
+    turnId: "run",
+  })
+
+  expect(outcome).toMatchObject({ acknowledgement: "rejected" })
+})
 
 it("keeps commands whose native descriptions exceed the public limit", async () => {
   const commands = await nativeSlashCommands(

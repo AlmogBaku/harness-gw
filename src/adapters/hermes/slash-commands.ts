@@ -34,7 +34,11 @@ const LISTED_ALIASES: readonly string[] = ["compact"]
  * own clients run them by (`website/docs/developer-guide/
  * gateway-command-parity.md`): `slash.exec` refuses every one of them.
  */
-export const OWN_COMMANDS: ReadonlySet<string> = new Set(["branch", "compress"])
+export const OWN_COMMANDS: ReadonlySet<string> = new Set([
+  "branch",
+  "compress",
+  "reload",
+])
 
 /** Where AOS takes a native command: listed, typed only, or not at all. */
 type SlashDisposition = "offered" | "hidden" | "dropped"

@@ -405,6 +405,19 @@ export type HermesNativeOptions = {
 const BRANCH_COMMAND = "branch"
 /** The catalog's name for the command that compacts: `/compress`, alias `/compact`. */
 const COMPRESS_COMMAND = "compress"
+/** The catalog's name for the command that reloads: `/reload mcp|skills`. */
+const RELOAD_COMMAND = "reload"
+/**
+ * The words after `/reload mcp` that confirm it, as Hermes' own client reads
+ * them (`ui-tui/src/app/slash/commands/ops.ts` `reloadMcp`).
+ */
+const RELOAD_MCP_CONFIRMATIONS: ReadonlySet<string> = new Set([
+  "always",
+  "approve",
+  "now",
+  "once",
+  "yes",
+])
 /** How much of each line of a compaction's summary its answer keeps. */
 const MAX_SUMMARY_LINE_CHARS = 4_096
 
@@ -779,6 +792,10 @@ export class HermesNativeRuntime implements HermesTurnNative {
     // compact through the fenced write, its argument as the focus.
     if (invocation?.name.toLowerCase() === COMPRESS_COMMAND)
       return this.#compress(scope, invocation.args)
+    // `slash.exec` refuses `/reload` too: Hermes' own clients reload through
+    // the Session's `skills.reload` and `reload.mcp`.
+    if (invocation?.name.toLowerCase() === RELOAD_COMMAND)
+      return this.#reload(scope, invocation.args)
 
     // A command whose surface Hermes puts elsewhere, such as the terminal,
     // never runs from here.
@@ -991,6 +1008,47 @@ export class HermesNativeRuntime implements HermesTurnNative {
       acknowledgement: "accepted",
       completion: { output: compressionSummary(receipt) },
     }
+  }
+
+  /**
+   * A typed `/reload skills` or `/reload mcp`, answered in band with Hermes'
+   * own words. `/reload mcp` reconciles every chat of the profile, so Hermes
+   * runs it only once confirmed; the answer to an unconfirmed one says how.
+   * A bare `/reload` re-reads the terminal's `.env`, which is not run here.
+   */
+  async #reload(
+    scope: HermesTurnScope,
+    args: string
+  ): Promise<HermesSubmitOutcome> {
+    const [target, confirmation] = args.toLowerCase().split(/\s+/u)
+    if (target !== "skills" && target !== "mcp")
+      return {
+        acknowledgement: "rejected",
+        reason: "command-unsupported",
+        detail: "Use /reload skills or /reload mcp.",
+      }
+    const method = target === "skills" ? "skills.reload" : "reload.mcp"
+    let result: unknown
+    try {
+      result = await this.#transport.request(method, {
+        ...(target === "mcp" && RELOAD_MCP_CONFIRMATIONS.has(confirmation ?? "")
+          ? { confirm: true }
+          : {}),
+        ...sessionParams(scope),
+      })
+    } catch (error) {
+      return this.#writeOutcome(method, scope, error)
+    }
+    const answer = isRecord(result) ? result : {}
+    const said = [answer.output, answer.message].find(
+      (text): text is string => typeof text === "string" && !!text.trim()
+    )
+    const output =
+      answer.status === "confirm_required"
+        ? `${said ?? "Reloading MCP servers needs confirmation."}\nSend /reload mcp now to confirm.`
+        : (said ??
+          (target === "skills" ? "Reloaded skills." : "Reloaded MCP servers."))
+    return { acknowledgement: "accepted", completion: { output } }
   }
 
   /**
