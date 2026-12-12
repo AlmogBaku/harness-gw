@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.1](https://github.com/AlmogBaku/harness-gw/compare/v1.2.0...v1.2.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **hermes:** hide Hermes' interrupt notice on a live stopped turn ([3a0d6cd](https://github.com/AlmogBaku/harness-gw/commit/3a0d6cdf09777eb2bf3c65b00cc654475c8aa6a1))
+* **hermes:** hide Hermes' interrupt notice on a live stopped turn ([8820007](https://github.com/AlmogBaku/harness-gw/commit/8820007aac0845a7c60cf9208e53759d72023cb3))
+* **hermes:** name a provider content-policy refusal in the turn failure ([ce97a1b](https://github.com/AlmogBaku/harness-gw/commit/ce97a1b4e17f669fbf7c5af846ed94d179823ce9))
+* **hermes:** name a provider content-policy refusal in the turn failure ([2b8e57d](https://github.com/AlmogBaku/harness-gw/commit/2b8e57d46fde34d2654753ae9bec942835666461))
+* **hermes:** run /reload skills and /reload mcp through the Session ([377cddb](https://github.com/AlmogBaku/harness-gw/commit/377cddb7e0ae054c27ff398a2fa7b59194ff6259))
+* **hermes:** run /reload skills and /reload mcp through the Session ([18b858c](https://github.com/AlmogBaku/harness-gw/commit/18b858c346e4611036f44ee4b0fb129299629cdb))
+
 ## [1.2.0](https://github.com/AlmogBaku/harness-gw/compare/v1.1.0...v1.2.0) (2026-12-07)
 
 
