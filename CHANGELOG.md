@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.2](https://github.com/AlmogBaku/harness-gw/compare/v1.2.1...v1.2.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* **hermes:** name a mid-turn model switch the catalog does not list ([eb9a11a](https://github.com/AlmogBaku/harness-gw/commit/eb9a11af9db9fca3120be1371a6fc3f8b814de84))
+* **hermes:** name a mid-turn model switch the catalog does not list ([f3a02ce](https://github.com/AlmogBaku/harness-gw/commit/f3a02ce477f24ba8ea452e1304dff5e7374b7ac1))
+
 ## [1.2.1](https://github.com/AlmogBaku/harness-gw/compare/v1.2.0...v1.2.1) (2026-12-08)
 
 
