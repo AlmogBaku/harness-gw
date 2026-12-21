@@ -5543,7 +5543,7 @@ describe("Hermes native provider facts", () => {
     ])
   })
 
-  it("reports a model change as the id the model option carries", async () => {
+  it("reports a model change as the id the model option carries, named as the catalog names it", async () => {
     const events = await turnEvents((t) => [
       t.frame("session.info", openrouter),
       t.messageStart("m1"),
@@ -5555,6 +5555,8 @@ describe("Hermes native provider facts", () => {
       {
         kind: TurnEventKind.ModelChanged,
         modelId: JSON.stringify(["openrouter", "gpt-safe"]),
+        label: "gpt-safe",
+        group: "openrouter",
       },
     ])
   })

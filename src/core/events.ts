@@ -379,8 +379,16 @@ export const OwnTurnEventSchema = z.discriminatedUnion("kind", [
     summary: z.string().optional(),
     error: z.string().optional(),
   }),
-  /** `modelId` is the model's id in the Session's model catalog. */
-  turnEvent(TurnEventKind.ModelChanged, { modelId: z.string().min(1) }),
+  /**
+   * `modelId` is the model's id in the Session's model catalog. `label` and
+   * `group` name it as a catalog option would, for a model the catalog does
+   * not list; an adapter that cannot name it leaves both out.
+   */
+  turnEvent(TurnEventKind.ModelChanged, {
+    modelId: z.string().min(1),
+    label: z.string().min(1).max(256).optional(),
+    group: z.string().min(1).max(256).optional(),
+  }),
   /** The Session's whole Todo list, replacing the previous one. */
   turnEvent(TurnEventKind.PlanUpdated, {
     todos: SessionTodosResponseSchema.shape.todos,

@@ -1496,9 +1496,12 @@ export class HermesTurnEngine {
     const previous = active.model
     active.model = model
     if (previous && previous.id !== model.id)
+      // Named as the catalog names a current model it does not list.
       this.#emit(active, {
         kind: TurnEventKind.ModelChanged,
         modelId: model.id,
+        label: model.model,
+        group: model.provider,
       })
   }
 
