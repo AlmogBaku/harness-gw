@@ -74,6 +74,7 @@ import {
 } from "./limits"
 import * as ids from "./ids"
 import { coreFailure } from "./failures"
+import { switchedModels, type ModelSwitch } from "./model-switch"
 import { retryBudget } from "./link"
 import { AnsweredPrompts } from "./answered-prompts"
 import { foldedOutput } from "./terminal-output"
@@ -1073,7 +1074,7 @@ export class SessionCoordinator {
   /** Changed by every turn, and by a model switch. */
   readonly #usage: SessionReporter<SessionContextResponse>
   /** Changed by a model switch; one the provider reports names its model. */
-  readonly #models: SessionReporter<SessionModelsResponse, string>
+  readonly #models: SessionReporter<SessionModelsResponse, ModelSwitch>
   /** Changed by each move of the Session's turn. */
   readonly #execution: SessionReporter<SessionExecution>
   /** Read through the runtime the composition binds. */
@@ -1143,12 +1144,13 @@ export class SessionCoordinator {
     // A switch reported mid-turn may name a model the catalog does not yet.
     this.#models = new SessionReporter({
       name: "models",
-      read: async (scope, selectedId) => ({
-        ...SessionModelsResponseSchema.parse(
-          await readings.models(scope.agentId, scope.providerSessionId)
+      read: async (scope, change) =>
+        switchedModels(
+          SessionModelsResponseSchema.parse(
+            await readings.models(scope.agentId, scope.providerSessionId)
+          ),
+          change
         ),
-        ...(selectedId === undefined ? {} : { selectedId }),
-      }),
       gone,
       ...cell,
     })
@@ -3431,7 +3433,15 @@ export class SessionCoordinator {
     // code after a `yield` runs once the reader asks for the next event.
     const read = ({ event }: SequencedTurnEvent) => {
       if (event.kind === TurnEventKind.ModelChanged)
-        models.report(segment.cacheKey, event.modelId, [membershipId])
+        models.report(
+          segment.cacheKey,
+          {
+            id: event.modelId,
+            ...(event.label === undefined ? {} : { label: event.label }),
+            ...(event.group === undefined ? {} : { group: event.group }),
+          },
+          [membershipId]
+        )
     }
     let closed = false
     const events: AsyncIterable<SequencedTurnEvent> = {
