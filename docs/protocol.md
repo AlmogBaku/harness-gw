@@ -1,9 +1,9 @@
 # The harness-gw protocol
 
-harness-gw puts one independently operated agent runtime (Hermes, OpenClaw or
-OpenCode) behind ACP v2 over WebSocket, plus a small HTTP API for bytes and
-discovery. Clients speak standard ACP; what ACP has no method or field for
-travels in the gateway's own extension namespace, `hgw`:
+harness-gw puts one independently operated agent runtime (Hermes, OpenClaw,
+OpenCode or ACP agents) behind ACP v2 over WebSocket, plus a small HTTP API for
+bytes and discovery. Clients speak standard ACP; what ACP has no method or
+field for travels in the gateway's own extension namespace, `hgw`:
 
 - methods and notifications named `_hgw/*`;
 - `_meta.hgw` on requests, responses and notifications;

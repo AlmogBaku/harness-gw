@@ -1,0 +1,29 @@
+# Private harness-gw configuration for the ACP runtime on Kubernetes. Every key
+# is documented in src/config.ts, and docs/runtimes/acp.md walks through a
+# deployment. The gateway runs in the cluster, beside the Agents it reaches.
+# Keep this file readable by the user the gateway runs as: owned by that user
+# at mode 0600 or 0640, or by root at 0644, never group- or world-writable.
+# Secrets stay in the mounted files this config points at; never put a secret
+# value here.
+version: 1
+deploymentId: aos-acp-cluster
+listen:
+  host: 0.0.0.0
+  port: 4100
+  exposure: private-container
+publicOrigin: http://127.0.0.1:3000
+runtime:
+  id: acp-default
+  kind: acp
+  # The namespace whose Sandboxes labelled harness-gw.dev/agent=true are the
+  # Agents.
+  namespace: agents
+  # Where each Agent's Sessions run, inside its sandbox: the Agent's home.
+  folder: /home/agent
+  command: ["claude-agent-acp"]
+  sandboxd:
+    port: 9090
+    tokenFile: /run/secrets/sandboxd-token
+log:
+  level: info
+shutdownGraceMs: 5000

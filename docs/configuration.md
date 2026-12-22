@@ -103,6 +103,19 @@ Used for both `listen` and `guest.listen`.
 | `deviceIdentityFile` | path          | Absolute path to the device identity file.                |
 | `deviceTokenFile`    | path          | Absolute path to the device token file.                   |
 
+#### `kind: "acp"`
+
+Agents are agent-sandbox `Sandbox` objects in one Kubernetes namespace, and the
+gateway runs in the same cluster. See [docs/runtimes/acp.md](runtimes/acp.md).
+
+| Field                | Type         | Default                | Description                                                                                                       |
+| -------------------- | ------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `namespace`          | string       | —                      | The namespace whose Sandboxes labelled `harness-gw.dev/agent=true` are the Agents. A DNS label.                   |
+| `folder`             | path         | —                      | Absolute path, inside each sandbox, that every Session runs in.                                                   |
+| `command`            | string array | `["claude-agent-acp"]` | The ACP agent program sandboxd starts in a sandbox, with its arguments. 1–64 items.                               |
+| `sandboxd.port`      | integer      | `9090`                 | The port of sandboxd's process service in every sandbox. 1–65535.                                                 |
+| `sandboxd.tokenFile` | path         | —                      | Absolute path to a file containing the bearer token every sandboxd accepts. It is read again on every connection. |
+
 ### Limits
 
 All fields have defaults and can be overridden with `HARNESS_GW_*` variables.
@@ -317,6 +330,10 @@ kind does not match.
 | `HARNESS_GW_RUNTIME_PASSWORD_FILE`                | `runtime.passwordFile`               | string (opencode only)         |
 | `HARNESS_GW_RUNTIME_DEVICE_IDENTITY_FILE`         | `runtime.deviceIdentityFile`         | string (openclaw only)         |
 | `HARNESS_GW_RUNTIME_DEVICE_TOKEN_FILE`            | `runtime.deviceTokenFile`            | string (openclaw only)         |
+| `HARNESS_GW_RUNTIME_NAMESPACE`                    | `runtime.namespace`                  | string (acp only)              |
+| `HARNESS_GW_RUNTIME_FOLDER`                       | `runtime.folder`                     | string (acp only)              |
+| `HARNESS_GW_RUNTIME_SANDBOXD_PORT`                | `runtime.sandboxd.port`              | integer (acp only)             |
+| `HARNESS_GW_RUNTIME_SANDBOXD_TOKEN_FILE`          | `runtime.sandboxd.tokenFile`         | string (acp only)              |
 | `HARNESS_GW_LIMITS_ACTIVE_EXECUTIONS`             | `limits.activeExecutions`            | integer                        |
 | `HARNESS_GW_LIMITS_GUEST_ACTIVE_EXECUTIONS`       | `limits.guestActiveExecutions`       | integer                        |
 | `HARNESS_GW_LIMITS_OPERATOR_EVENT_PEERS`          | `limits.operatorEventPeers`          | integer                        |

@@ -836,6 +836,7 @@ runtime:
         continue
       if (row.appliesWhen !== undefined && row.appliesWhen === "openclaw")
         continue
+      if (row.appliesWhen !== undefined && row.appliesWhen === "acp") continue
       const value = EVERY_OVERRIDE[row.suffix]
       expect(value, `${row.suffix} needs a value in this test`).toBeDefined()
       values[`${GATEWAY_ENV_PREFIX}${row.suffix}`] = value!
@@ -876,6 +877,13 @@ runtime:
         baseUrl: "wss://openclaw.example.test",
         deviceIdentityFile: "/run/secrets/openclaw-identity",
         deviceTokenFile: "/run/secrets/openclaw-token",
+      },
+      acp: {
+        id: "acp-main",
+        kind: "acp",
+        namespace: "agents",
+        folder: "/home/agent",
+        sandboxd: { port: 9090, tokenFile: "/run/secrets/sandboxd-token" },
       },
     }
     const populated = (runtime: Record<string, unknown>) => ({

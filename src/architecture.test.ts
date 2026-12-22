@@ -104,13 +104,23 @@ describe("runtime adapter boundary", () => {
     }
   })
 
-  /** Adapters speak the gateway's turn vocabulary; only the translator knows ACP. */
+  /**
+   * Adapters speak the gateway's turn vocabulary; only the translator knows
+   * the ACP the gateway serves. The `acp` adapter is a client of its agent's
+   * own ACP, so it alone reaches the SDK, and still never the served wire.
+   */
   it("keeps the ACP wire out of the server adapters", async () => {
-    const files = await productionSources(join(import.meta.dirname, "adapters"))
+    const adapters = join(import.meta.dirname, "adapters")
+    const files = await productionSources(adapters)
+    const acpClient = join(adapters, "acp")
 
     for (const [path, source] of files) {
       expect(source, path).not.toMatch(
-        /(?:from\s+|import\s*\()["'](?:@agentclientprotocol\/|[^"']*protocol\/acp(?:\.ts)?["'])/u
+        /(?:from\s+|import\s*\()["'][^"']*protocol\/acp(?:\.ts)?["']/u
+      )
+      if (path.startsWith(`${acpClient}/`)) continue
+      expect(source, path).not.toMatch(
+        /(?:from\s+|import\s*\()["']@agentclientprotocol\//u
       )
     }
   })
@@ -415,7 +425,9 @@ describe("member boundary", () => {
    * notifications, from the event it is given: it reaches neither a
    * membership nor the runtime. The translators the encoder writes with are
    * its own pure helpers, the test harness stands in for a provider, and the
-   * wire suite for a client.
+   * wire suite for a client. The acp adapter reads its own agent's updates
+   * and notifies that agent, as that agent's client: none of it reaches the
+   * served wire.
    */
   it("builds every ACP update in the member encoder alone", async () => {
     const encoder = stripComments(
@@ -430,6 +442,7 @@ describe("member boundary", () => {
       const file = relative(gatewayRoot, path)
       if (
         file.startsWith("acp/translate/") ||
+        file.startsWith("adapters/acp/") ||
         /\/(?:test-[\w-]+|wire-contract)\.ts$/u.test(file)
       )
         continue

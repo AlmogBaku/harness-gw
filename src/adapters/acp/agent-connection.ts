@@ -1,0 +1,568 @@
+import {
+  client,
+  methods,
+  type AvailableCommand,
+  type ClientConnection,
+  type CreateElicitationRequest,
+  type CreateElicitationResponse,
+  type InitializeResponse,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
+  type SessionConfigOption,
+  type SessionUpdate,
+  type SystemPrompt,
+} from "@agentclientprotocol/sdk/experimental/v2/unstable"
+
+import { Deadline, type Clock, type Logger } from "../../../lifecycle"
+import { createLink, type Link, type RetryBudget } from "../../core/link"
+import { ADAPTER_CALL_MS, LINK_WAIT_MS } from "../../core/limits"
+import type { AgentDirectory } from "./agents"
+import type { AgentDialer, AgentProcess } from "./connection"
+import { AcpRuntimeError, acpFailure } from "./failures"
+import { Transcript, type KnownUpdate } from "./transcript"
+
+/**
+ * How long a closed Session's last read answers its later history pages.
+ * Only an open Session changes it, and opening it drops the read.
+ */
+export const READ_KEPT_MS = 60_000
+
+const noop = () => {}
+
+/** The ACP version this adapter speaks to its agents. */
+const PROTOCOL_VERSION = 2
+
+/** A question or approval the agent asks of one Session's operator. */
+export type AgentAsk =
+  | Readonly<{
+      kind: "permission"
+      params: RequestPermissionRequest
+      /** The child Session asking, when a child of the Session asks. */
+      childSessionId?: string
+      signal: AbortSignal
+    }>
+  | Readonly<{
+      kind: "elicitation"
+      params: CreateElicitationRequest
+      childSessionId?: string
+      signal: AbortSignal
+    }>
+
+/** Hears one open Session while a turn of this gateway runs in it. */
+export type SessionListener = Readonly<{
+  /** An update of the Session, or of a child it spawned. */
+  update(update: SessionUpdate, childSessionId?: string): void
+  /** Answers a question or approval of the Session or one of its children. */
+  ask(ask: AgentAsk): Promise<unknown>
+  /** The connection carrying the Session ended, and the agent with it. */
+  dropped(cause: unknown): void
+}>
+
+/** One Session open on the agent connection, as the replay left it. */
+export class OpenSession {
+  readonly transcript = new Transcript()
+  configOptions: SessionConfigOption[] = []
+  commands: AvailableCommand[] = []
+  usage:
+    | {
+        used: number
+        size: number
+        cost?: { amount: number; currency: string }
+      }
+    | undefined
+  /** The Session's foreground state, as the agent last reported it. */
+  state = "idle"
+  /** Work the Session runs past its foreground turn, when the agent lists it. */
+  background = false
+  listener: SessionListener | undefined
+  /** The conversation of each child Session its turns spawned. */
+  readonly children = new Map<string, Transcript>()
+
+  constructor(readonly sessionId: string) {}
+
+  /** The child Session's conversation, held from its first update. */
+  child(childSessionId: string): Transcript {
+    let transcript = this.children.get(childSessionId)
+    if (!transcript) {
+      transcript = new Transcript()
+      this.children.set(childSessionId, transcript)
+    }
+    return transcript
+  }
+}
+
+/** A stored Session read through `_session/read`, while no turn holds it. */
+type Read = { transcript: Transcript }
+
+export type AgentConnectionOptions = Readonly<{
+  agentId: string
+  directory: AgentDirectory
+  dialer: AgentDialer
+  /** The folder the Agent's Sessions run in. */
+  folder: string
+  /** Hears a change of the Agent's Session list, such as a new title. */
+  catalogChanged(): void
+  logger: Logger
+  clock: Clock
+  budget: RetryBudget
+}>
+
+type Live = {
+  connection: ClientConnection
+  process: AgentProcess
+  initialize: InitializeResponse
+}
+
+/**
+ * The one ACP connection to one Agent's agent program, opened on first use
+ * and redialed on backoff. The program ends with the connection, so a drop
+ * ends every Session open on it and every turn running there.
+ */
+export class AgentConnection {
+  readonly link: Link
+  readonly #options: AgentConnectionOptions
+  readonly #open = new Map<string, OpenSession>()
+  readonly #opening = new Map<string, Promise<OpenSession>>()
+  readonly #reading = new Map<string, Promise<Transcript>>()
+  /** Sessions whose updates a replay or a read is collecting now. */
+  readonly #collecting = new Map<string, OpenSession | Read>()
+  /** Each child Session's parent, as the parent's `subagent_update` named it. */
+  readonly #parents = new Map<string, string>()
+  #live: Live | undefined
+  /** Why the last dial failed, the cause a call that waited on it reports. */
+  #failure: unknown
+  readonly #waiters = new Set<() => void>()
+
+  constructor(options: AgentConnectionOptions) {
+    this.#options = options
+    this.link = createLink({
+      dial: (signal, lost) => this.#dial(signal, lost),
+      publicError: acpFailure,
+      budget: options.budget,
+      logger: options.logger,
+      clock: options.clock,
+      bindings: { agent: options.agentId },
+    })
+    this.link.subscribe(() => {
+      for (const wake of [...this.#waiters]) wake()
+    })
+  }
+
+  /** What the agent advertised at `initialize` on the live connection. */
+  async initialized(signal?: AbortSignal): Promise<InitializeResponse> {
+    return (await this.#connected(signal)).initialize
+  }
+
+  /** The Agent this connection reaches. */
+  get agentId() {
+    return this.#options.agentId
+  }
+
+  /** The Session, when it is open on this connection now. */
+  opened(sessionId: string): OpenSession | undefined {
+    return this.#open.get(sessionId)
+  }
+
+  /**
+   * Sends one request to the agent within the call deadline. A request the
+   * deadline overtakes stops waiting for its answer.
+   */
+  async request<Response>(
+    method: string,
+    params: unknown,
+    signal?: AbortSignal
+  ): Promise<Response> {
+    const { connection } = await this.#connected(signal)
+    using deadline = new Deadline(ADAPTER_CALL_MS, this.#options.clock, signal)
+    try {
+      return (await connection.agent.request(method as never, params as never, {
+        cancellationSignal: deadline.signal,
+        stopWaitingOnCancel: true,
+      })) as Response
+    } catch (error) {
+      if (deadline.signal.aborted && !signal?.aborted)
+        throw new AcpRuntimeError("unavailable", { cause: error })
+      throw error
+    }
+  }
+
+  /** Sends one notification to the agent. */
+  async notify(method: string, params: unknown, signal?: AbortSignal) {
+    const { connection } = await this.#connected(signal)
+    await connection.agent.notify(method as never, params as never)
+  }
+
+  /**
+   * Opens the Session on this connection with a replay of its whole stored
+   * conversation, which the open Session holds from then on.
+   */
+  open(sessionId: string, signal?: AbortSignal): Promise<OpenSession> {
+    const open = this.#open.get(sessionId)
+    if (open) return Promise.resolve(open)
+    let opening = this.#opening.get(sessionId)
+    if (!opening) {
+      // A replay in flight would land in the open Session's copy too.
+      const read = this.#reading.get(sessionId)?.then(noop, noop)
+      opening = (read ?? Promise.resolve())
+        .then(() => {
+          this.#reading.delete(sessionId)
+          return this.#resume(sessionId, signal)
+        })
+        .finally(() => this.#opening.delete(sessionId))
+      this.#opening.set(sessionId, opening)
+    }
+    return opening
+  }
+
+  /** Creates a Session on the agent, open on this connection. */
+  async create(
+    signal?: AbortSignal,
+    systemPrompt?: SystemPrompt
+  ): Promise<OpenSession> {
+    const response = await this.request<{
+      sessionId: string
+      configOptions?: SessionConfigOption[]
+      availableCommands?: AvailableCommand[]
+    }>(
+      methods.agent.session.new,
+      {
+        cwd: this.#options.folder,
+        mcpServers: [],
+        ...(systemPrompt ? { systemPrompt } : {}),
+      },
+      signal
+    )
+    const session = new OpenSession(response.sessionId)
+    session.configOptions = response.configOptions ?? []
+    session.commands = response.availableCommands ?? []
+    this.#open.set(session.sessionId, session)
+    return session
+  }
+
+  /** Forks a Session on the agent, answered with the fork's id. */
+  async fork(sessionId: string, signal?: AbortSignal): Promise<string> {
+    const { sessionId: forked } = await this.request<{ sessionId: string }>(
+      methods.agent.session.fork,
+      { sessionId, cwd: this.#options.folder, mcpServers: [] },
+      signal
+    )
+    // The fork holds the conversation so far, which only its own replay
+    // carries: it opens on its first use, as any stored Session does.
+    await this.request(methods.agent.session.close, {
+      sessionId: forked,
+    }).catch((err: unknown) =>
+      this.#options.logger.warn(
+        { err, sessionId: forked },
+        "acp.session.close_failed"
+      )
+    )
+    return forked
+  }
+
+  /** Closes the Session on the agent and forgets its held copy. */
+  async close(sessionId: string, signal?: AbortSignal) {
+    if (!this.#open.has(sessionId)) return
+    this.#open.delete(sessionId)
+    await this.request(methods.agent.session.close, { sessionId }, signal)
+  }
+
+  /** Forgets a Session the agent no longer holds, as after its delete. */
+  forget(sessionId: string) {
+    this.#open.delete(sessionId)
+    this.#reading.delete(sessionId)
+  }
+
+  /**
+   * The stored conversation of a Session no turn holds open, read whole
+   * through the agent's `_session/read`, which opens nothing. Readers share
+   * one read, kept for `READ_KEPT_MS`, and one that comes while the Session
+   * opens reads what the open Session holds, so no two replays share a copy.
+   */
+  read(sessionId: string, signal?: AbortSignal): Promise<Transcript> {
+    const opening = this.#opening.get(sessionId)
+    if (opening) return opening.then(({ transcript }) => transcript)
+    let reading = this.#reading.get(sessionId)
+    if (!reading) {
+      const read = this.#read(sessionId, signal)
+      const drop = () => {
+        if (this.#reading.get(sessionId) === read)
+          this.#reading.delete(sessionId)
+      }
+      read.then(() => this.#options.clock.setTimeout(drop, READ_KEPT_MS), drop)
+      this.#reading.set(sessionId, read)
+      reading = read
+    }
+    return reading
+  }
+
+  async #read(sessionId: string, signal?: AbortSignal) {
+    const read: Read = { transcript: new Transcript() }
+    this.#collecting.set(sessionId, read)
+    try {
+      await this.request(
+        "_session/read",
+        { sessionId, replayFrom: { type: "start" } },
+        signal
+      )
+      return read.transcript
+    } finally {
+      if (this.#collecting.get(sessionId) === read)
+        this.#collecting.delete(sessionId)
+    }
+  }
+
+  dispose() {
+    this.link.dispose()
+    this.#drop(new AcpRuntimeError("unavailable"))
+  }
+
+  async #resume(sessionId: string, signal?: AbortSignal) {
+    const session = new OpenSession(sessionId)
+    this.#collecting.set(sessionId, session)
+    try {
+      const response = await this.request<{
+        configOptions?: SessionConfigOption[]
+        availableCommands?: AvailableCommand[]
+      }>(
+        methods.agent.session.resume,
+        {
+          sessionId,
+          cwd: this.#options.folder,
+          mcpServers: [],
+          replayFrom: { type: "start" },
+        },
+        signal
+      )
+      session.configOptions = response.configOptions ?? session.configOptions
+      session.commands = response.availableCommands ?? session.commands
+      this.#open.set(sessionId, session)
+      return session
+    } finally {
+      if (this.#collecting.get(sessionId) === session)
+        this.#collecting.delete(sessionId)
+    }
+  }
+
+  /** The live connection, waiting up to `LINK_WAIT_MS` for one to come up. */
+  async #connected(signal?: AbortSignal): Promise<Live> {
+    if (this.#live) return this.#live
+    if (this.link.held())
+      throw new AcpRuntimeError(this.link.failure() ?? "unavailable", {
+        cause: this.#failure,
+      })
+    using deadline = new Deadline(LINK_WAIT_MS, this.#options.clock, signal)
+    await new Promise<void>((resolve, reject) => {
+      const wake = () => {
+        if (this.#live) done(resolve)
+        else if (deadline.signal.aborted || this.link.held())
+          done(() =>
+            reject(
+              new AcpRuntimeError(this.link.failure() ?? "unavailable", {
+                cause: this.#failure ?? deadline.signal.reason,
+              })
+            )
+          )
+      }
+      const done = (settle: () => void) => {
+        this.#waiters.delete(wake)
+        deadline.signal.removeEventListener("abort", wake)
+        settle()
+      }
+      this.#waiters.add(wake)
+      deadline.signal.addEventListener("abort", wake)
+      wake()
+    })
+    return this.#live!
+  }
+
+  async #dial(signal: AbortSignal, lost: (cause: unknown) => void) {
+    try {
+      const release = await this.#connect(signal, lost)
+      this.#failure = undefined
+      return release
+    } catch (error) {
+      this.#failure = error
+      throw error
+    }
+  }
+
+  async #connect(signal: AbortSignal, lost: (cause: unknown) => void) {
+    const { directory, agentId, dialer } = this.#options
+    const entry = (await directory.list()).find(
+      (agent) => agent.agentId === agentId
+    )
+    if (!entry) throw new AcpRuntimeError("gone")
+    if (!entry.host) throw new AcpRuntimeError("unavailable")
+    const process = await dialer({ agentId, host: entry.host }, signal)
+    const connection = this.#app().connect(process.stream)
+    const end = (cause: unknown) => {
+      if (this.#live?.connection === connection) this.#drop(cause)
+      lost(cause)
+    }
+    const ended = () => end(new AcpRuntimeError("unavailable"))
+    process.closed.then(ended, ended)
+    connection.closed.then(ended, ended)
+    try {
+      using deadline = new Deadline(
+        ADAPTER_CALL_MS,
+        this.#options.clock,
+        signal
+      )
+      const initialize = (await connection.agent.request(
+        methods.agent.initialize,
+        {
+          protocolVersion: PROTOCOL_VERSION,
+          info: { name: "harness-gw", version: "0" },
+          // `session.rewind` is newer than the pinned schema.
+          capabilities: {
+            session: { rewind: {} },
+            elicitation: { form: {} },
+          } as never,
+        },
+        { cancellationSignal: deadline.signal, stopWaitingOnCancel: true }
+      )) as InitializeResponse
+      if (initialize.protocolVersion !== PROTOCOL_VERSION)
+        throw new AcpRuntimeError("unavailable")
+      this.#live = { connection, process, initialize }
+    } catch (error) {
+      connection.close()
+      await process.close()
+      throw error
+    }
+    for (const wake of [...this.#waiters]) wake()
+    return () => {
+      if (this.#live?.connection === connection)
+        this.#drop(new AcpRuntimeError("unavailable"))
+      connection.close()
+      process
+        .close()
+        .catch((err: unknown) =>
+          this.#options.logger.warn({ err, agentId }, "acp.agent.close_failed")
+        )
+    }
+  }
+
+  /** Ends everything the live connection carried. */
+  #drop(cause: unknown) {
+    this.#live = undefined
+    const open = [...this.#open.values()]
+    this.#open.clear()
+    this.#parents.clear()
+    for (const session of open) session.listener?.dropped(cause)
+  }
+
+  #app() {
+    return client({ name: "harness-gw" })
+      .onNotification(methods.client.session.update, ({ params }) => {
+        this.#update(params.sessionId, params.update)
+      })
+      .onRequest(
+        methods.client.session.requestPermission,
+        async ({ params, signal }) =>
+          (await this.#ask(params.sessionId, (childSessionId) => ({
+            kind: "permission",
+            params,
+            signal,
+            ...(childSessionId ? { childSessionId } : {}),
+          }))) as RequestPermissionResponse
+      )
+      .onRequest(
+        methods.client.elicitation.create,
+        async ({ params, signal }) => {
+          const sessionId =
+            "sessionId" in params && typeof params.sessionId === "string"
+              ? params.sessionId
+              : undefined
+          if (!sessionId)
+            return { action: "decline" } as CreateElicitationResponse
+          return (await this.#ask(sessionId, (childSessionId) => ({
+            kind: "elicitation",
+            params,
+            signal,
+            ...(childSessionId ? { childSessionId } : {}),
+          }))) as CreateElicitationResponse
+        }
+      )
+  }
+
+  #update(sessionId: string, received: SessionUpdate) {
+    const update = received as KnownUpdate
+    const at = new Date().toISOString()
+    const parent = this.#parents.get(sessionId)
+    const collecting = this.#collecting.get(parent ?? sessionId)
+    // A Session's own replay also reports its settings and its state.
+    const session =
+      this.#open.get(parent ?? sessionId) ??
+      (collecting instanceof OpenSession ? collecting : undefined)
+    if (parent) {
+      // A child's own conversation, held beside its parent's.
+      session?.child(sessionId).apply(update, at)
+      if (!collecting) session?.listener?.update(update, sessionId)
+      return
+    }
+    if (collecting) collecting.transcript.apply(update, at)
+    if (!session) {
+      if (!collecting && update.sessionUpdate === "session_info_update")
+        this.#options.catalogChanged()
+      return
+    }
+    if (!collecting) session.transcript.apply(update, at)
+    // A rewind is newer than the pinned SDK's update kinds.
+    if ((received.sessionUpdate as string) === "session_rewound")
+      session.transcript.rewound(
+        (received as unknown as { cursorId: string }).cursorId
+      )
+    switch (update.sessionUpdate) {
+      case "subagent_update":
+        this.#parents.set(
+          (update as { sessionId: string }).sessionId,
+          sessionId
+        )
+        break
+      case "state_update":
+        session.state = update.state
+        session.background = Boolean(
+          (update as { background?: unknown[] | null }).background?.length
+        )
+        break
+      case "config_option_update":
+        session.configOptions = update.configOptions ?? session.configOptions
+        break
+      case "available_commands_update":
+        session.commands = update.availableCommands ?? session.commands
+        break
+      case "usage_update":
+        session.usage = {
+          used: update.used,
+          size: update.size,
+          ...(update.cost
+            ? {
+                cost: {
+                  amount: update.cost.amount,
+                  currency: update.cost.currency,
+                },
+              }
+            : {}),
+        }
+        break
+      case "session_info_update":
+        this.#options.catalogChanged()
+        break
+    }
+    if (!collecting) session.listener?.update(update)
+  }
+
+  async #ask(
+    sessionId: string,
+    ask: (childSessionId: string | undefined) => AgentAsk
+  ): Promise<unknown> {
+    const parent = this.#parents.get(sessionId)
+    const listener = this.#open.get(parent ?? sessionId)?.listener
+    const value = ask(parent ? sessionId : undefined)
+    if (listener) return listener.ask(value)
+    // Nobody can answer: the agent hears the request dismissed.
+    return value.kind === "permission"
+      ? { outcome: { outcome: "cancelled" } }
+      : { action: "cancel" }
+  }
+}
