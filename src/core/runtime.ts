@@ -500,9 +500,10 @@ export interface ServerRuntime {
     providerSessionId: ProviderSessionId
   ): Promise<unknown>
   /**
-   * Updates the model, its reasoning effort, or both in one write. A provider
-   * may resolve the request to a different model, so the response carries the
-   * Session's model state the write actually settled on.
+   * Updates the model, its reasoning effort, or both in one write, or one of
+   * the `settings` that `models` reports. A provider may resolve the request
+   * to a different model, so the response carries the Session's model state
+   * the write actually settled on.
    */
   updateModel(
     agentId: string,

@@ -1140,6 +1140,15 @@ describe("ACP connection", () => {
       type: "id",
       value: "opus",
     })
+    await connection.setConfigOption(SESSION_ID, "fast", true)
+    expect(
+      gateway.callsOf(methods.agent.session.setConfigOption).at(-1)
+    ).toMatchObject({
+      sessionId: SESSION_ID,
+      configId: "fast",
+      type: "boolean",
+      value: true,
+    })
 
     await connection.deleteSession(SESSION_ID)
     await connection.updateSession({ sessionId: SESSION_ID, unread: false })

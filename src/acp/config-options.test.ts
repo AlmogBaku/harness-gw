@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import type { SessionModelsResponse } from "../../protocol"
+import { SessionModelsResponseSchema, type SessionModelsResponse } from "../../protocol"
 import { configOptionsOf, configWriteOf, offers } from "./config-options"
 
 const models: SessionModelsResponse = {
@@ -194,19 +194,88 @@ describe("configOptionsOf", () => {
 })
 
 describe("configWriteOf", () => {
-  it.each([
+  it.each<[string, string | boolean, object]>([
     ["model", "haiku", { selectedId: "haiku" }],
     ["thought_level", "high", { effortId: "high" }],
+    ["mode", "plan", { setting: { configId: "mode", value: "plan" } }],
+    ["fast", true, { setting: { configId: "fast", value: true } }],
   ])("writes %s", (configId, value, expected) => {
     expect(configWriteOf(configId, value)).toEqual(expected)
   })
 
   it.each([
-    ["an unknown option", "mode", "plan"],
     ["a non-string model", "model", 3],
+    ["a boolean thought level", "thought_level", true],
     ["a missing thought level", "thought_level", undefined],
+    ["a numeric setting", "mode", 3],
   ])("refuses %s", (_label, configId, value) => {
     expect(configWriteOf(configId, value)).toBeUndefined()
+  })
+})
+
+describe("the runtime's own settings", () => {
+  const withSettings: SessionModelsResponse = {
+    ...models,
+    settings: [
+      {
+        type: "select",
+        configId: "mode",
+        name: "Mode",
+        category: "mode",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default" },
+          { value: "plan", name: "Plan", description: "Read only" },
+        ],
+      },
+      { type: "boolean", configId: "fast", name: "Fast mode", currentValue: false },
+    ],
+  }
+
+  it("offers each setting after the model and its effort", () => {
+    expect(configOptionsOf(withSettings).map(({ configId }) => configId)).toEqual([
+      "model",
+      "thought_level",
+      "mode",
+      "fast",
+    ])
+    expect(configOptionsOf(withSettings).slice(2)).toEqual([
+      {
+        type: "select",
+        configId: "mode",
+        name: "Mode",
+        category: "mode",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default" },
+          { value: "plan", name: "Plan", description: "Read only" },
+        ],
+      },
+      { type: "boolean", configId: "fast", name: "Fast mode", currentValue: false },
+    ])
+  })
+
+  it("takes a value a setting offers, of the type it takes", () => {
+    const offered = configOptionsOf(withSettings)
+    expect(offers(offered, { configId: "mode", type: "id", value: "plan" })).toBe(true)
+    expect(offers(offered, { configId: "fast", type: "boolean", value: true })).toBe(true)
+    expect(offers(offered, { configId: "mode", type: "id", value: "yolo" })).toBe(false)
+    expect(offers(offered, { configId: "fast", type: "id", value: "true" })).toBe(false)
+    expect(offers(offered, { configId: "speed", type: "id", value: "fast" })).toBe(false)
+  })
+
+  it("refuses a setting that reuses the model's or effort's id, or repeats one", () => {
+    const reading = (settings: SessionModelsResponse["settings"]) =>
+      SessionModelsResponseSchema.safeParse({ ...models, settings }).success
+    const fast = { type: "boolean", configId: "fast", name: "Fast", currentValue: false } as const
+    expect(reading([fast])).toBe(true)
+    expect(reading([{ ...fast, configId: "model" }])).toBe(false)
+    expect(reading([fast, fast])).toBe(false)
+    expect(
+      reading([
+        { type: "select", configId: "mode", name: "Mode", currentValue: "x", options: [{ value: "y", name: "Y" }] },
+      ])
+    ).toBe(false)
   })
 })
 

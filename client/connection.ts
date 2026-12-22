@@ -1966,7 +1966,9 @@ export function createAcpConnection(
         (agent, options) =>
           agent.request(
             methods.agent.session.setConfigOption,
-            { sessionId, configId, type: "id", value },
+            typeof value === "boolean"
+              ? { sessionId, configId, type: "boolean", value }
+              : { sessionId, configId, type: "id", value },
             options
           ),
         { sessionId }

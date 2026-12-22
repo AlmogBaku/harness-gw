@@ -6,7 +6,7 @@ import {
   type SetSessionConfigOptionRequest,
 } from "@agentclientprotocol/sdk/experimental/v2/unstable"
 
-import type { SessionModelsResponse } from "../../protocol"
+import type { SessionModelsResponse, SessionSetting } from "../../protocol"
 
 import type { ConfigOptionsOf, ConfigWriteOf } from "./types"
 
@@ -77,6 +77,32 @@ function effortChoicesOf(
   return [...ladder.values(), { value: current, name: current }]
 }
 
+/** A runtime's own setting as the ACP config option it is offered as. */
+function settingOptionOf({
+  description,
+  category,
+  ...setting
+}: SessionSetting): SessionConfigOption {
+  const shared = {
+    configId: setting.configId,
+    name: setting.name,
+    ...(description === undefined ? {} : { description }),
+    ...(category === undefined ? {} : { category }),
+  }
+  if (setting.type === "boolean")
+    return { ...shared, type: "boolean", currentValue: setting.currentValue }
+  return {
+    ...shared,
+    type: "select",
+    currentValue: setting.currentValue,
+    options: setting.options.map(({ value, name, description: about }) => ({
+      value,
+      name,
+      ...(about === undefined ? {} : { description: about }),
+    })),
+  }
+}
+
 export const configOptionsOf = ((models) => {
   const options: SessionConfigOption[] = []
   // ACP refuses a select with no choices, so an empty catalog offers none.
@@ -103,14 +129,22 @@ export const configOptionsOf = ((models) => {
       options: effortChoicesOf(current, efforts),
     })
   }
+  // The runtime's own settings follow the model and its effort.
+  for (const setting of models.settings ?? [])
+    options.push(settingOptionOf(setting))
   return options
 }) satisfies ConfigOptionsOf
 
 export const configWriteOf = ((configId, value) => {
-  if (typeof value !== "string") return undefined
-  if (configId === MODEL_CONFIG_ID) return { selectedId: value }
-  if (configId === THOUGHT_CONFIG_ID) return { effortId: value }
-  return undefined
+  if (configId === MODEL_CONFIG_ID || configId === THOUGHT_CONFIG_ID) {
+    if (typeof value !== "string") return undefined
+    return configId === MODEL_CONFIG_ID
+      ? { selectedId: value }
+      : { effortId: value }
+  }
+  // Any other id may be one of the runtime's settings; `offers` checks it.
+  if (typeof value !== "string" && typeof value !== "boolean") return undefined
+  return { setting: { configId, value } }
 }) satisfies ConfigWriteOf
 
 /** Every value a select offers, whether flat or in groups. */

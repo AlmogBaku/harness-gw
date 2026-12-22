@@ -325,11 +325,18 @@ export type ConfigOptionsOf = (
   models: SessionModelsResponse
 ) => SessionConfigOption[]
 
-/** `config-options.ts` → `configWriteOf`; `undefined` means unknown configId. */
+/**
+ * `config-options.ts` → `configWriteOf`; `undefined` means a value no option
+ * could take. A `setting` write names an id `offers` has yet to check.
+ */
 export type ConfigWriteOf = (
   configId: string,
   value: unknown
-) => { selectedId: string } | { effortId: string } | undefined
+) =>
+  | { selectedId: string }
+  | { effortId: string }
+  | { setting: { configId: string; value: string | boolean } }
+  | undefined
 
 /**
  * All translators, injected into the agent so listeners and tests stay

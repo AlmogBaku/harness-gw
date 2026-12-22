@@ -911,6 +911,56 @@ export type GuestRuntimeCapabilitiesResponse = z.infer<
   typeof GuestRuntimeCapabilitiesResponseSchema
 >
 
+/** The `configId`s of the model and its effort, which `settings` may not reuse. */
+const MODEL_STATE_CONFIG_IDS: ReadonlySet<string> = new Set([
+  "model",
+  "thought_level",
+])
+
+const SettingNameSchema = z.string().min(1).max(256)
+const SettingDescriptionSchema = z.string().min(1).max(1_024).optional()
+
+/**
+ * One of a runtime's own Session settings, in the two shapes ACP's config
+ * options take: a select whose current value is one of its choices, or an
+ * on/off switch.
+ */
+export const SessionSettingSchema = z.discriminatedUnion("type", [
+  z
+    .strictObject({
+      type: z.literal("select"),
+      configId: IdentifierSchema,
+      name: SettingNameSchema,
+      description: SettingDescriptionSchema,
+      category: IdentifierSchema.optional(),
+      currentValue: IdentifierSchema,
+      options: z
+        .array(
+          z.strictObject({
+            value: IdentifierSchema,
+            name: SettingNameSchema,
+            description: SettingDescriptionSchema,
+          })
+        )
+        .min(1)
+        .max(256),
+    })
+    .refine(
+      ({ currentValue, options }) =>
+        options.some(({ value }) => value === currentValue),
+      { message: "currentValue is not one of the options" }
+    ),
+  z.strictObject({
+    type: z.literal("boolean"),
+    configId: IdentifierSchema,
+    name: SettingNameSchema,
+    description: SettingDescriptionSchema,
+    category: IdentifierSchema.optional(),
+    currentValue: z.boolean(),
+  }),
+])
+export type SessionSetting = z.infer<typeof SessionSettingSchema>
+
 export const SessionModelsResponseSchema = z.strictObject({
   selectedId: IdentifierSchema,
   /** The provider-reported reasoning effort of the Session; absent = provider default. */
@@ -936,20 +986,46 @@ export const SessionModelsResponseSchema = z.strictObject({
       })
     )
     .max(4_096),
+  /**
+   * The runtime's own Session settings beyond the model and its effort, such
+   * as a permission mode, offered to clients as ACP config options; absent
+   * when the runtime has none.
+   */
+  settings: z
+    .array(SessionSettingSchema)
+    .max(32)
+    .refine(
+      (settings) =>
+        new Set(settings.map(({ configId }) => configId)).size ===
+          settings.length &&
+        settings.every(({ configId }) => !MODEL_STATE_CONFIG_IDS.has(configId)),
+      { message: "duplicate or reserved setting configId" }
+    )
+    .optional(),
 })
 export type SessionModelsResponse = z.infer<typeof SessionModelsResponseSchema>
 
 /**
  * A partial update of the Session's model state: the model, its reasoning
- * effort, or both. At least one half must be present.
+ * effort, both, or one of the runtime's own `settings`. At least one part must
+ * be present.
  */
 export const SessionModelUpdateRequestSchema = z
   .strictObject({
     selectedId: IdentifierSchema.optional(),
     effortId: IdentifierSchema.optional(),
+    setting: z
+      .strictObject({
+        configId: IdentifierSchema,
+        value: z.union([IdentifierSchema, z.boolean()]),
+      })
+      .optional(),
   })
   .refine(
-    (patch) => patch.selectedId !== undefined || patch.effortId !== undefined,
+    (patch) =>
+      patch.selectedId !== undefined ||
+      patch.effortId !== undefined ||
+      patch.setting !== undefined,
     { message: "empty model update" }
   )
 export type SessionModelUpdateRequest = z.infer<

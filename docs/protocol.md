@@ -334,9 +334,12 @@ unanswered on one socket; a request past that bound is answered without
 (model → `category: "model"`, effort → `category: "thought_level"`).
 
 A Session's config options are two selects, the model and the selected
-model's thought level:
+model's thought level, followed by the runtime's own settings, when its runtime
+has some: a select or a switch (`type: "boolean"`) each, such as a permission
+mode. A setting never reuses the `model` or `thought_level` id.
 
-- A `session/set_config_option` names one of them, `type: "id"`, and a `value` it offers now: as
+- A `session/set_config_option` names one of them, `type: "id"` for a select or
+  `type: "boolean"` for a switch, and a `value` it offers now: as
   the Session's model reading holds it while a member follows the Session and
   nothing changed since, or else as one read of the runtime. Any other
   `configId`, `type` or `value` answers `-32602` and changes nothing.

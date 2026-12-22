@@ -252,7 +252,7 @@ function createFakeConnection() {
       return { messageId: "message-1" }
     },
     cancel: (sessionId) => record("cancel", sessionId),
-    async setConfigOption(sessionId, configId, value) {
+    async setConfigOption(sessionId, configId, value: string) {
       record("setConfigOption", sessionId, configId, value)
       if (configId === "session-model") model = value
       else effort = value
