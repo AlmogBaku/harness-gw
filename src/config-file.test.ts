@@ -883,6 +883,7 @@ runtime:
         kind: "acp",
         namespace: "agents",
         folder: "/home/agent",
+        template: "claude-agent",
         sandboxd: { port: 9090, tokenFile: "/run/secrets/sandboxd-token" },
       },
     }

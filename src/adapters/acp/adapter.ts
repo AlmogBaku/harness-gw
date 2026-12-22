@@ -6,7 +6,7 @@ import {
   type SessionInfo,
 } from "@agentclientprotocol/sdk/experimental/v2/unstable"
 
-import type { Clock, Logger } from "../../../lifecycle"
+import { Deadline, type Clock, type Logger } from "../../../lifecycle"
 import {
   AgentCatalogEntrySchema,
   AgentCatalogResponseSchema,
@@ -41,11 +41,20 @@ import {
   type SessionPatch,
 } from "../../core/runtime"
 import { AgentConnection } from "./agent-connection"
-import type { AgentDirectory, AgentEntry } from "./agents"
+import type {
+  AgentDirectory,
+  AgentEntry,
+  AgentFiles,
+  AgentMaker,
+} from "./agents"
 import type { AgentDialer } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
 import { configWritesOf, modelStateOf } from "./options"
+import { toolServer, ToolRefusal, type CreateAgentInput } from "./tools"
 import { AcpTurns } from "./turns"
+
+/** How long the create-Agent tool waits for a new Agent's sandbox to turn ready. */
+export const AGENT_READY_MS = 5 * 60_000
 
 const RUNTIME = { id: "acp", name: "ACP" }
 const MAX_HISTORY_PAGE = 500
@@ -59,6 +68,11 @@ export type AcpRuntimeOptions = Readonly<{
   folder: string
   logger: Logger
   clock: Clock
+  /**
+   * How the create-Agent tool makes Agents and writes their starting files.
+   * Without it, Sessions get no gateway tools.
+   */
+  creation?: Readonly<{ maker: AgentMaker; files: AgentFiles }>
 }>
 
 /** What one Session reports while no list names its status. */
@@ -285,6 +299,11 @@ export class AcpRuntime implements ServerRuntime {
           id: entry.agentId,
           name: entry.name,
           ...(entry.description ? { description: entry.description } : {}),
+          ...(entry.creator
+            ? { _meta: { aos: { role: "creator" } } }
+            : entry.creatorSessionId
+              ? { _meta: { aos: { creatorSessionId: entry.creatorSessionId } } }
+              : {}),
         },
         visibility: "visible",
         selectable: true,
@@ -681,10 +700,133 @@ export class AcpRuntime implements ServerRuntime {
         logger: this.#options.logger,
         clock: this.#options.clock,
         budget: this.#budget,
+        ...(this.#options.creation
+          ? {
+              tools: (session: () => string | undefined) =>
+                toolServer((input, signal) => {
+                  const sessionId = session()
+                  if (!sessionId)
+                    throw new ToolRefusal("The Session is not open yet.")
+                  return this.#createAgent(agentId, sessionId, input, signal)
+                }),
+            }
+          : {}),
       })
       this.#connections.set(agentId, connection)
     }
     return connection
+  }
+
+  /**
+   * The create-Agent tool of a Session of Agent `agentId`. An invited Session
+   * is refused. The Session's operator approves the call in its running turn;
+   * then the Agent is made, and its starting files are written once its
+   * sandbox is ready.
+   */
+  async #createAgent(
+    agentId: string,
+    sessionId: string,
+    input: CreateAgentInput,
+    signal: AbortSignal
+  ): Promise<string> {
+    const { maker, files } = this.#options.creation!
+    if (await this.#invitedSession(agentId, sessionId))
+      throw new ToolRefusal(
+        "Creating an Agent is not available in a Session a guest was invited to."
+      )
+    const paths = input.files.map(({ path }) => path)
+    const approval = await this.#connection(agentId).approve(
+      sessionId,
+      {
+        title: `Create the Agent "${input.name}"`,
+        description: [
+          input.description,
+          paths.length
+            ? `Starting files: ${paths.join(", ")}`
+            : "No starting files",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      },
+      signal
+    )
+    if (approval === "absent")
+      throw new ToolRefusal(
+        "Creating an Agent needs the approval of the person in this Session, and no turn of theirs runs now."
+      )
+    if (approval === "denied")
+      throw new ToolRefusal(
+        "The person in this Session did not approve creating the Agent."
+      )
+    let created: string
+    try {
+      created = await maker.create({
+        name: input.name,
+        ...(input.description ? { description: input.description } : {}),
+        creatorSessionId: sessionId,
+      })
+    } catch (err) {
+      this.#options.logger.warn({ err, agentId }, "acp.agent.create_failed")
+      throw new ToolRefusal(
+        "The Agent could not be created from the operator's template."
+      )
+    }
+    try {
+      await files.write(await this.#ready(created, signal), input.files, signal)
+    } catch (err) {
+      this.#options.logger.warn(
+        { err, agentId: created },
+        "acp.agent.files_failed"
+      )
+      throw new ToolRefusal(
+        `The Agent ${created} was created, but it did not turn ready or its starting files could not be written.`
+      )
+    }
+    return `Created the Agent "${input.name}" as ${created}. It is ready, with ${paths.length} starting files.`
+  }
+
+  /** Whether a guest's invitation opened the Session. */
+  async #invitedSession(agentId: string, sessionId: string) {
+    for (const [key, made] of this.#invited)
+      if (
+        key.startsWith(`${agentId}\u0000`) &&
+        (await made.catch(() => undefined)) === sessionId
+      )
+        return true
+    const listed = (await this.#sessions(agentId)).find(
+      ({ id }) => id === sessionId
+    )
+    return listed?.title?.startsWith(inviteSessionKey("")) ?? false
+  }
+
+  /** The host of the Agent once its sandbox is ready, within `AGENT_READY_MS`. */
+  async #ready(agentId: string, signal: AbortSignal): Promise<string> {
+    using deadline = new Deadline(AGENT_READY_MS, this.#options.clock, signal)
+    const aborted = new Promise<never>((_, reject) => {
+      if (deadline.signal.aborted) reject(deadline.signal.reason)
+      deadline.signal.addEventListener(
+        "abort",
+        () => reject(deadline.signal.reason),
+        { once: true }
+      )
+    })
+    aborted.catch(() => {})
+    let wake = () => {}
+    const stop = this.#options.directory.watch(() => wake())
+    try {
+      for (;;) {
+        const changed = new Promise<void>((resolve) => {
+          wake = resolve
+        })
+        const entry = (await this.#agents()).find(
+          (agent) => agent.agentId === agentId
+        )
+        if (entry?.host) return entry.host
+        await Promise.race([changed, aborted])
+      }
+    } finally {
+      stop()
+    }
   }
 
   /** Lets go of the connection of every Agent the directory no longer lists. */

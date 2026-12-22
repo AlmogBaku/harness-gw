@@ -5,8 +5,8 @@ import { readSecretFile } from "../../secrets"
 import { coordinatedRuntime } from "../create-coordinator"
 import type { RuntimeServices } from "../create-runtime"
 import { AcpRuntime } from "./adapter"
-import { createKubernetesDirectory } from "./kubernetes"
-import { createSandboxdDialer } from "./sandboxd"
+import { createKubernetesDirectory, createKubernetesMaker } from "./kubernetes"
+import { createSandboxdDialer, createSandboxdFiles } from "./sandboxd"
 
 export type AcpRuntimeConfig = Extract<RuntimeConfig, { kind: "acp" }>
 
@@ -35,6 +35,20 @@ export async function createAcpRuntime(
     folder: config.folder,
     logger,
     clock: defaultClock,
+    ...(config.template
+      ? {
+          creation: {
+            maker: createKubernetesMaker({
+              namespace: config.namespace,
+              template: config.template,
+            }),
+            files: createSandboxdFiles({
+              port: config.sandboxd.filesPort,
+              token,
+            }),
+          },
+        }
+      : {}),
   })
   return coordinatedRuntime(
     config.id,

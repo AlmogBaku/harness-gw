@@ -2,6 +2,7 @@ import { ndJsonStream } from "@agentclientprotocol/sdk/experimental/v2/unstable"
 import * as grpc from "@grpc/grpc-js"
 import * as protoLoader from "@grpc/proto-loader"
 import { isIPv6 } from "node:net"
+import type { AgentFiles } from "./agents"
 import type { AgentDialer, AgentProcess } from "./connection"
 import descriptor from "./vendor/process.json"
 
@@ -180,4 +181,42 @@ function unary(start: (done: Done) => void): Promise<void> {
   return new Promise((resolve, reject) =>
     start((error) => (error ? reject(error) : resolve()))
   )
+}
+
+export type SandboxdFilesOptions = Readonly<{
+  /** The port sandboxd's file service answers on in every sandbox. */
+  port: number
+  /** The bearer token sandboxd accepts, read again on every write. */
+  token: () => Promise<string>
+}>
+
+/**
+ * Writes files through sandboxd's file service, `PUT /v1/files/{path}`, which
+ * resolves each path inside sandboxd's root and makes its missing folders.
+ * Each write is create-only: a file that exists already fails the write.
+ */
+export function createSandboxdFiles(options: SandboxdFilesOptions): AgentFiles {
+  return {
+    async write(host, files, signal) {
+      const origin = `http://${isIPv6(host) ? `[${host}]` : host}:${options.port}`
+      for (const file of files) {
+        const path = file.path.split("/").map(encodeURIComponent).join("/")
+        const response = await fetch(`${origin}/v1/files/${path}`, {
+          method: "PUT",
+          headers: {
+            authorization: `Bearer ${await options.token()}`,
+            "content-type": "application/octet-stream",
+            "if-none-match": "*",
+          },
+          body: file.content,
+          ...(signal ? { signal } : {}),
+        })
+        await response.body?.cancel()
+        if (response.status !== 204)
+          throw new Error(
+            `sandboxd answered ${response.status} writing ${file.path}`
+          )
+      }
+    },
+  }
 }

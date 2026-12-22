@@ -359,8 +359,20 @@ export const GATEWAY_ENV_OVERRIDES: readonly GatewayEnvOverride[] = [
     appliesWhen: "acp",
   },
   {
+    path: ["runtime", "template"],
+    suffix: "RUNTIME_TEMPLATE",
+    type: "string",
+    appliesWhen: "acp",
+  },
+  {
     path: ["runtime", "sandboxd", "port"],
     suffix: "RUNTIME_SANDBOXD_PORT",
+    type: "int",
+    appliesWhen: "acp",
+  },
+  {
+    path: ["runtime", "sandboxd", "filesPort"],
+    suffix: "RUNTIME_SANDBOXD_FILES_PORT",
     type: "int",
     appliesWhen: "acp",
   },

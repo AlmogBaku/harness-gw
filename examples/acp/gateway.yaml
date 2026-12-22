@@ -1,14 +1,16 @@
 # The gateway's side of the reference deployment (docs/runtimes/acp.md): it
-# runs in its own namespace, reads the Agents' Sandboxes and nothing else, and
-# reaches each Agent's sandboxd at its pod address. Create the `harness-gw`
-# namespace, the ConfigMap and the Secret it names first.
+# runs in its own namespace, reads the Agents' Sandboxes and creates new ones
+# from the template, and reaches each Agent's sandboxd at its pod address.
+# Create the `harness-gw` namespace, the ConfigMap and the Secret it names
+# first.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: harness-gw
   namespace: harness-gw
 ---
-# Read the Agents' Sandboxes in their namespace. No pods, no Secrets.
+# Read the Agents' Sandboxes in their namespace, and create one from the
+# template for the create-Agent tool. No pods, no Secrets, no deletes.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -17,7 +19,10 @@ metadata:
 rules:
   - apiGroups: [agents.x-k8s.io]
     resources: [sandboxes]
-    verbs: [get, list, watch]
+    verbs: [get, list, watch, create]
+  - apiGroups: [extensions.agents.x-k8s.io]
+    resources: [sandboxtemplates]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -293,9 +293,19 @@ const RuntimeSchema = z.discriminatedUnion("kind", [
       .min(1)
       .max(64)
       .default(["claude-agent-acp"]),
+    /**
+     * The SandboxTemplate in `namespace` that the create-Agent tool copies
+     * for each new Agent. Without it, Sessions get no gateway tools.
+     */
+    template: z
+      .string()
+      .regex(/^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$/u)
+      .optional(),
     /** Each sandbox's process service, which starts the agent program. */
     sandboxd: z.strictObject({
       port: z.number().int().min(1).max(65_535).default(9090),
+      /** sandboxd's file service, which writes a new Agent's starting files. */
+      filesPort: z.number().int().min(1).max(65_535).default(8080),
       tokenFile: AbsoluteSecretFileSchema,
     }),
   }),

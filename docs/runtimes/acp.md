@@ -12,7 +12,8 @@ aos-ui ──ACP v2──► harness-gw ──sandboxd (gRPC): start, stdin, std
                        │                                                 sandboxd
                        │                                                 └► claude-agent-acp
                        │                                                    └► Claude Code
-                       └──Kubernetes API: list and watch Sandboxes
+                       ├──Kubernetes API: list, watch and create Sandboxes
+                       └──sandboxd (REST): write a new Agent's starting files
 ```
 
 The gateway stores nothing of its own. Sessions, their history and Claude
@@ -33,7 +34,8 @@ address, which a host outside the cluster cannot route to.
 ## Deploy on k3d or k3s
 
 The reference deployment is `examples/acp/`: the Agent image, the Agents'
-namespace with one Agent (`agents.yaml`), and the gateway (`gateway.yaml`).
+namespace with the template, one Agent and the creator Agent (`agents.yaml`),
+and the gateway (`gateway.yaml`).
 With k3s, install it by its own instructions and skip the `k3d` lines; push
 the image to a registry the cluster pulls from in place of the import.
 
@@ -77,8 +79,9 @@ What the reference deployment holds:
 
 | Part                        | What it does                                                                                                                            |
 | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| The gateway's Role          | `get`, `list` and `watch` on `sandboxes` in the Agents' namespace. No pods, no Secrets, no other namespace.                             |
-| `sandboxd-from-gateway`     | A NetworkPolicy: only the gateway's pods reach an Agent's sandboxd port. Every other way in is closed.                                  |
+| The gateway's Role          | `get`, `list`, `watch` and `create` on `sandboxes`, and `get` on `sandboxtemplates`, in the Agents' namespace. No pods, no Secrets.     |
+| `sandboxd-from-gateway`     | A NetworkPolicy: only the gateway's pods reach an Agent's sandboxd ports. Every other way in is closed.                                 |
+| `claude-agent`              | The SandboxTemplate each new Agent copies. Its own NetworkPolicy is off, because it would not cover the Sandboxes the gateway creates.  |
 | The gateway's NetworkPolicy | No pod reaches the operator listener, which has no authentication of its own. `kubectl port-forward` still does.                        |
 | `sandboxd-token`            | The bearer token sandboxd requires. The image starts sandboxd only with its token file.                                                 |
 | `claude-credential`         | Claude Code's credential, in the Agents' namespace only. The gateway's configuration and logs never hold it.                            |
@@ -93,6 +96,10 @@ What the reference deployment holds:
 - The Agent's id is the Sandbox's name. Its name is the
   `harness-gw.dev/name` annotation, else the Sandbox's name, and its
   description is the `harness-gw.dev/description` annotation.
+- The gateway sets the Agent's `_meta.aos.role` to `"creator"` from the
+  `harness-gw.dev/role: creator` annotation, and its
+  `_meta.aos.creatorSessionId` from the `harness-gw.dev/creator-session`
+  annotation.
 - To add an Agent, apply another Sandbox like the one in `agents.yaml`. The
   gateway watches the namespace, and the Agent appears without a restart.
 - Agents are read-only in the catalog: a rename, icon, order or archive is
@@ -101,6 +108,46 @@ What the reference deployment holds:
 - Delete the pod and agent-sandbox starts a new one on the same volume, with
   the Agent's home and its Sessions. Delete the Sandbox and the Agent goes
   away; what becomes of its volume is agent-sandbox's choice.
+
+## Create an Agent
+
+With `runtime.template` set, every Session gets the gateway's tool server,
+which claude-agent-acp names `harness-gw`. Its one tool, `create_agent`
+(`mcp__harness-gw__create_agent` to Claude Code), creates an Agent from a
+name, a description and starting files.
+
+- The person approves every call, in the turn that made it, whatever Claude
+  Code's permission mode. Claude Code may ask first under its own permission
+  rules. When no turn of the person's runs, as for a subagent that works on
+  after its turn, the call is refused.
+- A Session a guest was invited to cannot create an Agent.
+- The gateway creates a Sandbox with the template's pod template, volumes and
+  service, labelled and named as an Agent, and waits up to 5 minutes for it to
+  turn ready. Nothing in the call can change the image, the resources or the
+  environment.
+- The starting files go into the new Agent's home through sandboxd's file
+  service. A path is relative to the home, and an existing file is never
+  overwritten. Starting files are the way to give the Agent its
+  `CLAUDE.md`, `.claude/settings.json`, custom agents in `.claude/agents/`
+  and skills in `.claude/skills/`.
+- The new Agent records the Session that created it, which aos-ui shows as
+  the Agent's creator.
+
+The gateway deletes nothing. To remove an Agent, delete its Sandbox.
+
+### The creator Agent
+
+aos-ui's New Agent opens a Session on the creator Agent: the Sandbox
+annotated `harness-gw.dev/role: creator`, which aos-ui keeps out of the
+roster. `agents.yaml` holds one. Give it aos-ui's agent creator skill, which
+interviews the person and then calls `create_agent`:
+
+```bash
+# The Agent's pod has its Sandbox's name.
+kubectl -n agents exec agent-creator -- mkdir -p /home/agent/.claude/skills
+kubectl -n agents cp /absolute/path/to/aos-ui/shared/agent-creator \
+  agent-creator:/home/agent/.claude/skills/aos-agent-creator
+```
 
 ## The connection to an Agent
 
@@ -160,7 +207,8 @@ gateway reads them with `session/options`. A custom agent is a file in
 `.claude/agents/` in the Agent's home; a Session opened after the file is
 there offers it as the `agent` setting.
 
-Approvals offer once, always and deny. Claude Code's own permission mode, set
+Claude Code's approvals offer once, always and deny; the gateway's own approval
+of a new Agent offers once and deny. Claude Code's own permission mode, set
 in its settings in the Agent's home or picked as the mode setting, decides
 which tools ask. A question the agent asks with a form shows as a question; a
 question that asks the person to open a URL is cancelled.
@@ -183,6 +231,6 @@ bunx vitest run src/adapters/acp
 ```
 
 The tests run both contract suites against an in-memory ACP agent, sandboxd's
-process service against a fake of it, and the Agent list against a fake
-Kubernetes API. Live acceptance needs a cluster, an Agent image and a real
-Claude credential.
+process service and file service against fakes of them, and the Agent list
+and Agent creation against a fake Kubernetes API. Live acceptance needs a
+cluster, an Agent image and a real Claude credential.

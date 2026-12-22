@@ -11,7 +11,7 @@ import { z } from "zod"
 import { backoffDelay } from "../../../lifecycle"
 import { LINK_BACKOFF } from "../../core/limits"
 import { callEach } from "../../core/listeners"
-import type { AgentDirectory, AgentEntry } from "./agents"
+import type { AgentDirectory, AgentEntry, AgentMaker } from "./agents"
 
 /** The label that makes a Sandbox one of the gateway's Agents, set to `true`. */
 export const AGENT_LABEL = "harness-gw.dev/agent"
@@ -19,6 +19,10 @@ export const AGENT_LABEL = "harness-gw.dev/agent"
 export const NAME_ANNOTATION = "harness-gw.dev/name"
 /** The annotation holding an Agent's description, when it has one. */
 export const DESCRIPTION_ANNOTATION = "harness-gw.dev/description"
+/** The annotation that marks the creator Agent, set to `creator`. */
+export const ROLE_ANNOTATION = "harness-gw.dev/role"
+/** The annotation naming the Session whose create-Agent call made the Agent. */
+export const CREATOR_SESSION_ANNOTATION = "harness-gw.dev/creator-session"
 
 const AGENT_SELECTOR = `${AGENT_LABEL}=true`
 
@@ -28,6 +32,25 @@ const SANDBOXES = {
   version: "v1beta1",
   plural: "sandboxes",
 } as const
+
+/** agent-sandbox's SandboxTemplate resource. */
+const TEMPLATES = {
+  group: "extensions.agents.x-k8s.io",
+  version: "v1beta1",
+  plural: "sandboxtemplates",
+} as const
+
+/**
+ * The workload fields a SandboxTemplate shares with a Sandbox, its blueprint,
+ * as agent-sandbox's own claim controller copies them.
+ */
+const BLUEPRINT = [
+  "podTemplate",
+  "volumeClaimTemplates",
+  "persistentVolumeClaimRetentionPolicy",
+  "service",
+  "failedPodPolicy",
+] as const
 
 /** A failure this long after the one before it backs off from the start. */
 const BACKOFF_RESET_MS = 60_000
@@ -60,12 +83,15 @@ function entryOf(object: unknown): AgentEntry | undefined {
     ({ type, status }) => type === "Ready" && status === "True"
   )
   const host = ready ? status?.podIPs?.[0] : undefined
+  const creatorSessionId = annotations[CREATOR_SESSION_ANNOTATION]
   return {
     agentId: metadata.name,
     name: annotations[NAME_ANNOTATION] || metadata.name,
     ...(description !== undefined && { description }),
     revision: metadata.resourceVersion,
     ...(host !== undefined && { host }),
+    ...(annotations[ROLE_ANNOTATION] === "creator" && { creator: true }),
+    ...(creatorSessionId && { creatorSessionId }),
   }
 }
 
@@ -210,6 +236,89 @@ export function createKubernetesDirectory({
       listeners.clear()
       firstSync.reject(new Error("The Agent directory is closed"))
       informer.stop().catch(() => {})
+    },
+  }
+}
+
+export type KubernetesMakerOptions = Readonly<{
+  namespace: string
+  /** The operator's SandboxTemplate in `namespace` that each new Agent copies. */
+  template: string
+  kubeConfig?: KubeConfig
+}>
+
+const templateSchema = z.object({
+  spec: z.looseObject({
+    podTemplate: z.looseObject({
+      metadata: z.looseObject({}).optional(),
+    }),
+  }),
+})
+
+const createdSchema = z.object({
+  metadata: z.object({ name: z.string().min(1) }),
+})
+
+/** A Sandbox name's start for an Agent's name: lowercase, at most 40 long. */
+function namePrefix(name: string) {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "-")
+    .slice(0, 40)
+    .replace(/^-+|-+$/gu, "")
+  return `${slug || "agent"}-`
+}
+
+/**
+ * Makes each Agent as a Sandbox of its own, labelled {@link AGENT_LABEL}, with
+ * the template's blueprint copied whole and the Agent's name, description and
+ * creating Session as annotations. Kubernetes completes the name. The pod gets
+ * the label too, so the policies that select Agents select it.
+ */
+export function createKubernetesMaker({
+  namespace,
+  template,
+  kubeConfig = defaultKubeConfig(),
+}: KubernetesMakerOptions): AgentMaker {
+  const api = kubeConfig.makeApiClient(CustomObjectsApi)
+  return {
+    async create({ name, description, creatorSessionId }) {
+      const { spec } = templateSchema.parse(
+        await api.getNamespacedCustomObject({
+          ...TEMPLATES,
+          namespace,
+          name: template,
+        })
+      )
+      const blueprint: Record<string, unknown> = {}
+      for (const field of BLUEPRINT)
+        if (spec[field] !== undefined)
+          blueprint[field] = structuredClone(spec[field])
+      const podTemplate = blueprint.podTemplate as typeof spec.podTemplate
+      const labels = (podTemplate.metadata?.labels ?? {}) as object
+      podTemplate.metadata = {
+        ...podTemplate.metadata,
+        labels: { ...labels, [AGENT_LABEL]: "true" },
+      }
+      const created = await api.createNamespacedCustomObject({
+        ...SANDBOXES,
+        namespace,
+        body: {
+          apiVersion: `${SANDBOXES.group}/${SANDBOXES.version}`,
+          kind: "Sandbox",
+          metadata: {
+            generateName: namePrefix(name),
+            labels: { [AGENT_LABEL]: "true" },
+            annotations: {
+              [NAME_ANNOTATION]: name,
+              ...(description ? { [DESCRIPTION_ANNOTATION]: description } : {}),
+              [CREATOR_SESSION_ANNOTATION]: creatorSessionId,
+            },
+          },
+          spec: blueprint,
+        },
+      })
+      return createdSchema.parse(created).metadata.name
     },
   }
 }
