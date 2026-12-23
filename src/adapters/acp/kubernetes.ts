@@ -1,7 +1,10 @@
 import {
+  ApiException,
   CustomObjectsApi,
   KubeConfig,
   ListWatch,
+  PatchStrategy,
+  setHeaderOptions,
   Watch,
   type KubernetesListObject,
   type KubernetesObject,
@@ -11,7 +14,13 @@ import { z } from "zod"
 import { backoffDelay } from "../../../lifecycle"
 import { LINK_BACKOFF } from "../../core/limits"
 import { callEach } from "../../core/listeners"
-import type { AgentDirectory, AgentEntry, AgentMaker } from "./agents"
+import type {
+  AgentDirectory,
+  AgentEntry,
+  AgentMaker,
+  AgentSchedules,
+  Schedule,
+} from "./agents"
 
 /** The label that makes a Sandbox one of the gateway's Agents, set to `true`. */
 export const AGENT_LABEL = "harness-gw.dev/agent"
@@ -23,6 +32,8 @@ export const DESCRIPTION_ANNOTATION = "harness-gw.dev/description"
 export const ROLE_ANNOTATION = "harness-gw.dev/role"
 /** The annotation naming the Session whose create-Agent call made the Agent. */
 export const CREATOR_SESSION_ANNOTATION = "harness-gw.dev/creator-session"
+/** The annotation holding an Agent's schedules, as a JSON array. */
+export const SCHEDULES_ANNOTATION = "harness-gw.dev/schedules"
 
 const AGENT_SELECTOR = `${AGENT_LABEL}=true`
 
@@ -72,6 +83,28 @@ const sandboxSchema = z.object({
     .optional(),
 })
 
+/** One stored schedule, as the schedule tools write it. */
+const scheduleSchema = z.object({
+  id: z.string().min(1),
+  cron: z.string().min(1),
+  timezone: z.string().min(1),
+  title: z.string().min(1),
+  prompt: z.string().min(1),
+  agent: z.string().min(1).optional(),
+})
+
+/** The schedules an annotation holds; none for one missing or malformed. */
+function schedulesOf(annotations: Record<string, string> = {}): Schedule[] {
+  const stored = annotations[SCHEDULES_ANNOTATION]
+  if (!stored) return []
+  try {
+    const parsed = z.array(scheduleSchema).safeParse(JSON.parse(stored))
+    return parsed.success ? parsed.data : []
+  } catch {
+    return []
+  }
+}
+
 /** One Sandbox as its entry, or `undefined` for one malformed. */
 function entryOf(object: unknown): AgentEntry | undefined {
   const parsed = sandboxSchema.safeParse(object)
@@ -84,6 +117,7 @@ function entryOf(object: unknown): AgentEntry | undefined {
   )
   const host = ready ? status?.podIPs?.[0] : undefined
   const creatorSessionId = annotations[CREATOR_SESSION_ANNOTATION]
+  const schedules = schedulesOf(annotations)
   return {
     agentId: metadata.name,
     name: annotations[NAME_ANNOTATION] || metadata.name,
@@ -92,6 +126,7 @@ function entryOf(object: unknown): AgentEntry | undefined {
     ...(host !== undefined && { host }),
     ...(annotations[ROLE_ANNOTATION] === "creator" && { creator: true }),
     ...(creatorSessionId && { creatorSessionId }),
+    ...(schedules.length > 0 && { schedules }),
   }
 }
 
@@ -319,6 +354,65 @@ export function createKubernetesMaker({
         },
       })
       return createdSchema.parse(created).metadata.name
+    },
+  }
+}
+
+export type KubernetesSchedulesOptions = Readonly<{
+  namespace: string
+  kubeConfig?: KubeConfig
+}>
+
+/**
+ * Keeps each Agent's schedules in an annotation on its Sandbox. An update
+ * reads the Sandbox, then patches it at the version it read, so a write that
+ * landed between the two is never lost: the update reads again, once.
+ */
+export function createKubernetesSchedules({
+  namespace,
+  kubeConfig = defaultKubeConfig(),
+}: KubernetesSchedulesOptions): AgentSchedules {
+  const api = kubeConfig.makeApiClient(CustomObjectsApi)
+  return {
+    async update(agentId, change) {
+      for (let attempt = 1; ; attempt += 1) {
+        const { metadata } = sandboxSchema.parse(
+          await api.getNamespacedCustomObject({
+            ...SANDBOXES,
+            namespace,
+            name: agentId,
+          })
+        )
+        const schedules = change(schedulesOf(metadata.annotations))
+        try {
+          await api.patchNamespacedCustomObject(
+            {
+              ...SANDBOXES,
+              namespace,
+              name: agentId,
+              body: {
+                metadata: {
+                  resourceVersion: metadata.resourceVersion,
+                  annotations: {
+                    [SCHEDULES_ANNOTATION]:
+                      schedules.length > 0 ? JSON.stringify(schedules) : null,
+                  },
+                },
+              },
+            },
+            setHeaderOptions("Content-Type", PatchStrategy.MergePatch)
+          )
+          return schedules
+        } catch (error) {
+          if (
+            attempt === 1 &&
+            error instanceof ApiException &&
+            error.code === 409
+          )
+            continue
+          throw error
+        }
+      }
     },
   }
 }

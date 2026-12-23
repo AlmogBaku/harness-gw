@@ -46,15 +46,27 @@ import type {
   AgentEntry,
   AgentFiles,
   AgentMaker,
+  AgentSchedules,
+  Schedule,
 } from "./agents"
 import type { AgentDialer } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
 import { configWritesOf, modelStateOf } from "./options"
-import { toolServer, ToolRefusal, type CreateAgentInput } from "./tools"
+import { nextRun, type SessionOpener } from "./schedules"
+import {
+  toolServer,
+  ToolRefusal,
+  type CreateAgentInput,
+  type CreateScheduleInput,
+  type GatewayTools,
+  type OpenSessionInput,
+} from "./tools"
 import { AcpTurns } from "./turns"
 
 /** How long the create-Agent tool waits for a new Agent's sandbox to turn ready. */
 export const AGENT_READY_MS = 5 * 60_000
+/** The most schedules one Agent keeps. */
+export const MAX_SCHEDULES = 32
 
 const RUNTIME = { id: "acp", name: "ACP" }
 const MAX_HISTORY_PAGE = 500
@@ -70,10 +82,19 @@ export type AcpRuntimeOptions = Readonly<{
   clock: Clock
   /**
    * How the create-Agent tool makes Agents and writes their starting files.
-   * Without it, Sessions get no gateway tools.
+   * Without it, Sessions get no create-Agent tool.
    */
   creation?: Readonly<{ maker: AgentMaker; files: AgentFiles }>
+  /** Where the schedule tools keep schedules; without it, they are not served. */
+  schedules?: AgentSchedules
+  /** How the open-Session tool opens a Session; without it, it is not served. */
+  open?: SessionOpener
 }>
+
+/** A schedule's next run after now, as an ISO time, or `never`. */
+function nextRunOf(schedule: Schedule) {
+  return nextRun(schedule, new Date())?.toISOString() ?? "never"
+}
 
 /** What one Session reports while no list names its status. */
 type SessionState = Pick<Session, "status">
@@ -700,15 +721,12 @@ export class AcpRuntime implements ServerRuntime {
         logger: this.#options.logger,
         clock: this.#options.clock,
         budget: this.#budget,
-        ...(this.#options.creation
+        ...(this.#options.creation ||
+        this.#options.schedules ||
+        this.#options.open
           ? {
               tools: (session: () => string | undefined) =>
-                toolServer((input, signal) => {
-                  const sessionId = session()
-                  if (!sessionId)
-                    throw new ToolRefusal("The Session is not open yet.")
-                  return this.#createAgent(agentId, sessionId, input, signal)
-                }),
+                toolServer(this.#tools(agentId, session)),
             }
           : {}),
       })
@@ -718,10 +736,103 @@ export class AcpRuntime implements ServerRuntime {
   }
 
   /**
-   * The create-Agent tool of a Session of Agent `agentId`. An invited Session
-   * is refused. The Session's operator approves the call in its running turn;
-   * then the Agent is made, and its starting files are written once its
-   * sandbox is ready.
+   * The gateway's tools for one Session of Agent `agentId`, each acting on
+   * that Agent only. A call is refused before the gateway knows the Session.
+   * A Session a guest's invitation opened may call only `open_session`, so an
+   * interview there can report to the operator in a Session of its own.
+   */
+  #tools(agentId: string, session: () => string | undefined): GatewayTools {
+    const { creation, schedules, open } = this.#options
+    const known = () => {
+      const sessionId = session()
+      if (!sessionId) throw new ToolRefusal("The Session is not open yet.")
+      return sessionId
+    }
+    const caller = async () => {
+      const sessionId = known()
+      if (await this.#invitedSession(agentId, sessionId))
+        throw new ToolRefusal(
+          "A Session a guest was invited to can only open a Session."
+        )
+      return sessionId
+    }
+    return {
+      ...(creation && {
+        createAgent: async (input: CreateAgentInput, signal: AbortSignal) =>
+          this.#createAgent(agentId, await caller(), input, signal),
+      }),
+      ...(schedules && {
+        createSchedule: async (input: CreateScheduleInput) => {
+          await caller()
+          const schedule: Schedule = { id: crypto.randomUUID(), ...input }
+          await this.#saveSchedules(agentId, schedules, (current) => {
+            if (current.length >= MAX_SCHEDULES)
+              throw new ToolRefusal(
+                `This Agent has ${MAX_SCHEDULES} schedules, the most it keeps. Delete one first.`
+              )
+            return [...current, schedule]
+          })
+          return `Created the schedule ${schedule.id}. Its next run is ${nextRunOf(schedule)}.`
+        },
+        listSchedules: async () => {
+          await caller()
+          const { schedules: listed = [] } = await this.#agent(agentId)
+          if (listed.length === 0) return "This Agent has no schedules."
+          return JSON.stringify(
+            listed.map((schedule) => ({
+              ...schedule,
+              nextRun: nextRunOf(schedule),
+            })),
+            null,
+            2
+          )
+        },
+        deleteSchedule: async ({ id }: { id: string }) => {
+          await caller()
+          await this.#saveSchedules(agentId, schedules, (current) => {
+            if (!current.some((schedule) => schedule.id === id))
+              throw new ToolRefusal(`This Agent has no schedule ${id}.`)
+            return current.filter((schedule) => schedule.id !== id)
+          })
+          return `Deleted the schedule ${id}.`
+        },
+      }),
+      ...(open && {
+        openSession: async (input: OpenSessionInput) => {
+          known()
+          try {
+            const sessionId = await open(agentId, input)
+            return `Opened the Session "${input.title}" as ${sessionId}. Its first turn runs now.`
+          } catch (err) {
+            this.#options.logger.warn(
+              { err, agentId },
+              "acp.session.open_failed"
+            )
+            throw err
+          }
+        },
+      }),
+    }
+  }
+
+  async #saveSchedules(
+    agentId: string,
+    schedules: AgentSchedules,
+    change: (current: readonly Schedule[]) => readonly Schedule[]
+  ) {
+    try {
+      await schedules.update(agentId, change)
+    } catch (err) {
+      if (!(err instanceof ToolRefusal))
+        this.#options.logger.warn({ err, agentId }, "acp.schedule.save_failed")
+      throw err
+    }
+  }
+
+  /**
+   * The create-Agent tool. The Session's operator approves the call in its
+   * running turn; then the Agent is made, and its starting files are written
+   * once its sandbox is ready.
    */
   async #createAgent(
     agentId: string,
@@ -730,10 +841,6 @@ export class AcpRuntime implements ServerRuntime {
     signal: AbortSignal
   ): Promise<string> {
     const { maker, files } = this.#options.creation!
-    if (await this.#invitedSession(agentId, sessionId))
-      throw new ToolRefusal(
-        "Creating an Agent is not available in a Session a guest was invited to."
-      )
     const paths = input.files.map(({ path }) => path)
     const approval = await this.#connection(agentId).approve(
       sessionId,

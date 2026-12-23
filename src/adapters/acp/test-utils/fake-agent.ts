@@ -38,6 +38,8 @@ type StoredSession = {
   effort: string
   mode: string
   ultracode: boolean
+  /** The custom agent the Session runs as. */
+  agent: string
   systemPrompt?: unknown
 }
 
@@ -58,6 +60,10 @@ const EFFORTS = [
 const MODES = [
   { value: "default", name: "Default" },
   { value: "plan", name: "Plan" },
+]
+const AGENTS = [
+  { value: "default", name: "Default" },
+  { value: "reviewer", name: "Reviewer" },
 ]
 
 function configOptions(session: StoredSession) {
@@ -92,6 +98,13 @@ function configOptions(session: StoredSession) {
       category: "model_config",
       type: "boolean",
       currentValue: session.ultracode,
+    },
+    {
+      configId: "agent",
+      name: "Agent",
+      type: "select",
+      currentValue: session.agent,
+      options: AGENTS,
     },
   ]
 }
@@ -147,6 +160,7 @@ export function fakeAgent({
       effort: "low",
       mode: "default",
       ultracode: false,
+      agent: "default",
     }
     sessions.set(session.sessionId, session)
     return session
@@ -336,6 +350,7 @@ export function fakeAgent({
         if (params.configId === "mode") session.mode = value
         if (params.configId === "ultracode")
           session.ultracode = params.value === true
+        if (params.configId === "agent") session.agent = value
         return { configOptions: configOptions(session) } as never
       })
       .onRequest(methods.agent.session.prompt, async ({ params }) => {

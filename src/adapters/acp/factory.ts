@@ -5,14 +5,25 @@ import { readSecretFile } from "../../secrets"
 import { coordinatedRuntime } from "../create-coordinator"
 import type { RuntimeServices } from "../create-runtime"
 import { AcpRuntime } from "./adapter"
-import { createKubernetesDirectory, createKubernetesMaker } from "./kubernetes"
+import {
+  createKubernetesDirectory,
+  createKubernetesMaker,
+  createKubernetesSchedules,
+} from "./kubernetes"
 import { createSandboxdDialer, createSandboxdFiles } from "./sandboxd"
+import {
+  coordinatorOpener,
+  ScheduleRunner,
+  type SessionOpener,
+} from "./schedules"
 
 export type AcpRuntimeConfig = Extract<RuntimeConfig, { kind: "acp" }>
 
 /**
  * The `acp` runtime on Kubernetes: the labelled Sandboxes of one namespace
- * are its Agents, and sandboxd in each starts its agent program.
+ * are its Agents, and sandboxd in each starts its agent program. Sessions
+ * that the open-Session tool and the schedules open run through the
+ * instance's coordinator, as an operator's would.
  */
 export async function createAcpRuntime(
   config: AcpRuntimeConfig,
@@ -24,8 +35,12 @@ export async function createAcpRuntime(
   // once here so a missing file still fails the start.
   const token = () => readToken(config.sandboxd.tokenFile)
   await token()
+  const directory = createKubernetesDirectory({ namespace: config.namespace })
+  let opener: SessionOpener = () =>
+    Promise.reject(new Error("The runtime is not started yet"))
+  const open: SessionOpener = (agentId, opening) => opener(agentId, opening)
   const runtime = new AcpRuntime({
-    directory: createKubernetesDirectory({ namespace: config.namespace }),
+    directory,
     dialer: createSandboxdDialer({
       port: config.sandboxd.port,
       token,
@@ -35,6 +50,8 @@ export async function createAcpRuntime(
     folder: config.folder,
     logger,
     clock: defaultClock,
+    schedules: createKubernetesSchedules({ namespace: config.namespace }),
+    open,
     ...(config.template
       ? {
           creation: {
@@ -50,10 +67,25 @@ export async function createAcpRuntime(
         }
       : {}),
   })
-  return coordinatedRuntime(
+  const runner = new ScheduleRunner({
+    directory,
+    open,
+    clock: defaultClock,
+    logger,
+  })
+  const instance = coordinatedRuntime(
     config.id,
-    { runtime, close: () => runtime.close() },
+    {
+      runtime,
+      close: () => {
+        runner.close()
+        return runtime.close()
+      },
+    },
     limits,
     logger
   )
+  opener = coordinatorOpener(instance)
+  runner.start()
+  return instance
 }

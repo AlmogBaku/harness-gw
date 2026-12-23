@@ -15,6 +15,35 @@ export type AgentEntry = Readonly<{
   creator?: true
   /** The Session whose create-Agent call made this Agent. */
   creatorSessionId?: string
+  /** The times the gateway opens a Session on the Agent. */
+  schedules?: readonly Schedule[]
+}>
+
+/** A time, by a cron expression, at which the gateway opens a Session. */
+export type Schedule = Readonly<{
+  id: string
+  /** Five fields: minute, hour, day of month, month, day of week. */
+  cron: string
+  /** The IANA timezone `cron` is read in. */
+  timezone: string
+  /** The Session's title, which each run adds its date and time to. */
+  title: string
+  /** The Session's first prompt. */
+  prompt: string
+  /** The custom agent the Session runs as, when not the default. */
+  agent?: string
+}>
+
+/** Keeps each Agent's schedules where its directory reads them. */
+export type AgentSchedules = Readonly<{
+  /**
+   * Replaces the Agent's schedules with what `change` makes of the ones it
+   * holds now, and answers them. A `change` that throws writes nothing.
+   */
+  update(
+    agentId: string,
+    change: (schedules: readonly Schedule[]) => readonly Schedule[]
+  ): Promise<readonly Schedule[]>
 }>
 
 /** An Agent the create-Agent tool makes, as the creating Session asked for it. */

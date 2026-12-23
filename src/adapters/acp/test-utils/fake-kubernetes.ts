@@ -1,8 +1,10 @@
 /**
  * fakeKubernetes — an in-process Kubernetes API serving agent-sandbox's
  * Sandboxes in one namespace, over plain HTTP with no auth. It answers LIST,
- * and WATCH as a stream of JSON lines resumed from a resource version, both
- * filtered by an equality label selector as the API filters them: a change
+ * GET and a merge PATCH of one Sandbox (a conflict when the patch names a
+ * resource version that is not the current one), and WATCH as a stream of
+ * JSON lines resumed from a resource version, LIST and WATCH filtered by an
+ * equality label selector as the API filters them: a change
  * that moves a Sandbox into or out of a watch's selector reaches that watch
  * as an add or a delete. It records every request it gets, and a test adds,
  * changes and deletes Sandboxes, each change stamped with a new resource
@@ -53,6 +55,20 @@ type Write = Readonly<{
 }>
 
 type OpenWatch = Readonly<{ response: ServerResponse; selector: string }>
+
+/** `patch` applied to `target` as a JSON merge patch (RFC 7386). */
+function mergePatch(target: unknown, patch: unknown): unknown {
+  if (typeof patch !== "object" || patch === null || Array.isArray(patch))
+    return patch
+  const merged: Record<string, unknown> =
+    typeof target === "object" && target !== null && !Array.isArray(target)
+      ? { ...(target as Record<string, unknown>) }
+      : {}
+  for (const [key, value] of Object.entries(patch))
+    if (value === null) delete merged[key]
+    else merged[key] = mergePatch(merged[key], value)
+  return merged
+}
 
 /** Whether `labels` hold every `key=value` of an equality selector. */
 function selects(selector: string, sandbox: FakeSandbox | undefined) {
@@ -144,6 +160,40 @@ export async function fakeKubernetes({
         sandbox.metadata.name ??= `${sandbox.metadata.generateName}x${(generated += 1)}`
         response.writeHead(201, { "content-type": "application/json" })
         response.end(JSON.stringify(created.add(sandbox)))
+      })
+      return
+    }
+    const name = url.pathname.startsWith(`${collection}/`)
+      ? url.pathname.slice(collection.length + 1)
+      : undefined
+    const named = name === undefined ? undefined : sandboxes.get(name)
+    if (named && request.method === "GET") {
+      response.writeHead(200, { "content-type": "application/json" })
+      response.end(JSON.stringify(named))
+      return
+    }
+    if (named && name && request.method === "PATCH") {
+      let body = ""
+      request.on("data", (chunk: Buffer) => (body += chunk.toString()))
+      request.on("end", () => {
+        const patch = JSON.parse(body) as {
+          metadata?: { resourceVersion?: string }
+        }
+        const asked = patch.metadata?.resourceVersion
+        if (asked !== undefined && asked !== named.metadata.resourceVersion) {
+          response.writeHead(409, { "content-type": "application/json" })
+          response.end(
+            JSON.stringify({ kind: "Status", status: "Failure", code: 409 })
+          )
+          return
+        }
+        const after = created.change(name, (sandbox) => {
+          const merged = mergePatch(sandbox, patch) as FakeSandbox
+          for (const key of Object.keys(sandbox)) delete sandbox[key]
+          Object.assign(sandbox, merged)
+        })
+        response.writeHead(200, { "content-type": "application/json" })
+        response.end(JSON.stringify(after))
       })
       return
     }

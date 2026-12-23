@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
-import type { AgentDirectory } from "./agents"
+import type { AgentDirectory, Schedule } from "./agents"
 import {
   AGENT_LABEL,
   createKubernetesDirectory,
   createKubernetesMaker,
+  createKubernetesSchedules,
   CREATOR_SESSION_ANNOTATION,
   DESCRIPTION_ANNOTATION,
   NAME_ANNOTATION,
   ROLE_ANNOTATION,
+  SCHEDULES_ANNOTATION,
 } from "./kubernetes"
 import {
   fakeKubernetes,
@@ -286,5 +288,58 @@ describe("createKubernetesMaker", () => {
       { agentId: "agent-creator", creator: true, creatorSessionId: undefined },
       { agentId, creator: undefined, creatorSessionId: "session-7" },
     ])
+  })
+})
+
+describe("createKubernetesSchedules", () => {
+  const nightly: Schedule = {
+    id: "nightly",
+    cron: "0 23 * * *",
+    timezone: "Europe/London",
+    title: "Nightly steward",
+    prompt: "Run the nightly steward.",
+  }
+  const weekly: Schedule = { ...nightly, id: "weekly", cron: "0 9 * * 1" }
+
+  it("keeps an Agent's schedules in an annotation, written at the version it read", async () => {
+    kubernetes.add(
+      sandbox("agent-one", { annotations: { [NAME_ANNOTATION]: "One" } })
+    )
+    const schedules = createKubernetesSchedules({
+      namespace: NAMESPACE,
+      kubeConfig: kubernetes.kubeConfig,
+    })
+    const listed = open()
+    const schedulesListed = async () =>
+      (await listed.list()).map((entry) => entry.schedules)
+
+    await expect(
+      schedules.update("agent-one", () => [nightly])
+    ).resolves.toEqual([nightly])
+    await expect.poll(schedulesListed).toEqual([[nightly]])
+
+    // A write between the read and the patch makes the patch conflict; the
+    // update reads again, and keeps both.
+    let calls = 0
+    const both = await schedules.update("agent-one", (current) => {
+      calls += 1
+      if (calls === 1)
+        kubernetes.change("agent-one", (stored) => {
+          stored.metadata.annotations = {
+            ...stored.metadata.annotations,
+            [DESCRIPTION_ANNOTATION]: "Changed meanwhile",
+          }
+        })
+      return [...current, weekly]
+    })
+    expect(calls).toBe(2)
+    expect(both).toEqual([nightly, weekly])
+    await expect.poll(schedulesListed).toEqual([[nightly, weekly]])
+    expect((await listed.list())[0]?.description).toBe("Changed meanwhile")
+
+    await schedules.update("agent-one", () => [])
+    await expect.poll(schedulesListed).toEqual([undefined])
+    const { metadata } = kubernetes.change("agent-one", () => {})
+    expect(metadata.annotations).not.toHaveProperty(SCHEDULES_ANNOTATION)
   })
 })
