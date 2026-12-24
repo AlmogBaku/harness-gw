@@ -1,5 +1,6 @@
 # The Agents' side of the reference deployment (docs/runtimes/acp.md): the
-# network policy that lets only the gateway reach sandboxd, and one Agent.
+# network policy that lets only the gateway reach sandboxd, the template each
+# Agent the create-Agent tool makes copies, one Agent, and the creator Agent.
 # Create the `agents` namespace and the two Secrets it names first; their
 # values never go in a file you commit.
 # sandboxd answers only the gateway. A Sandbox the gateway sees carries the
@@ -23,8 +24,69 @@ spec:
             matchLabels:
               app.kubernetes.io/name: harness-gw
       ports:
+        # The process service, which starts the agent program.
         - protocol: TCP
           port: 9090
+        # The file service, which writes a made Agent's starting files.
+        - protocol: TCP
+          port: 8080
+---
+# What each Agent the create-Agent tool makes runs: the gateway copies this
+# blueprint into a Sandbox of its own. The policy above covers those Agents,
+# so agent-sandbox manages no policy of its own for this template.
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: claude-agent
+  namespace: agents
+spec:
+  networkPolicyManagement: Unmanaged
+  podTemplate:
+    metadata:
+      labels:
+        harness-gw.dev/agent: "true"
+    spec:
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: agent
+          image: harness-gw-acp-agent:dev
+          ports:
+            - name: grpc
+              containerPort: 9090
+            - name: files
+              containerPort: 8080
+          # Ready once sandboxd answers, so a new Agent's files can be written.
+          readinessProbe:
+            httpGet:
+              path: /v1/health
+              port: files
+          env:
+            # Claude Code's credential. An API key is shown; Claude Code's own
+            # authentication docs list the others.
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: claude-credential
+                  key: api-key
+          volumeMounts:
+            - name: home
+              mountPath: /home/agent
+            - name: sandboxd-token
+              mountPath: /var/run/sandboxd
+              readOnly: true
+      volumes:
+        - name: sandboxd-token
+          secret:
+            secretName: sandboxd-token
+  volumeClaimTemplates:
+    - metadata:
+        name: home
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
 ---
 # One Agent: an always-running sandbox whose home is its own volume. The
 # gateway lists it by the label and names it by the annotations.
@@ -52,6 +114,73 @@ spec:
           ports:
             - name: grpc
               containerPort: 9090
+            - name: files
+              containerPort: 8080
+          # Ready once sandboxd answers, so a new Agent's files can be written.
+          readinessProbe:
+            httpGet:
+              path: /v1/health
+              port: files
+          env:
+            # Claude Code's credential. An API key is shown; Claude Code's own
+            # authentication docs list the others.
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: claude-credential
+                  key: api-key
+          volumeMounts:
+            - name: home
+              mountPath: /home/agent
+            - name: sandboxd-token
+              mountPath: /var/run/sandboxd
+              readOnly: true
+      volumes:
+        - name: sandboxd-token
+          secret:
+            secretName: sandboxd-token
+  volumeClaimTemplates:
+    - metadata:
+        name: home
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+---
+# The creator Agent, which aos-ui's New Agent opens. aos-ui keeps it out of
+# the roster. Put aos-ui's creator skill in its home (docs/runtimes/acp.md).
+apiVersion: agents.x-k8s.io/v1beta1
+kind: Sandbox
+metadata:
+  name: agent-creator
+  namespace: agents
+  labels:
+    harness-gw.dev/agent: "true"
+  annotations:
+    harness-gw.dev/name: Agent Creator
+    harness-gw.dev/role: creator
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        harness-gw.dev/agent: "true"
+    spec:
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: agent
+          image: harness-gw-acp-agent:dev
+          ports:
+            - name: grpc
+              containerPort: 9090
+            - name: files
+              containerPort: 8080
+          # Ready once sandboxd answers, so a new Agent's files can be written.
+          readinessProbe:
+            httpGet:
+              path: /v1/health
+              port: files
           env:
             # Claude Code's credential. An API key is shown; Claude Code's own
             # authentication docs list the others.

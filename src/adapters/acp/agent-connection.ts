@@ -1,11 +1,14 @@
 import {
   client,
+  McpOverAcpProvider,
   methods,
   type AvailableCommand,
   type ClientConnection,
   type CreateElicitationRequest,
   type CreateElicitationResponse,
   type InitializeResponse,
+  type McpRequestHandler,
+  type McpServerRegistration,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionConfigOption,
@@ -19,6 +22,7 @@ import { ADAPTER_CALL_MS, LINK_WAIT_MS } from "../../core/limits"
 import type { AgentDirectory } from "./agents"
 import type { AgentDialer, AgentProcess } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
+import { TOOL_SERVER_NAME } from "./tools"
 import { Transcript, type KnownUpdate } from "./transcript"
 
 /**
@@ -105,13 +109,27 @@ export type AgentConnectionOptions = Readonly<{
   logger: Logger
   clock: Clock
   budget: RetryBudget
+  /**
+   * The gateway's tools for one Session, when the gateway serves any. The
+   * agent lists them while `session/new` runs, before the Session's id is
+   * known, so the id is read when a tool is called.
+   */
+  tools?: (sessionId: () => string | undefined) => McpRequestHandler
 }>
 
 type Live = {
   connection: ClientConnection
   process: AgentProcess
   initialize: InitializeResponse
+  mcp: McpOverAcpProvider
+  /** Each Session's tool server on this connection, by Session. */
+  servers: Map<string, McpServerRegistration>
 }
+
+/** How the operator answered an approval the gateway asked for. */
+export type Approval = "approved" | "denied" | "absent"
+
+const APPROVE = "approve"
 
 /**
  * The one ACP connection to one Agent's agent program, opened on first use
@@ -172,7 +190,15 @@ export class AgentConnection {
     params: unknown,
     signal?: AbortSignal
   ): Promise<Response> {
-    const { connection } = await this.#connected(signal)
+    return this.#send(await this.#connected(signal), method, params, signal)
+  }
+
+  async #send<Response>(
+    { connection }: Live,
+    method: string,
+    params: unknown,
+    signal?: AbortSignal
+  ): Promise<Response> {
     using deadline = new Deadline(ADAPTER_CALL_MS, this.#options.clock, signal)
     try {
       return (await connection.agent.request(method as never, params as never, {
@@ -219,19 +245,31 @@ export class AgentConnection {
     signal?: AbortSignal,
     systemPrompt?: SystemPrompt
   ): Promise<OpenSession> {
-    const response = await this.request<{
-      sessionId: string
-      configOptions?: SessionConfigOption[]
-      availableCommands?: AvailableCommand[]
-    }>(
-      methods.agent.session.new,
-      {
-        cwd: this.#options.folder,
-        mcpServers: [],
-        ...(systemPrompt ? { systemPrompt } : {}),
-      },
-      signal
-    )
+    const live = await this.#connected(signal)
+    const caller: { sessionId?: string } = {}
+    const server = this.#serve(live, caller)
+    let response
+    try {
+      response = await this.#send<{
+        sessionId: string
+        configOptions?: SessionConfigOption[]
+        availableCommands?: AvailableCommand[]
+      }>(
+        live,
+        methods.agent.session.new,
+        {
+          cwd: this.#options.folder,
+          mcpServers: server ? [server.declaration] : [],
+          ...(systemPrompt ? { systemPrompt } : {}),
+        },
+        signal
+      )
+    } catch (error) {
+      server?.dispose().catch(() => undefined)
+      throw error
+    }
+    caller.sessionId = response.sessionId
+    if (server) live.servers.set(response.sessionId, server)
     const session = new OpenSession(response.sessionId)
     session.configOptions = response.configOptions ?? []
     session.commands = response.availableCommands ?? []
@@ -264,12 +302,65 @@ export class AgentConnection {
     if (!this.#open.has(sessionId)) return
     this.#open.delete(sessionId)
     await this.request(methods.agent.session.close, { sessionId }, signal)
+    this.#unserve(sessionId)
   }
 
   /** Forgets a Session the agent no longer holds, as after its delete. */
   forget(sessionId: string) {
     this.#open.delete(sessionId)
     this.#reading.delete(sessionId)
+    this.#unserve(sessionId)
+  }
+
+  /**
+   * Asks the operator of the Session's running turn to approve an action of
+   * the gateway's own, as a permission request of that turn. With no turn
+   * running there, nobody can answer, and nothing is asked.
+   */
+  async approve(
+    sessionId: string,
+    request: Readonly<{ title: string; description: string }>,
+    signal: AbortSignal
+  ): Promise<Approval> {
+    if (!this.#open.get(sessionId)?.listener) return "absent"
+    const answer = (await this.#ask(sessionId, () => ({
+      kind: "permission",
+      params: {
+        sessionId,
+        ...request,
+        options: [
+          { optionId: APPROVE, kind: "allow_once", name: "Approve" },
+          { optionId: "deny", kind: "reject_once", name: "Deny" },
+        ],
+      },
+      signal,
+    }))) as RequestPermissionResponse
+    return answer.outcome.outcome === "selected" &&
+      answer.outcome.optionId === APPROVE
+      ? "approved"
+      : "denied"
+  }
+
+  /**
+   * A tool server for the Session `caller` names, registered on `live`, when
+   * the gateway serves tools and the agent takes MCP servers over ACP. Its
+   * `serverId` ties each tool call to that Session, subagents' calls too.
+   */
+  #serve(live: Live, caller: { readonly sessionId?: string | undefined }) {
+    const { tools } = this.#options
+    if (!tools || !live.initialize.capabilities?.session?.mcp?.acp)
+      return undefined
+    return live.mcp.registerServer(live.connection.agent, {
+      name: TOOL_SERVER_NAME,
+      handler: tools(() => caller.sessionId),
+    })
+  }
+
+  #unserve(sessionId: string) {
+    const server = this.#live?.servers.get(sessionId)
+    if (!server) return
+    this.#live?.servers.delete(sessionId)
+    server.dispose().catch(() => undefined)
   }
 
   /**
@@ -320,15 +411,22 @@ export class AgentConnection {
     const session = new OpenSession(sessionId)
     this.#collecting.set(sessionId, session)
     try {
-      const response = await this.request<{
+      const live = await this.#connected(signal)
+      let server = live.servers.get(sessionId)
+      if (!server) {
+        server = this.#serve(live, { sessionId })
+        if (server) live.servers.set(sessionId, server)
+      }
+      const response = await this.#send<{
         configOptions?: SessionConfigOption[]
         availableCommands?: AvailableCommand[]
       }>(
+        live,
         methods.agent.session.resume,
         {
           sessionId,
           cwd: this.#options.folder,
-          mcpServers: [],
+          mcpServers: server ? [server.declaration] : [],
           replayFrom: { type: "start" },
         },
         signal
@@ -394,7 +492,8 @@ export class AgentConnection {
     if (!entry) throw new AcpRuntimeError("gone")
     if (!entry.host) throw new AcpRuntimeError("unavailable")
     const process = await dialer({ agentId, host: entry.host }, signal)
-    const connection = this.#app().connect(process.stream)
+    const mcp = new McpOverAcpProvider()
+    const connection = this.#app(mcp).connect(process.stream)
     const end = (cause: unknown) => {
       if (this.#live?.connection === connection) this.#drop(cause)
       lost(cause)
@@ -423,7 +522,7 @@ export class AgentConnection {
       )) as InitializeResponse
       if (initialize.protocolVersion !== PROTOCOL_VERSION)
         throw new AcpRuntimeError("unavailable")
-      this.#live = { connection, process, initialize }
+      this.#live = { connection, process, initialize, mcp, servers: new Map() }
     } catch (error) {
       connection.close()
       await process.close()
@@ -451,8 +550,9 @@ export class AgentConnection {
     for (const session of open) session.listener?.dropped(cause)
   }
 
-  #app() {
+  #app(mcp: McpOverAcpProvider) {
     return client({ name: "harness-gw" })
+      .onRequest(methods.client.mcp.message, mcp.handleRequest)
       .onNotification(methods.client.session.update, ({ params }) => {
         this.#update(params.sessionId, params.update)
       })

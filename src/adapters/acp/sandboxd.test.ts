@@ -1,9 +1,11 @@
 import type { AnyMessage } from "@agentclientprotocol/sdk/experimental/v2/unstable"
 import * as grpc from "@grpc/grpc-js"
 import * as protoLoader from "@grpc/proto-loader"
+import { createServer } from "node:http"
+import type { AddressInfo } from "node:net"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
-import { createSandboxdDialer } from "./sandboxd"
+import { createSandboxdDialer, createSandboxdFiles } from "./sandboxd"
 
 const TOKEN = "synthetic-sandboxd-token"
 const ADDRESS = { agentId: "agent-1", host: "127.0.0.1" }
@@ -171,5 +173,68 @@ describe("createSandboxdDialer", () => {
     expect(await agent.stream.readable.getReader().read()).toMatchObject({
       done: true,
     })
+  })
+})
+
+describe("createSandboxdFiles", () => {
+  it("puts each file new under its path, with the token, and fails on one sandboxd refuses", async () => {
+    const puts: {
+      path: string
+      token?: string
+      create?: string
+      body: string
+    }[] = []
+    const server = createServer((request, response) => {
+      let body = ""
+      request.on("data", (chunk: Buffer) => (body += chunk.toString()))
+      request.on("end", () => {
+        puts.push({
+          path: request.url ?? "",
+          ...(request.headers.authorization && {
+            token: request.headers.authorization,
+          }),
+          ...(request.headers["if-none-match"] && {
+            create: request.headers["if-none-match"] as string,
+          }),
+          body,
+        })
+        response.writeHead(request.url?.endsWith("taken.md") ? 412 : 204)
+        response.end()
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    const { port } = server.address() as AddressInfo
+    const files = createSandboxdFiles({ port, token: async () => TOKEN })
+    try {
+      await files.write("127.0.0.1", [
+        { path: "CLAUDE.md", content: "Answer briefly." },
+        { path: ".claude/skills/my skill/SKILL.md", content: "# Skill" },
+      ])
+      await expect(
+        files.write("127.0.0.1", [{ path: "taken.md", content: "" }])
+      ).rejects.toThrow("412")
+      expect(puts).toEqual([
+        {
+          path: "/v1/files/CLAUDE.md",
+          token: `Bearer ${TOKEN}`,
+          create: "*",
+          body: "Answer briefly.",
+        },
+        {
+          path: "/v1/files/.claude/skills/my%20skill/SKILL.md",
+          token: `Bearer ${TOKEN}`,
+          create: "*",
+          body: "# Skill",
+        },
+        {
+          path: "/v1/files/taken.md",
+          token: `Bearer ${TOKEN}`,
+          create: "*",
+          body: "",
+        },
+      ])
+    } finally {
+      server.close()
+    }
   })
 })

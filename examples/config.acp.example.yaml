@@ -18,11 +18,16 @@ runtime:
   # The namespace whose Sandboxes labelled harness-gw.dev/agent=true are the
   # Agents.
   namespace: agents
+  # The SandboxTemplate in that namespace that each Agent the create-Agent
+  # tool makes copies. Without it, Sessions get no gateway tools.
+  template: claude-agent
   # Where each Agent's Sessions run, inside its sandbox: the Agent's home.
   folder: /home/agent
   command: ["claude-agent-acp"]
   sandboxd:
     port: 9090
+    # The file service, which writes a made Agent's starting files.
+    filesPort: 8080
     tokenFile: /run/secrets/sandboxd-token
 log:
   level: info

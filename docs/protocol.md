@@ -1089,8 +1089,11 @@ Agent, passed through whole: the gateway neither checks nor interprets the
 copy. It is unvalidated harness data, so a client must not trust
 it as it trusts `avatar`, which the gateway checks is a token. Hermes sends
 `_meta.aos`, the profile's `ui_meta.aos` as stored (see
-[the runtime notes](runtimes/hermes.md#agent-metadata)); OpenClaw and OpenCode
-send no `_meta`.
+[the runtime notes](runtimes/hermes.md#agent-metadata)). The `acp` runtime has
+no native metadata to pass through: it sets `_meta.aos.role` and
+`_meta.aos.creatorSessionId` itself, from the Agent's annotations (see
+[the runtime notes](runtimes/acp.md#agents)). OpenClaw and OpenCode send no
+`_meta`.
 
 A successful update tells every operator connection
 `_hgw/catalog_invalidated`, and push delivery applies it from the next

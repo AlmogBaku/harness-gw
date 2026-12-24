@@ -84,6 +84,8 @@ export type FakeKubernetes = Readonly<{
   requests: readonly FakeRequest[]
   /** Stores a new Sandbox and returns it as the API holds it. */
   add(sandbox: FakeSandbox): FakeSandbox
+  /** Stores a SandboxTemplate with `spec`, which a GET by name answers. */
+  addTemplate(name: string, spec: Record<string, unknown>): void
   /** Changes a stored Sandbox in place and returns it as the API holds it. */
   change(name: string, update: (sandbox: FakeSandbox) => void): FakeSandbox
   delete(name: string): void
@@ -96,7 +98,10 @@ export async function fakeKubernetes({
   namespace,
 }: Readonly<{ namespace: string }>): Promise<FakeKubernetes> {
   const collection = `/apis/${API_VERSION}/namespaces/${namespace}/sandboxes`
+  const templatePath = `/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/${namespace}/sandboxtemplates/`
+  const templates = new Map<string, Record<string, unknown>>()
   const sandboxes = new Map<string, FakeSandbox>()
+  let generated = 0
   const writes: Write[] = []
   const watches = new Set<OpenWatch>()
   const requests: FakeRequest[] = []
@@ -120,6 +125,28 @@ export async function fakeKubernetes({
     const url = new URL(request.url ?? "/", "http://fake")
     const query = Object.fromEntries(url.searchParams)
     requests.push({ method: request.method ?? "", path: url.pathname, query })
+    const template =
+      request.method === "GET" && url.pathname.startsWith(templatePath)
+        ? templates.get(url.pathname.slice(templatePath.length))
+        : undefined
+    if (template) {
+      response.writeHead(200, { "content-type": "application/json" })
+      response.end(JSON.stringify(template))
+      return
+    }
+    if (request.method === "POST" && url.pathname === collection) {
+      let body = ""
+      request.on("data", (chunk: Buffer) => (body += chunk.toString()))
+      request.on("end", () => {
+        const sandbox = JSON.parse(body) as FakeSandbox & {
+          metadata: { generateName?: string }
+        }
+        sandbox.metadata.name ??= `${sandbox.metadata.generateName}x${(generated += 1)}`
+        response.writeHead(201, { "content-type": "application/json" })
+        response.end(JSON.stringify(created.add(sandbox)))
+      })
+      return
+    }
     if (request.method !== "GET" || url.pathname !== collection) {
       response.writeHead(404, { "content-type": "application/json" })
       response.end(
@@ -180,9 +207,17 @@ export async function fakeKubernetes({
     return sandbox
   }
 
-  return {
+  const created: FakeKubernetes = {
     kubeConfig,
     requests,
+    addTemplate(name, spec) {
+      templates.set(name, {
+        apiVersion: "extensions.agents.x-k8s.io/v1beta1",
+        kind: "SandboxTemplate",
+        metadata: { name, namespace },
+        spec,
+      })
+    },
     add(sandbox) {
       if (sandboxes.has(sandbox.metadata.name))
         throw new Error(`Sandbox ${sandbox.metadata.name} exists`)
@@ -217,4 +252,5 @@ export async function fakeKubernetes({
       await new Promise<void>((resolve) => server.close(() => resolve()))
     },
   }
+  return created
 }

@@ -8,6 +8,7 @@
  */
 import {
   agent,
+  McpOverAcpCaller,
   methods,
   RequestError,
   type AgentConnection,
@@ -27,6 +28,10 @@ const NATIVE = "fake-agent-native-failure"
 type StoredSession = {
   sessionId: string
   title?: string
+  /** The gateway's tool server the last setup of the Session declared. */
+  serverId?: string
+  /** The tools that server listed when the Session was set up. */
+  tools?: readonly string[]
   updatedAt: string
   updates: SessionUpdate[]
   model: string
@@ -105,7 +110,14 @@ export function isFakeNative(error: unknown) {
 }
 
 /** `sessionRead: false` is an agent that cannot read a stored Session. */
-export function fakeAgent({ sessionRead = true } = {}) {
+export function fakeAgent({
+  sessionRead = true,
+  callOnNew,
+}: {
+  sessionRead?: boolean
+  /** A tool the agent calls while `session/new` runs, before it answers. */
+  callOnNew?: Readonly<{ name: string; args: unknown }>
+} = {}) {
   const sessions = new Map<string, StoredSession>()
   /** Which connection holds each Session open. */
   const openOn = new Map<string, AgentConnection>()
@@ -120,7 +132,9 @@ export function fakeAgent({ sessionRead = true } = {}) {
   let closes = 0
   let running: Running | undefined
   const cancels: (() => void)[] = []
+  const early: unknown[] = []
 
+  const mcp = new McpOverAcpCaller()
   const id = (prefix: string) => `${prefix}-${(ids += 1)}`
   const now = () => new Date(Date.UTC(2026, 11, 22, 9, 0, ids)).toISOString()
 
@@ -142,6 +156,29 @@ export function fakeAgent({ sessionRead = true } = {}) {
     const session = sessions.get(sessionId)
     if (!session) throw RequestError.sessionNotFound(sessionId)
     return session
+  }
+
+  /** The `serverId` of the one MCP-over-ACP server a setup declares. */
+  function declared(servers: readonly unknown[] | undefined) {
+    const server = servers?.find(
+      (entry) => (entry as { type?: string }).type === "acp"
+    ) as { serverId?: string } | undefined
+    return server?.serverId
+  }
+
+  /**
+   * Lists the tools of the server a setup declared, before the setup answers,
+   * as claude-agent-acp's Claude Code does. A server that fails to list has no
+   * tools in the Session.
+   */
+  async function listTools(connection: AgentConnection, serverId?: string) {
+    if (!serverId) return []
+    const outcome = await mcp
+      .request(connection.client, serverId, "tools/list", {})
+      .catch(() => undefined)
+    if (!outcome || !("result" in outcome)) return []
+    const { tools } = outcome.result as { tools: { name: string }[] }
+    return tools.map((tool) => tool.name)
   }
 
   /** Refuses the call as the fake is told to. */
@@ -195,17 +232,29 @@ export function fakeAgent({ sessionRead = true } = {}) {
               title: {},
               options: {},
               systemPrompt: {},
+              mcp: { acp: {} },
             },
           },
           ...(sessionRead && { _meta: { sessionRead: { supported: true } } }),
         } as never
       })
-      .onRequest(methods.agent.session.new, ({ params }) => {
+      .onRequest(methods.agent.session.new, async ({ params }) => {
         check()
         const session = store()
         session.systemPrompt = params.systemPrompt ?? undefined
+        session.serverId = declared(params.mcpServers)
         // A new Session is open on the connection that created it.
         openOn.set(session.sessionId, self.connection!)
+        session.tools = await listTools(self.connection!, session.serverId)
+        if (callOnNew && session.serverId)
+          early.push(
+            await mcp.request(
+              self.connection!.client,
+              session.serverId,
+              "tools/call",
+              { name: callOnNew.name, arguments: callOnNew.args }
+            )
+          )
         return {
           sessionId: session.sessionId,
           configOptions: configOptions(session),
@@ -229,7 +278,9 @@ export function fakeAgent({ sessionRead = true } = {}) {
       .onRequest(methods.agent.session.resume, async ({ params }) => {
         check()
         const session = stored(params.sessionId)
+        session.serverId = declared(params.mcpServers)
         const connection = self.connection!
+        session.tools = await listTools(connection, session.serverId)
         await replay(connection, session)
         await send(connection, session.sessionId, {
           sessionUpdate: "state_update",
@@ -450,6 +501,22 @@ export function fakeAgent({ sessionRead = true } = {}) {
     sessions,
     calls: () => calls,
     rewinds: () => rewinds,
+    /**
+     * Calls a tool of the gateway's tool server the Session declared, as the
+     * Session's agent would, and answers the MCP outcome.
+     */
+    callTool(sessionId: string, name: string, args: unknown) {
+      const { serverId, tools } = stored(sessionId)
+      const connection = openOn.get(sessionId)
+      if (!serverId || !connection || !tools?.includes(name))
+        throw new Error(`Session ${sessionId} has no tool ${name}`)
+      return mcp.request(connection.client, serverId, "tools/call", {
+        name,
+        arguments: args,
+      })
+    },
+    /** The outcomes of the calls `callOnNew` made. */
+    earlyCalls: () => [...early],
     /** How many `_session/read` calls the agent answered. */
     reads: () => reads,
     closes: () => closes,

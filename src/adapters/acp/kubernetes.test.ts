@@ -4,8 +4,11 @@ import type { AgentDirectory } from "./agents"
 import {
   AGENT_LABEL,
   createKubernetesDirectory,
+  createKubernetesMaker,
+  CREATOR_SESSION_ANNOTATION,
   DESCRIPTION_ANNOTATION,
   NAME_ANNOTATION,
+  ROLE_ANNOTATION,
 } from "./kubernetes"
 import {
   fakeKubernetes,
@@ -213,5 +216,75 @@ describe("createKubernetesDirectory", () => {
 
     expect(heard).toBe(0)
     expect(kubernetes.requests).toHaveLength(requests)
+  })
+})
+
+describe("createKubernetesMaker", () => {
+  it("makes each Agent a Sandbox of the template's blueprint, stamped with its name and creating Session", async () => {
+    const blueprint = {
+      podTemplate: {
+        metadata: { labels: { team: "agents" } },
+        spec: { containers: [{ name: "agent", image: "agent:1" }] },
+      },
+      volumeClaimTemplates: [{ metadata: { name: "home" } }],
+      service: false,
+    }
+    kubernetes.addTemplate("claude-agent", {
+      ...blueprint,
+      networkPolicyManagement: "Unmanaged",
+    })
+    kubernetes.add(
+      sandbox("agent-creator", {
+        annotations: { [ROLE_ANNOTATION]: "creator" },
+      })
+    )
+    const maker = createKubernetesMaker({
+      namespace: NAMESPACE,
+      template: "claude-agent",
+      kubeConfig: kubernetes.kubeConfig,
+    })
+
+    const agentId = await maker.create({
+      name: "Inbox Helper!",
+      description: "Reads the inbox",
+      creatorSessionId: "session-7",
+    })
+
+    expect(agentId).toBe("inbox-helper-x1")
+    const response = await fetch(
+      new URL(
+        `/apis/agents.x-k8s.io/v1beta1/namespaces/${NAMESPACE}/sandboxes`,
+        kubernetes.kubeConfig.getCurrentCluster()!.server
+      )
+    )
+    const { items } = (await response.json()) as { items: FakeSandbox[] }
+    const made = items.find(({ metadata }) => metadata.name === agentId)!
+    expect(made.metadata).toMatchObject({
+      generateName: "inbox-helper-",
+      labels: { [AGENT_LABEL]: "true" },
+      annotations: {
+        [NAME_ANNOTATION]: "Inbox Helper!",
+        [DESCRIPTION_ANNOTATION]: "Reads the inbox",
+        [CREATOR_SESSION_ANNOTATION]: "session-7",
+      },
+    })
+    expect(made.spec).toEqual({
+      ...blueprint,
+      podTemplate: {
+        ...blueprint.podTemplate,
+        metadata: { labels: { team: "agents", [AGENT_LABEL]: "true" } },
+      },
+    })
+    const listed = await open().list()
+    expect(
+      listed.map(({ agentId, creator, creatorSessionId }) => ({
+        agentId,
+        creator,
+        creatorSessionId,
+      }))
+    ).toEqual([
+      { agentId: "agent-creator", creator: true, creatorSessionId: undefined },
+      { agentId, creator: undefined, creatorSessionId: "session-7" },
+    ])
   })
 })
