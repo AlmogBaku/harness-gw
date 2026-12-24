@@ -132,6 +132,8 @@ export class Transcript {
   readonly #messages: HistoryEntry[] = []
   readonly #byId = new Map<string, SessionMessage>()
   readonly #calls = new Map<string, ToolCallPart>()
+  /** The whole MCP result of each call with a view, when the agent sent it. */
+  readonly #appResults = new Map<string, unknown>()
   /** The rewind cursor before each user message, as the agent reported it. */
   readonly #rewinds = new Map<string, string>()
   /** Tool calls of the current reply that no message has named yet. */
@@ -164,6 +166,7 @@ export class Transcript {
         this.#text(thoughtMessageId(update.messageId), "reasoning", update, at)
         return
       case "tool_call_update":
+        this.#appResult(update)
         this.#tool(update, at)
         return
       case "plan_update": {
@@ -185,6 +188,15 @@ export class Transcript {
         this.#child(update)
         return
     }
+  }
+
+  #appResult({ toolCallId, _meta }: ToolUpdate) {
+    const app = record((_meta as Record<string, unknown> | null)?.mcpApp)
+    if (app?.toolResult) this.#appResults.set(toolCallId, app.toolResult)
+  }
+
+  appResult(toolCallId: string) {
+    return this.#appResults.get(toolCallId)
   }
 
   #cursor(update: unknown) {

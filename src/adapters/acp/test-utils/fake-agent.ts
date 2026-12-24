@@ -138,7 +138,7 @@ export function fakeAgent({
   /** The agent's own MCP servers with pages; without it, it serves no MCP Apps. */
   mcpServers?: readonly {
     name: string
-    tools: readonly { name: string; _meta?: Record<string, unknown> }[]
+    tools: readonly { name: string; ui?: Record<string, unknown> }[]
   }[]
 } = {}) {
   const sessions = new Map<string, StoredSession>()
@@ -232,8 +232,10 @@ export function fakeAgent({
   }
 
   async function replay(connection: AgentConnection, session: StoredSession) {
+    // As claude-agent-acp does, it leaves a call's `_meta.mcpApp` out.
     for (const update of session.updates)
-      await send(connection, session.sessionId, update)
+      if (!(update as { _meta?: { mcpApp?: unknown } })._meta?.mcpApp)
+        await send(connection, session.sessionId, update)
   }
 
   function running_() {
@@ -258,10 +260,10 @@ export function fakeAgent({
               systemPrompt: {},
               mcp: { acp: {} },
             },
+            ...(mcpServers && { _meta: { mcpApps: { version: 1 } } }),
           },
           _meta: {
             ...(sessionRead && { sessionRead: { supported: true } }),
-            ...(mcpServers && { mcpApps: {} }),
           },
         } as never
       })
@@ -419,17 +421,19 @@ export function fakeAgent({
         }
       )
       .onRequest(
-        "_session/mcp/tools",
-        (params) => params as { sessionId: string },
+        "_session/mcp/tools/list",
+        (params) => params as { sessionId: string; server: string },
         ({ params }) => {
           check()
           if (openOn.get(params.sessionId) !== self.connection)
             throw RequestError.sessionNotFound(params.sessionId)
-          return { servers: mcpServers ?? [] }
+          const server = mcpServers?.find(({ name }) => name === params.server)
+          if (!server) throw RequestError.invalidParams()
+          return { tools: server.tools }
         }
       )
       .onRequest(
-        "_session/mcp/read_resource",
+        "_session/mcp/resources/read",
         (params) => params as { server: string; uri: string },
         ({ params }) => ({
           contents: [
@@ -445,12 +449,29 @@ export function fakeAgent({
         })
       )
       .onRequest(
-        "_session/mcp/call_tool",
+        "_session/mcp/tools/call",
         (params) => params as Record<string, unknown>,
-        ({ params }) => ({
-          content: [],
-          structuredContent: { server: params.server, tool: params.tool },
-        })
+        async ({ params }) => {
+          if (params.checkPermissions !== true)
+            throw RequestError.invalidParams()
+          const { outcome } = (await self.connection!.client.request(
+            methods.client.session.requestPermission,
+            {
+              sessionId: params.sessionId as string,
+              title: String(params.name),
+              options: [
+                { optionId: "yes", kind: "allow_once", name: "Yes" },
+                { optionId: "no", kind: "reject_once", name: "No" },
+              ],
+            } as never
+          )) as { outcome: { optionId?: string } }
+          if (outcome.optionId !== "yes")
+            throw RequestError.internalError(undefined, "The tool did not run")
+          return {
+            content: [],
+            structuredContent: { server: params.server, tool: params.name },
+          }
+        }
       )
       .onRequest(
         "_session/read",

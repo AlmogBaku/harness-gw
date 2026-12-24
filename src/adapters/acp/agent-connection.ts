@@ -126,8 +126,10 @@ export type AgentConnectionOptions = Readonly<{
   /**
    * Hears an open Session begin a turn nobody here prompted, as its timers
    * do, before that turn's first update; it sets the Session's `listener`.
+   * With `asking`, the Session only asks a question between turns, as for the
+   * call of an MCP App's page.
    */
-  selfStarted(session: OpenSession): void
+  selfStarted(session: OpenSession, asking?: boolean): void
   logger: Logger
   clock: Clock
   budget: RetryBudget
@@ -204,24 +206,32 @@ export class AgentConnection {
   }
 
   /**
-   * Sends one request to the agent within the call deadline. A request the
+   * Sends one request to the agent within `timeoutMs`. A request the
    * deadline overtakes stops waiting for its answer.
    */
   async request<Response>(
     method: string,
     params: unknown,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeoutMs?: number
   ): Promise<Response> {
-    return this.#send(await this.#connected(signal), method, params, signal)
+    return this.#send(
+      await this.#connected(signal),
+      method,
+      params,
+      signal,
+      timeoutMs
+    )
   }
 
   async #send<Response>(
     { connection }: Live,
     method: string,
     params: unknown,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeoutMs = ADAPTER_CALL_MS
   ): Promise<Response> {
-    using deadline = new Deadline(ADAPTER_CALL_MS, this.#options.clock, signal)
+    using deadline = new Deadline(timeoutMs, this.#options.clock, signal)
     try {
       return (await connection.agent.request(method as never, params as never, {
         cancellationSignal: deadline.signal,
@@ -540,6 +550,7 @@ export class AgentConnection {
           capabilities: {
             session: { rewind: {} },
             elicitation: { form: {} },
+            _meta: { mcpApps: { version: 1 } },
           } as never,
         },
         { cancellationSignal: deadline.signal, stopWaitingOnCancel: true }
@@ -692,7 +703,9 @@ export class AgentConnection {
     ask: (childSessionId: string | undefined) => AgentAsk
   ): Promise<unknown> {
     const parent = this.#parents.get(sessionId)
-    const listener = this.#open.get(parent ?? sessionId)?.listener
+    const session = this.#open.get(parent ?? sessionId)
+    if (session && !session.listener) this.#options.selfStarted(session, true)
+    const listener = session?.listener
     const value = ask(parent ? sessionId : undefined)
     // With no listener nobody can answer: the agent hears it dismissed.
     return listener ? listener.ask(value) : dismissed(value)
