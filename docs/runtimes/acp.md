@@ -264,15 +264,21 @@ question that asks the person to open a URL is cancelled.
 
 The agent holds the connection to its MCP servers, so the gateway asks it for
 a tool's page and passes it the page's own calls. This needs an agent that
-advertises `_meta.mcpApps` at `initialize`: `_session/mcp/tools`,
-`_session/mcp/read_resource` and `_session/mcp/call_tool`. With any other
+advertises `_meta.mcpApps` in its capabilities, the contract of
+[claude-agent-acp #1718](https://github.com/agentclientprotocol/claude-agent-acp/pull/1718)
+and
+[codex-acp #813](https://github.com/agentclientprotocol/codex-acp/pull/813):
+`_session/mcp/tools/list`, `_session/mcp/resources/read`,
+`_session/mcp/tools/call` and `_meta.mcpApp` on a tool call. With any other
 agent, a tool with a page shows as an ordinary tool call.
 
 - The page and its calls need the Session open on the agent, so the gateway
   opens it for them. After a gateway restart, the first history page that holds
   an MCP call opens its Session too, to learn which tools have a page.
 - A page calls only the tools of its own server, and none it is hidden from.
-  Such a call asks for no approval, and Claude does not see it.
+  Claude does not see the call, but the agent decides it as Claude's own: the
+  permission rules apply, and where they ask, the operator gets the approval in
+  the Session, between turns too. The call waits five minutes for the answer.
 - A page gets no `domain` of its own and reads no files, and cannot give the
   model context (`ui/update-model-context`).
 

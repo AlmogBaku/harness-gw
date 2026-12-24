@@ -51,7 +51,7 @@ import type {
 } from "./agents"
 import type { AgentDialer } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
-import { callsMcpTools, createAcpMcpApps, type AcpMcpApps } from "./mcp-apps"
+import { calledServers, createAcpMcpApps, type AcpMcpApps } from "./mcp-apps"
 import { configWritesOf, modelStateOf } from "./options"
 import { nextRun, type SessionOpener } from "./schedules"
 import {
@@ -162,8 +162,8 @@ export class AcpRuntime implements ServerRuntime {
     })
     this.mcpApps = createAcpMcpApps({
       connection: (agentId) => this.#connection(agentId),
-      messages: async ({ agentId, providerSessionId }) =>
-        (await this.#transcript(agentId, providerSessionId)).messages(),
+      transcript: ({ agentId, providerSessionId }) =>
+        this.#transcript(agentId, providerSessionId),
       release: (connection, session) => this.turns.release(connection, session),
       logger: options.logger,
     })
@@ -419,12 +419,16 @@ export class AcpRuntime implements ServerRuntime {
       start > 0 ? window.findIndex((message) => message.role === "user") : 0
     const page: unknown[] = turnStart > 0 ? window.slice(turnStart) : window
     // The page's calls are asked next which of them open a view.
-    if (callsMcpTools(window))
-      await this.mcpApps.ready({
-        agentId,
-        providerSessionId: ids.providerSessionId(providerSessionId),
-        sessionId: ids.sessionId(providerSessionId),
-      })
+    const servers = calledServers(window)
+    if (servers.length)
+      await this.mcpApps.ready(
+        {
+          agentId,
+          providerSessionId: ids.providerSessionId(providerSessionId),
+          sessionId: ids.sessionId(providerSessionId),
+        },
+        servers
+      )
     const nextOffset = offset + page.length
     const todos = offset === 0 ? transcript.todos() : undefined
     if (todos)
@@ -734,8 +738,8 @@ export class AcpRuntime implements ServerRuntime {
         dialer: this.#options.dialer,
         folder: this.#options.folder,
         catalogChanged: () => this.#catalogChanged(),
-        selfStarted: (session) =>
-          this.turns.selfStarted(this.#connection(agentId), session),
+        selfStarted: (session, asking) =>
+          this.turns.selfStarted(this.#connection(agentId), session, asking),
         logger: this.#options.logger,
         clock: this.#options.clock,
         budget: this.#budget,
