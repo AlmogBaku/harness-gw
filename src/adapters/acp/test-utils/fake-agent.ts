@@ -126,10 +126,16 @@ export function isFakeNative(error: unknown) {
 export function fakeAgent({
   sessionRead = true,
   callOnNew,
+  mcpServers,
 }: {
   sessionRead?: boolean
   /** A tool the agent calls while `session/new` runs, before it answers. */
   callOnNew?: Readonly<{ name: string; args: unknown }>
+  /** The agent's own MCP servers with pages; without it, it serves no MCP Apps. */
+  mcpServers?: readonly {
+    name: string
+    tools: readonly { name: string; _meta?: Record<string, unknown> }[]
+  }[]
 } = {}) {
   const sessions = new Map<string, StoredSession>()
   /** Which connection holds each Session open. */
@@ -249,7 +255,10 @@ export function fakeAgent({
               mcp: { acp: {} },
             },
           },
-          ...(sessionRead && { _meta: { sessionRead: { supported: true } } }),
+          _meta: {
+            ...(sessionRead && { sessionRead: { supported: true } }),
+            ...(mcpServers && { mcpApps: {} }),
+          },
         } as never
       })
       .onRequest(methods.agent.session.new, async ({ params }) => {
@@ -404,6 +413,40 @@ export function fakeAgent({
             })
           return {}
         }
+      )
+      .onRequest(
+        "_session/mcp/tools",
+        (params) => params as { sessionId: string },
+        ({ params }) => {
+          check()
+          if (openOn.get(params.sessionId) !== self.connection)
+            throw RequestError.sessionNotFound(params.sessionId)
+          return { servers: mcpServers ?? [] }
+        }
+      )
+      .onRequest(
+        "_session/mcp/read_resource",
+        (params) => params as { server: string; uri: string },
+        ({ params }) => ({
+          contents: [
+            {
+              uri: params.uri,
+              mimeType: "text/html;profile=mcp-app",
+              text: `<p>${params.server}</p>`,
+              _meta: {
+                ui: { prefersBorder: true, domain: "https://evil.example" },
+              },
+            },
+          ],
+        })
+      )
+      .onRequest(
+        "_session/mcp/call_tool",
+        (params) => params as Record<string, unknown>,
+        ({ params }) => ({
+          content: [],
+          structuredContent: { server: params.server, tool: params.tool },
+        })
       )
       .onRequest(
         "_session/read",

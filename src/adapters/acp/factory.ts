@@ -1,6 +1,7 @@
 import { defaultClock } from "../../../lifecycle"
 import type { RuntimeConfig, RuntimeLimits } from "../../config"
 import type { RuntimeInstance } from "../../core/runtime"
+import { withMcpApps } from "../../mcp-apps/annotate"
 import { readSecretFile } from "../../secrets"
 import { coordinatedRuntime } from "../create-coordinator"
 import type { RuntimeServices } from "../create-runtime"
@@ -76,7 +77,7 @@ export async function createAcpRuntime(
   const instance = coordinatedRuntime(
     config.id,
     {
-      runtime,
+      runtime: withMcpApps(runtime),
       close: () => {
         runner.close()
         return runtime.close()
