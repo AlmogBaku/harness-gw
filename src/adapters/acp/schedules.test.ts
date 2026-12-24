@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from "vitest"
 import { useFakeClock } from "../../../test/support/fake-clock"
 import { captureLogs } from "../../../test/support/log-capture"
 import { defaultClock } from "../../../lifecycle"
-import { AcpRuntime } from "./adapter"
 import type { AgentDirectory, AgentEntry, Schedule } from "./agents"
 import { coordinatedRuntime } from "../create-coordinator"
 import {
@@ -11,7 +10,7 @@ import {
   ScheduleRunner,
   type SessionOpening,
 } from "./schedules"
-import { FAKE_AGENT_ID, FAKE_FOLDER, fakeAgent } from "./test-utils/fake-agent"
+import { FAKE_AGENT_ID, fakeAgent, runtimeOn } from "./test-utils/fake-agent"
 
 const NIGHTLY: Schedule = {
   id: "nightly",
@@ -154,13 +153,7 @@ describe("ScheduleRunner", () => {
 describe("coordinatorOpener", () => {
   it("opens a titled Session as the operator, as its custom agent, and starts its first turn", async () => {
     const agent = fakeAgent()
-    const runtime = new AcpRuntime({
-      directory: agent.directory,
-      dialer: agent.dialer,
-      folder: FAKE_FOLDER,
-      logger: captureLogs().logger,
-      clock: defaultClock,
-    })
+    const runtime = runtimeOn(agent)
     const instance = coordinatedRuntime(
       "acp",
       { runtime, close: () => runtime.close() },

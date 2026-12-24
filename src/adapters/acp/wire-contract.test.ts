@@ -1,9 +1,12 @@
-import { defaultClock } from "../../../lifecycle"
 import { inviteSessionKey } from "../../core/invite-key"
 import { runWireContract } from "../../acp/wire-contract"
 import { coordinatedRuntime } from "../create-coordinator"
-import { AcpRuntime } from "./adapter"
-import { FAKE_AGENT_ID, FAKE_FOLDER, fakeAgent } from "./test-utils/fake-agent"
+import {
+  FAKE_AGENT_ID,
+  FAKE_FOLDER,
+  fakeAgent,
+  runtimeOn,
+} from "./test-utils/fake-agent"
 
 runWireContract(
   "ACP",
@@ -20,13 +23,7 @@ runWireContract(
         sandboxd: { tokenFile: "/run/secrets/sandboxd-token" },
       },
       runtimeFactory: async (config, limits, { logger }) => {
-        const runtime = new AcpRuntime({
-          directory: agent.directory,
-          dialer: agent.dialer,
-          folder: FAKE_FOLDER,
-          logger,
-          clock: defaultClock,
-        })
+        const runtime = runtimeOn(agent, { logger })
         return coordinatedRuntime(
           config.id,
           { runtime, close: () => runtime.close() },
@@ -177,19 +174,7 @@ runWireContract(
           }
         })(),
         async spawnChild() {
-          const childId = `child-${reply()}`
-          await agent.update({
-            sessionUpdate: "subagent_update",
-            sessionId: childId,
-            title: "Child",
-            capabilities: { cancel: {} },
-            state: { state: "running" },
-          })
-          await agent.childUpdate(childId, {
-            sessionUpdate: "agent_message_chunk",
-            messageId: `${childId}-reply`,
-            content: { type: "text", text: "Child at work." },
-          })
+          const childId = await agent.spawnChild(`child-${reply()}`)
           await agent.childUpdate(childId, {
             sessionUpdate: "state_update",
             state: "idle",
@@ -197,21 +182,7 @@ runWireContract(
           })
           return childId
         },
-        async compact() {
-          const compactionId = `compaction-${reply()}`
-          await agent.update({
-            sessionUpdate: "compaction_update",
-            compactionId,
-            status: "in_progress",
-          })
-          await agent.update({
-            sessionUpdate: "compaction_update",
-            compactionId,
-            status: "completed",
-            summary: [{ type: "text", text: "Earlier turns." }],
-          })
-          return compactionId
-        },
+        compact: () => agent.compact(`compaction-${reply()}`),
       },
       // The agent finds an invited Session by its title.
       async invite(ref, said) {

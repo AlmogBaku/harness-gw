@@ -22,6 +22,7 @@ import { ADAPTER_CALL_MS, LINK_WAIT_MS } from "../../core/limits"
 import type { AgentDirectory } from "./agents"
 import type { AgentDialer, AgentProcess } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
+import { dismissed } from "./requests"
 import { TOOL_SERVER_NAME } from "./tools"
 import { toolNameOf, Transcript, type KnownUpdate } from "./transcript"
 
@@ -693,10 +694,7 @@ export class AgentConnection {
     const parent = this.#parents.get(sessionId)
     const listener = this.#open.get(parent ?? sessionId)?.listener
     const value = ask(parent ? sessionId : undefined)
-    if (listener) return listener.ask(value)
-    // Nobody can answer: the agent hears the request dismissed.
-    return value.kind === "permission"
-      ? { outcome: { outcome: "cancelled" } }
-      : { action: "cancel" }
+    // With no listener nobody can answer: the agent hears it dismissed.
+    return listener ? listener.ask(value) : dismissed(value)
   }
 }

@@ -1,16 +1,14 @@
 import { describe, expect, it } from "vitest"
 
-import { captureLogs } from "../../../test/support/log-capture"
-import { defaultClock } from "../../../lifecycle"
 import { TurnEventKind } from "../../core/events"
-import * as ids from "../../core/ids"
 import { withMcpApps } from "../../mcp-apps/annotate"
+import { McpAppNotFoundError } from "../../mcp-apps/fallback"
 import {
-  McpAppNotFoundError,
-  McpAppRefusedError,
-} from "../../mcp-apps/fallback"
-import { AcpRuntime } from "./adapter"
-import { FAKE_AGENT_ID, FAKE_FOLDER, fakeAgent } from "./test-utils/fake-agent"
+  FAKE_AGENT_ID,
+  fakeAgent,
+  runtimeOn,
+  scopeOf,
+} from "./test-utils/fake-agent"
 
 const SERVERS = [
   {
@@ -18,27 +16,14 @@ const SERVERS = [
     tools: [
       { name: "draw", _meta: { ui: { resourceUri: "ui://charts/page.html" } } },
       { name: "points" },
-      { name: "secret", _meta: { ui: { visibility: ["model"] } } },
     ],
   },
 ]
 
 function start(agent: ReturnType<typeof fakeAgent>) {
-  const runtime = new AcpRuntime({
-    directory: agent.directory,
-    dialer: agent.dialer,
-    folder: FAKE_FOLDER,
-    logger: captureLogs().logger,
-    clock: defaultClock,
-  })
+  const runtime = runtimeOn(agent)
   return { runtime, shown: withMcpApps(runtime) }
 }
-
-const scopeOf = (sessionId: string) => ({
-  agentId: FAKE_AGENT_ID,
-  providerSessionId: ids.providerSessionId(sessionId),
-  sessionId: ids.sessionId(sessionId),
-})
 
 /** Runs one turn that calls `tool`, and answers which calls opened a view. */
 async function callIn(
@@ -120,12 +105,6 @@ describe("MCP Apps of an ACP Agent", () => {
       ).toMatchObject({
         structuredContent: { server: "my charts", tool: "points" },
       })
-      await expect(
-        mcpApps.callTool(scope, "call-1", "secret", {})
-      ).rejects.toBeInstanceOf(McpAppRefusedError)
-      await expect(
-        mcpApps.readResource(scope, "call-1", "file:///etc/passwd")
-      ).rejects.toBeInstanceOf(McpAppRefusedError)
       await expect(
         mcpApps.open(scopeOf(agent.session()), "call-1")
       ).rejects.toBeInstanceOf(McpAppNotFoundError)

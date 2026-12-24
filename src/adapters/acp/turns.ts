@@ -27,7 +27,7 @@ import { storageReceipt } from "../../core/storage-receipt"
 import type { AgentAsk, AgentConnection, OpenSession } from "./agent-connection"
 import { AcpRuntimeError } from "./failures"
 import { LiveTurn } from "./live"
-import { mapAsk, type MappedAsk } from "./requests"
+import { dismissed, mapAsk, type MappedAsk } from "./requests"
 
 /** How long a Session stays open on its agent after its last turn ended. */
 export const SESSION_IDLE_MS = 15 * 60_000
@@ -364,12 +364,7 @@ export class AcpTurns implements ServerTurnEngine {
     const requestId = crypto.randomUUID()
     const mapped = turn.ended ? undefined : mapAsk(ask, requestId)
     // A question nobody here can show is dismissed, as an unanswered one is.
-    if (!mapped)
-      return Promise.resolve(
-        ask.kind === "permission"
-          ? { outcome: { outcome: "cancelled" } }
-          : { action: "cancel" }
-      )
+    if (!mapped) return Promise.resolve(dismissed(ask))
     return new Promise((resolve) => {
       turn.asks.set(requestId, { mapped, resolve })
       ask.signal.addEventListener(
