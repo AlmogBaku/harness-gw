@@ -51,6 +51,7 @@ import type {
 } from "./agents"
 import type { AgentDialer } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
+import { callsMcpTools, createAcpMcpApps, type AcpMcpApps } from "./mcp-apps"
 import { configWritesOf, modelStateOf } from "./options"
 import { nextRun, type SessionOpener } from "./schedules"
 import {
@@ -139,6 +140,7 @@ function slashCommandsOf(commands: readonly AvailableCommand[]) {
  */
 export class AcpRuntime implements ServerRuntime {
   readonly turns: AcpTurns
+  readonly mcpApps: AcpMcpApps
   /** The directory and each agent connection report their own outages. */
   readonly link: ServerLink = READY_LINK
   readonly #options: AcpRuntimeOptions
@@ -156,6 +158,13 @@ export class AcpRuntime implements ServerRuntime {
     this.turns = new AcpTurns({
       connection: (agentId) => this.#connection(agentId),
       clock: options.clock,
+      logger: options.logger,
+    })
+    this.mcpApps = createAcpMcpApps({
+      connection: (agentId) => this.#connection(agentId),
+      messages: async ({ agentId, providerSessionId }) =>
+        (await this.#transcript(agentId, providerSessionId)).messages(),
+      release: (connection, session) => this.turns.release(connection, session),
       logger: options.logger,
     })
     this.#stopWatching = options.directory.watch(() => {
@@ -409,6 +418,13 @@ export class AcpRuntime implements ServerRuntime {
     const turnStart =
       start > 0 ? window.findIndex((message) => message.role === "user") : 0
     const page: unknown[] = turnStart > 0 ? window.slice(turnStart) : window
+    // The page's calls are asked next which of them open a view.
+    if (callsMcpTools(window))
+      await this.mcpApps.ready({
+        agentId,
+        providerSessionId: ids.providerSessionId(providerSessionId),
+        sessionId: ids.sessionId(providerSessionId),
+      })
     const nextOffset = offset + page.length
     const todos = offset === 0 ? transcript.todos() : undefined
     if (todos)

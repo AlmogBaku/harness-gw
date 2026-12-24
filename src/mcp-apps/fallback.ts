@@ -103,9 +103,19 @@ function splitToolName(
   return server === undefined ? undefined : { server, tool: toolName }
 }
 
+/** What reaches a server: the gateway's own client, or a runtime's relay. */
+export type McpAppHost = Pick<
+  McpAppClient,
+  "appResource" | "readResource" | "readFile" | "callTool"
+> &
+  Record<
+    "tools" | "refreshTools",
+    (server: McpAppEndpoint) => Promise<readonly Pick<Tool, "name" | "_meta">[]>
+  >
+
 export function createMcpAppsFallback(
   source: McpAppsSource,
-  client: McpAppClient,
+  client: McpAppHost,
   logger: Logger
 ): ServerMcpApps {
   /** Flagged calls of running turns, keyed by Session then toolCallId. */
@@ -131,8 +141,8 @@ export function createMcpAppsFallback(
   async function findTool(
     endpoint: McpAppEndpoint,
     name: string
-  ): Promise<Tool | undefined> {
-    const match = (tools: readonly Tool[]) =>
+  ): Promise<Pick<Tool, "name" | "_meta"> | undefined> {
+    const match = (tools: readonly Pick<Tool, "name" | "_meta">[]) =>
       tools.find((tool) => tool.name === name)
     return (
       match(await client.tools(endpoint)) ??

@@ -260,10 +260,26 @@ in its settings in the Agent's home or picked as the mode setting, decides
 which tools ask. A question the agent asks with a form shows as a question; a
 question that asks the person to open a URL is cancelled.
 
+## MCP Apps
+
+The agent holds the connection to its MCP servers, so the gateway asks it for
+a tool's page and passes it the page's own calls. This needs an agent that
+advertises `_meta.mcpApps` at `initialize`: `_session/mcp/tools`,
+`_session/mcp/read_resource` and `_session/mcp/call_tool`. With any other
+agent, a tool with a page shows as an ordinary tool call.
+
+- The page and its calls need the Session open on the agent, so the gateway
+  opens it for them. After a gateway restart, the first history page that holds
+  an MCP call opens its Session too, to learn which tools have a page.
+- A page calls only the tools of its own server, and none it is hidden from.
+  Such a call asks for no approval, and Claude does not see it.
+- A page gets no `domain` of its own and reads no files, and cannot give the
+  model context (`ui/update-model-context`).
+
 ## Capability limits
 
-- Prompts carry text only. Attachments, Artifacts, file reads, MCP Apps,
-  voice and steering are unavailable.
+- Prompts carry text only. Attachments, Artifacts, file reads, voice and
+  steering are unavailable.
 - Session pins, archive and read state are unavailable.
 - A turn ends with its connection; see
   [The connection to an Agent](#the-connection-to-an-agent).
