@@ -17,6 +17,7 @@ import type {
   StartingFile,
 } from "./agents"
 import type { SessionOpening } from "./schedules"
+import { SESSION_IDLE_MS } from "./turns"
 import { FAKE_AGENT_ID, FAKE_FOLDER, fakeAgent } from "./test-utils/fake-agent"
 
 function runtimeOn(agent: ReturnType<typeof fakeAgent>, clock = defaultClock) {
@@ -194,6 +195,120 @@ describe("ACP runtime", () => {
         currentValue: "plan",
       })
       await agent.finish()
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it("streams a turn the agent began by itself, with its approval, to whoever watches", async () => {
+    const agent = fakeAgent()
+    const runtime = runtimeOn(agent)
+    try {
+      const { session } = await runtime.createSession(FAKE_AGENT_ID)
+      const scope = {
+        agentId: FAKE_AGENT_ID,
+        providerSessionId: ids.providerSessionId(session.id),
+        sessionId: ids.sessionId(session.id),
+      }
+      let heard = 0
+      const watch = () =>
+        runtime.turns.subscribeTurns(scope, {
+          onTurn: () => (heard += 1),
+          onError: () => {},
+        })
+      watch()
+      expect(await runtime.turns.discover(scope, "none")).toBeUndefined()
+
+      await agent.startTurn(session.id)
+      await agent.progress("Tick.")
+      const answer = agent.ask("session/request_permission", {
+        title: "Write a file",
+        options: [
+          { optionId: "yes", kind: "allow_once", name: "Yes" },
+          { optionId: "no", kind: "reject_once", name: "No" },
+        ],
+      })
+      await expect.poll(() => heard).toBe(1)
+      // One who comes later hears of the turn still running.
+      watch()
+      await expect.poll(() => heard).toBe(2)
+
+      const found = await runtime.turns.discover(scope, "adopted-1")
+      expect(found).toMatchObject({ state: "running", fromStart: true })
+      const kinds: string[] = []
+      for await (const event of found!.handle.events) {
+        kinds.push(event.kind)
+        if (event.kind !== TurnEventKind.TurnRequiresAction) continue
+        await runtime.turns.start(scope, {
+          turnId: "adopted-1",
+          replies: [
+            {
+              requestId: event.requests[0]!.requestId,
+              status: "resolved",
+              payload: "once",
+            },
+          ],
+        })
+        expect(await answer).toEqual({
+          outcome: { outcome: "selected", optionId: "yes" },
+        })
+        await agent.finish()
+      }
+      expect(kinds[0]).toBe(TurnEventKind.TurnStarted)
+      expect(kinds).toContain(TurnEventKind.MessageChunk)
+      expect(kinds.at(-1)).toBe(TurnEventKind.TurnEnded)
+      expect(await runtime.turns.discover(scope, "none")).toBeUndefined()
+      expect(runtime.turns.size).toBe(0)
+
+      // The turn of a prompt is the gateway's own, never discovered.
+      await runtime.turns.start(scope, {
+        turnId: "turn-1",
+        messageId: "user-1",
+        prompt: "Hello.",
+      })
+      expect(await runtime.turns.discover(scope, "none")).toBeUndefined()
+      expect(heard).toBe(2)
+      await agent.finish()
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it("closes an idle Session, but not one a timer set inside may still wake", async () => {
+    const agent = fakeAgent()
+    const idle: (() => void)[] = []
+    const runtime = runtimeOn(agent, {
+      ...defaultClock,
+      setTimeout: (callback, ms) =>
+        ms === SESSION_IDLE_MS
+          ? idle.push(callback)
+          : defaultClock.setTimeout(callback, ms),
+    })
+    const run = async (sessionId: string, tool: string) => {
+      const handle = await runtime.turns.start(
+        {
+          agentId: FAKE_AGENT_ID,
+          providerSessionId: ids.providerSessionId(sessionId),
+          sessionId: ids.sessionId(sessionId),
+        },
+        { turnId: "turn-1", messageId: "user-1", prompt: "Go." }
+      )
+      await agent.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: `${sessionId}-call`,
+        name: tool,
+        title: tool,
+        status: "completed",
+      })
+      await agent.finish()
+      await handle.settled
+      for (const close of idle.splice(0)) close()
+    }
+    try {
+      await run(agent.session(), "CronCreate")
+      expect(idle).toHaveLength(1)
+      await run(agent.session(), "Read")
+      await expect.poll(() => agent.closes()).toBe(1)
     } finally {
       await runtime.close()
     }

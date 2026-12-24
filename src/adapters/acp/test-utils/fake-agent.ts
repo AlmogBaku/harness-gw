@@ -560,6 +560,16 @@ export function fakeAgent({
     },
     /** Resolves at the next `session/cancel` the agent receives. */
     cancelled: () => new Promise<void>((resolve) => cancels.push(resolve)),
+    /** Begins a turn in an open Session with no prompt, as a timer does. */
+    async startTurn(sessionId: string) {
+      const connection = openOn.get(sessionId)
+      if (!connection) throw new Error(`Session ${sessionId} is not open`)
+      running = { sessionId, replies: 0, connection }
+      await send(connection, sessionId, {
+        sessionUpdate: "state_update",
+        state: "running",
+      })
+    },
     /** Sends an update of the running turn's Session, stored. */
     async update(update: Record<string, unknown>) {
       await record(running_().sessionId, update)

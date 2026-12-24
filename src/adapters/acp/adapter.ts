@@ -718,6 +718,8 @@ export class AcpRuntime implements ServerRuntime {
         dialer: this.#options.dialer,
         folder: this.#options.folder,
         catalogChanged: () => this.#catalogChanged(),
+        selfStarted: (session) =>
+          this.turns.selfStarted(this.#connection(agentId), session),
         logger: this.#options.logger,
         clock: this.#options.clock,
         budget: this.#budget,
@@ -957,10 +959,10 @@ export class AcpRuntime implements ServerRuntime {
 
   #state(agentId: string, sessionId: string): SessionState {
     const open = this.#connections.get(agentId)?.opened(sessionId)
-    if (this.turns.running(agentId, sessionId) || open?.state === "running")
-      return { status: "running" }
     if (open?.state === "requires_action")
       return { status: "waiting-for-input" }
+    if (this.turns.running(agentId, sessionId) || open?.state === "running")
+      return { status: "running" }
     return { status: "idle" }
   }
 
