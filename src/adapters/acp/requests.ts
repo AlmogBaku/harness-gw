@@ -110,6 +110,13 @@ function formContent(fields: readonly Field[], answers: unknown) {
   return content
 }
 
+/** The agent's answer to an ask nobody answers, as after a Stop. */
+export function dismissed({ kind }: AgentAsk): unknown {
+  return kind === "permission"
+    ? { outcome: { outcome: "cancelled" } }
+    : { action: "cancel" }
+}
+
 /** Maps one ask of the agent to the request the operator answers. */
 export function mapAsk(
   ask: AgentAsk,
@@ -151,9 +158,9 @@ export function mapAsk(
             : undefined
         return optionId
           ? { outcome: { outcome: "selected", optionId } }
-          : { outcome: { outcome: "cancelled" } }
+          : dismissed(ask)
       },
-      dismissed: () => ({ outcome: { outcome: "cancelled" } }),
+      dismissed: () => dismissed(ask),
     }
   }
   const params = ask.params as {
@@ -183,6 +190,6 @@ export function mapAsk(
         ?.answers
       return { action: "accept", content: formContent(fields, answers) }
     },
-    dismissed: () => ({ action: "cancel" }),
+    dismissed: () => dismissed(ask),
   }
 }

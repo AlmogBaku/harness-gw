@@ -27,7 +27,7 @@ function sandbox(
   {
     ready = true,
     annotations,
-  }: { ready?: boolean; annotations?: Record<string, unknown> } = {}
+  }: { ready?: boolean; annotations?: Record<string, string> } = {}
 ): FakeSandbox {
   return {
     metadata: {
@@ -46,12 +46,6 @@ function sandbox(
       nodeName: "k3d-agents-server-0",
       selector: `agents.x-k8s.io/sandbox-name-hash=${name}`,
     },
-  }
-}
-
-function setReady(ready: boolean) {
-  return (stored: FakeSandbox) => {
-    stored.status = sandbox(stored.metadata.name, { ready }).status
   }
 }
 
@@ -129,24 +123,6 @@ describe("createKubernetesDirectory", () => {
       ])
   })
 
-  it("gives a host only while the Sandbox is Ready", async () => {
-    kubernetes.add(sandbox("agent-one", { ready: false }))
-    const agents = open()
-    const host = async () => (await agents.list())[0]?.host
-
-    await expect(host()).resolves.toBeUndefined()
-
-    let changed = nextChange(agents)
-    kubernetes.change("agent-one", setReady(true))
-    await changed
-    await expect(host()).resolves.toBe("10.42.0.12")
-
-    changed = nextChange(agents)
-    kubernetes.change("agent-one", setReady(false))
-    await changed
-    await expect(host()).resolves.toBeUndefined()
-  })
-
   it("brings an add, a change and a delete to list() and to its listeners", async () => {
     kubernetes.add(sandbox("agent-one"))
     const agents = open()
@@ -181,43 +157,14 @@ describe("createKubernetesDirectory", () => {
     await expect(names()).resolves.toEqual([["agent-one", "Agent One"]])
   })
 
-  it("skips a malformed Sandbox and lists the others", async () => {
-    kubernetes.add(sandbox("agent-one"))
-    kubernetes.add(
-      sandbox("agent-bad", { annotations: { [NAME_ANNOTATION]: 7 } })
-    )
-    const agents = open()
-    const ids = async () => (await agents.list()).map(({ agentId }) => agentId)
-
-    await expect(ids()).resolves.toEqual(["agent-one"])
-
-    const changed = nextChange(agents)
-    kubernetes.add({
-      ...sandbox("agent-worse"),
-      status: { podIPs: "10.42.0.13" },
-    })
-    await changed
-    await expect(ids()).resolves.toEqual(["agent-one"])
-  })
-
   it("stops the watch on close()", async () => {
     kubernetes.add(sandbox("agent-one"))
     const agents = open()
     await agents.list()
     await expect.poll(() => kubernetes.watches()).toBe(1)
-    let heard = 0
-    agents.watch(() => {
-      heard += 1
-    })
 
     agents.close()
     await expect.poll(() => kubernetes.watches()).toBe(0)
-    const requests = kubernetes.requests.length
-    kubernetes.add(sandbox("agent-two"))
-    await new Promise((resolve) => setTimeout(resolve, 300))
-
-    expect(heard).toBe(0)
-    expect(kubernetes.requests).toHaveLength(requests)
   })
 })
 

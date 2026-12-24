@@ -15,7 +15,11 @@ import {
   type SessionUpdate,
 } from "@agentclientprotocol/sdk/experimental/v2/unstable"
 
+import { captureLogs } from "../../../../test/support/log-capture"
+import { defaultClock } from "../../../../lifecycle"
 import type { CallerError } from "../../../core/failures"
+import * as ids from "../../../core/ids"
+import { AcpRuntime, type AcpRuntimeOptions } from "../adapter"
 import type { AgentDirectory, AgentEntry } from "../agents"
 import type { AgentDialer } from "../connection"
 import { AcpRuntimeError } from "../failures"
@@ -630,6 +634,33 @@ export function fakeAgent({
     async childUpdate(childId: string, update: Record<string, unknown>) {
       await send(running_().connection, childId, update)
     },
+    /** Spawns a child Session in the running turn, which says one thing. */
+    async spawnChild(childId: string) {
+      await this.update({
+        sessionUpdate: "subagent_update",
+        sessionId: childId,
+        title: "Child",
+        capabilities: { cancel: {} },
+        state: { state: "running" },
+      })
+      await this.childUpdate(childId, {
+        sessionUpdate: "agent_message_chunk",
+        messageId: `${childId}-reply`,
+        content: { type: "text", text: "Child at work." },
+      })
+      return childId
+    },
+    /** Compacts the running turn's Session. */
+    async compact(compactionId: string) {
+      const update = { sessionUpdate: "compaction_update", compactionId }
+      await this.update({ ...update, status: "in_progress" })
+      await this.update({
+        ...update,
+        status: "completed",
+        summary: [{ type: "text", text: "Earlier turns." }],
+      })
+      return compactionId
+    },
     /** Asks the running turn's operator; resolves with the answer. */
     ask(method: string, params: Record<string, unknown>, signal?: AbortSignal) {
       const { connection, sessionId } = running_()
@@ -672,3 +703,25 @@ export function fakeAgent({
 }
 
 export type FakeAgent = ReturnType<typeof fakeAgent>
+
+/** The runtime over `agent`, with what a test sets of its options. */
+export function runtimeOn(
+  agent: FakeAgent,
+  options: Partial<AcpRuntimeOptions> = {}
+) {
+  return new AcpRuntime({
+    directory: agent.directory,
+    dialer: agent.dialer,
+    folder: FAKE_FOLDER,
+    logger: captureLogs().logger,
+    clock: defaultClock,
+    ...options,
+  })
+}
+
+/** A Session of the fake Agent, whose public id is the agent's own. */
+export const scopeOf = (sessionId: string) => ({
+  agentId: FAKE_AGENT_ID,
+  providerSessionId: ids.providerSessionId(sessionId),
+  sessionId: ids.sessionId(sessionId),
+})

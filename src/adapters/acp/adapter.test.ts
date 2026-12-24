@@ -1,10 +1,8 @@
 import { describe, expect, it } from "vitest"
 
-import { captureLogs } from "../../../test/support/log-capture"
 import { defaultClock } from "../../../lifecycle"
 import { TurnEventKind, type TurnEvent } from "../../core/events"
-import * as ids from "../../core/ids"
-import { AcpRuntime, MAX_SCHEDULES } from "./adapter"
+import { MAX_SCHEDULES } from "./adapter"
 import { READ_KEPT_MS } from "./agent-connection"
 import type {
   AgentDirectory,
@@ -18,17 +16,12 @@ import type {
 } from "./agents"
 import type { SessionOpening } from "./schedules"
 import { SESSION_IDLE_MS } from "./turns"
-import { FAKE_AGENT_ID, FAKE_FOLDER, fakeAgent } from "./test-utils/fake-agent"
-
-function runtimeOn(agent: ReturnType<typeof fakeAgent>, clock = defaultClock) {
-  return new AcpRuntime({
-    directory: agent.directory,
-    dialer: agent.dialer,
-    folder: FAKE_FOLDER,
-    logger: captureLogs().logger,
-    clock,
-  })
-}
+import {
+  FAKE_AGENT_ID,
+  fakeAgent,
+  runtimeOn,
+  scopeOf,
+} from "./test-utils/fake-agent"
 
 /**
  * A runtime whose gateway tools act in memory: each Agent the create-Agent
@@ -83,12 +76,8 @@ function creatingRuntime(agent: ReturnType<typeof fakeAgent>) {
       return next
     },
   }
-  const runtime = new AcpRuntime({
+  const runtime = runtimeOn(agent, {
     directory,
-    dialer: agent.dialer,
-    folder: FAKE_FOLDER,
-    logger: captureLogs().logger,
-    clock: defaultClock,
     creation: { maker, files },
     schedules,
     open: async (agentId, opening) => {
@@ -174,14 +163,11 @@ describe("ACP runtime", () => {
     const sessionId = agent.session()
     const runtime = runtimeOn(agent)
     try {
-      const handle = await runtime.turns.start(
-        {
-          agentId: FAKE_AGENT_ID,
-          providerSessionId: ids.providerSessionId(sessionId),
-          sessionId: ids.sessionId(sessionId),
-        },
-        { turnId: "turn-1", messageId: "user-1", prompt: "Plan it." }
-      )
+      const handle = await runtime.turns.start(scopeOf(sessionId), {
+        turnId: "turn-1",
+        messageId: "user-1",
+        prompt: "Plan it.",
+      })
       await agent.changeMode("plan")
       const kinds: string[] = []
       for await (const event of handle.events) {
@@ -205,11 +191,7 @@ describe("ACP runtime", () => {
     const runtime = runtimeOn(agent)
     try {
       const { session } = await runtime.createSession(FAKE_AGENT_ID)
-      const scope = {
-        agentId: FAKE_AGENT_ID,
-        providerSessionId: ids.providerSessionId(session.id),
-        sessionId: ids.sessionId(session.id),
-      }
+      const scope = scopeOf(session.id)
       let heard = 0
       const watch = () =>
         runtime.turns.subscribeTurns(scope, {
@@ -278,21 +260,20 @@ describe("ACP runtime", () => {
     const agent = fakeAgent()
     const idle: (() => void)[] = []
     const runtime = runtimeOn(agent, {
-      ...defaultClock,
-      setTimeout: (callback, ms) =>
-        ms === SESSION_IDLE_MS
-          ? idle.push(callback)
-          : defaultClock.setTimeout(callback, ms),
+      clock: {
+        ...defaultClock,
+        setTimeout: (callback, ms) =>
+          ms === SESSION_IDLE_MS
+            ? idle.push(callback)
+            : defaultClock.setTimeout(callback, ms),
+      },
     })
     const run = async (sessionId: string, tool: string) => {
-      const handle = await runtime.turns.start(
-        {
-          agentId: FAKE_AGENT_ID,
-          providerSessionId: ids.providerSessionId(sessionId),
-          sessionId: ids.sessionId(sessionId),
-        },
-        { turnId: "turn-1", messageId: "user-1", prompt: "Go." }
-      )
+      const handle = await runtime.turns.start(scopeOf(sessionId), {
+        turnId: "turn-1",
+        messageId: "user-1",
+        prompt: "Go.",
+      })
       await agent.update({
         sessionUpdate: "tool_call_update",
         toolCallId: `${sessionId}-call`,
@@ -351,11 +332,13 @@ describe("ACP runtime", () => {
     const sessionId = agent.session()
     const expiries: (() => void)[] = []
     const runtime = runtimeOn(agent, {
-      ...defaultClock,
-      setTimeout: (callback, ms) =>
-        ms === READ_KEPT_MS
-          ? expiries.push(callback)
-          : defaultClock.setTimeout(callback, ms),
+      clock: {
+        ...defaultClock,
+        setTimeout: (callback, ms) =>
+          ms === READ_KEPT_MS
+            ? expiries.push(callback)
+            : defaultClock.setTimeout(callback, ms),
+      },
     })
     try {
       const first = await runtime.history(FAKE_AGENT_ID, sessionId, 1, 0)
@@ -374,11 +357,7 @@ describe("ACP runtime", () => {
     const agent = fakeAgent()
     const sessionId = agent.session()
     const { runtime, made, written } = creatingRuntime(agent)
-    const scope = {
-      agentId: FAKE_AGENT_ID,
-      providerSessionId: ids.providerSessionId(sessionId),
-      sessionId: ids.sessionId(sessionId),
-    }
+    const scope = scopeOf(sessionId)
     try {
       const turn = await runtime.turns.start(scope, {
         turnId: "turn-1",
@@ -450,14 +429,11 @@ describe("ACP runtime", () => {
     const sessionId = agent.session()
     const { runtime, made } = creatingRuntime(agent)
     try {
-      await runtime.turns.start(
-        {
-          agentId: FAKE_AGENT_ID,
-          providerSessionId: ids.providerSessionId(sessionId),
-          sessionId: ids.sessionId(sessionId),
-        },
-        { turnId: "turn-1", messageId: "user-1", prompt: "Make one." }
-      )
+      await runtime.turns.start(scopeOf(sessionId), {
+        turnId: "turn-1",
+        messageId: "user-1",
+        prompt: "Make one.",
+      })
       for (const input of [
         { name: "Helper", image: "registry.example/agent:1" },
         { name: "Helper", files: [{ path: "../x", content: "" }] },
@@ -487,14 +463,11 @@ describe("ACP runtime", () => {
         {}
       )
       const sessionId = invited!.providerSessionId
-      await runtime.turns.start(
-        {
-          agentId: FAKE_AGENT_ID,
-          providerSessionId: sessionId,
-          sessionId: ids.sessionId(sessionId),
-        },
-        { turnId: "turn-1", messageId: "user-1", prompt: "Make one." }
-      )
+      await runtime.turns.start(scopeOf(sessionId), {
+        turnId: "turn-1",
+        messageId: "user-1",
+        prompt: "Make one.",
+      })
       const outcome = answerOf(
         await agent.callTool(sessionId, "create_agent", HELPER)
       )
@@ -516,14 +489,11 @@ describe("ACP runtime", () => {
       // After a restart, the Session's title still says a guest was invited.
       const restarted = creatingRuntime(agent)
       try {
-        await restarted.runtime.turns.start(
-          {
-            agentId: FAKE_AGENT_ID,
-            providerSessionId: sessionId,
-            sessionId: ids.sessionId(sessionId),
-          },
-          { turnId: "turn-2", messageId: "user-2", prompt: "Make one." }
-        )
+        await restarted.runtime.turns.start(scopeOf(sessionId), {
+          turnId: "turn-2",
+          messageId: "user-2",
+          prompt: "Make one.",
+        })
         const again = answerOf(
           await agent.callTool(sessionId, "create_agent", HELPER)
         )
