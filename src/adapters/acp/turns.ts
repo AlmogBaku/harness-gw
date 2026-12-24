@@ -65,7 +65,11 @@ class TurnQueue implements AsyncIterable<TurnEvent> {
   }
 }
 
-type Ask = { mapped: MappedAsk; resolve(answer: unknown): void }
+type Ask = {
+  readonly ask: AgentAsk
+  mapped: MappedAsk
+  resolve(answer: unknown): void
+}
 
 type Turn = {
   readonly key: string
@@ -363,7 +367,15 @@ export class AcpTurns implements ServerTurnEngine {
     const { events, ended } = turn.live.own(update)
     for (const event of events) turn.queue.push(event)
     // An idle the agent reported before this turn's work began is not its end.
-    if (ended && turn.running) this.#end(turn, ended)
+    if (!ended || !turn.running) return
+    // The turn did not wait for a question still open, as one for the call of
+    // an MCP App's page: it goes on in a turn of its own.
+    const open = [...turn.asks.values()]
+    turn.asks.clear()
+    this.#end(turn, ended)
+    if (open.length) this.selfStarted(turn.connection, turn.session, true)
+    for (const { ask, resolve } of open)
+      resolve(turn.session.listener?.ask(ask) ?? dismissed(ask))
   }
 
   #ask(turn: Turn, ask: AgentAsk): Promise<unknown> {
@@ -371,11 +383,11 @@ export class AcpTurns implements ServerTurnEngine {
     const mapped = turn.ended ? undefined : mapAsk(ask, requestId)
     // A question nobody here can show is dismissed, as an unanswered one is.
     if (!mapped) {
-      this.#asked(turn)
+      this.#endIfAnswered(turn)
       return Promise.resolve(dismissed(ask))
     }
     return new Promise((resolve) => {
-      turn.asks.set(requestId, { mapped, resolve })
+      turn.asks.set(requestId, { ask, mapped, resolve })
       ask.signal.addEventListener(
         "abort",
         () => this.#withdraw(turn, requestId),
@@ -386,7 +398,7 @@ export class AcpTurns implements ServerTurnEngine {
   }
 
   /** Ends a turn that was only a question's, once none is open. */
-  #asked(turn: Turn) {
+  #endIfAnswered(turn: Turn) {
     if (turn.selfStartedAt !== undefined && !turn.running && !turn.asks.size)
       this.#end(turn, { kind: TurnEventKind.TurnEnded })
   }
@@ -412,7 +424,7 @@ export class AcpTurns implements ServerTurnEngine {
     const resumed = turn.resumed
     turn.resumed = undefined
     resumed?.()
-    this.#asked(turn)
+    this.#endIfAnswered(turn)
   }
 
   #answer(
@@ -438,7 +450,7 @@ export class AcpTurns implements ServerTurnEngine {
       ask.resolve(ask.mapped.answer(reply))
     }
     this.#present(turn)
-    this.#asked(turn)
+    this.#endIfAnswered(turn)
     return this.#handle(turn)
   }
 

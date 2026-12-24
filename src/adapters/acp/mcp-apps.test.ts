@@ -119,7 +119,7 @@ describe("MCP Apps of an ACP Agent", () => {
     }
   })
 
-  it("asks whoever watches before a page's call runs between turns", async () => {
+  it("asks the operator before a page's call runs, past the end of Claude's turn", async () => {
     const agent = fakeAgent({ mcpServers: SERVERS })
     const sessionId = agent.session()
     const started = start(agent)
@@ -134,7 +134,16 @@ describe("MCP Apps of an ACP Agent", () => {
         ],
         ["deny", { isError: true }],
       ] as const) {
+        // The call comes while Claude still answers, whose turn ends first.
+        const answering = await turns.start(scope, {
+          turnId: "turn-2",
+          messageId: `user-${payload}`,
+          prompt: "Go on.",
+        })
         const called = mcpApps.callTool(scope, "call-1", "points", {})
+        for await (const event of answering.events)
+          if (event.kind === TurnEventKind.TurnRequiresAction)
+            await agent.finish()
         await expect.poll(() => turns.size).toBe(1)
         const { handle } = (await turns.discover(scope, "asked"))!
         const kinds: string[] = []

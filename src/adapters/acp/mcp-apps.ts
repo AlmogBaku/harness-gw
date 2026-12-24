@@ -42,18 +42,18 @@ const ToolsSchema = z.object({
 })
 
 type Tools = z.infer<typeof ToolsSchema>["tools"]
-/** One server's tools, or nothing for a name that is no server's. */
+/** One server's tools, or nothing for a name that is no connected server's. */
 type Listed = { tools: Promise<Tools | undefined>; at: number }
 
-/** The least time between two reads of one server's tools after a miss. */
+/** The least time between two reads of one server's tools: after a tool it
+ * did not have, or while it is no connected server. */
 const REFRESH_MS = 30_000
 
 /** How long a view's call may take: the operator may have to approve it. */
 const APPROVED_CALL_MS = 5 * 60_000
 
-/** JSON-RPC's Invalid params, for a server the Session has not. */
+/** JSON-RPC's Invalid params: the Session has no such server connected. */
 const INVALID_PARAMS = -32602
-const INTERNAL_ERROR = -32603
 
 function servesApps({ capabilities }: InitializeResponse) {
   return Boolean(
@@ -84,7 +84,7 @@ export function calledServers(messages: readonly HistoryEntry[]): string[] {
 }
 
 /** The call `toolCallId` names, as the agent stored it. */
-export function storedAcpToolCall(
+function storedAcpToolCall(
   transcript: Transcript,
   toolCallId: string
 ): StoredMcpToolCall | undefined {
@@ -107,9 +107,9 @@ export function storedAcpToolCall(
 }
 
 /**
- * The MCP result of a call the agent reported none for, as when it replays
- * its history. Claude Code keeps a result's
- * `structuredContent` as its JSON text alone, so a JSON object is that.
+ * The MCP result of a call the agent reported none for, as when it replays its
+ * history. Claude Code keeps a result's `structuredContent` as its JSON text
+ * alone, so a JSON object is that.
  */
 function resultOf(text: string, isError: boolean) {
   let parsed: unknown
@@ -199,8 +199,8 @@ export function createAcpMcpApps(options: AcpMcpAppsOptions): AcpMcpApps {
     const lists = listed.get(session) ?? new Map<string, Listed>()
     listed.set(session, lists)
     const held = lists.get(server)
-    if (held && !(refresh && Date.now() - held.at > REFRESH_MS))
-      return held.tools
+    const fresh = held && Date.now() - held.at <= REFRESH_MS
+    if (held && (fresh || (!refresh && (await held.tools)))) return held.tools
     const entry: Listed = { tools: read(scope, server), at: Date.now() }
     lists.set(server, entry)
     entry.tools.catch(() => {
@@ -223,17 +223,9 @@ export function createAcpMcpApps(options: AcpMcpAppsOptions): AcpMcpApps {
     providerSessionId,
     sessionId,
   }: SessionScope) =>
-    `acp:${JSON.stringify([agentId, providerSessionId, sessionId])}`
-  function scopeOf({ url }: McpAppEndpoint) {
-    const [agentId, providerSessionId, sessionId] = JSON.parse(
-      url.slice("acp:".length)
-    ) as [
-      SessionScope["agentId"],
-      SessionScope["providerSessionId"],
-      SessionScope["sessionId"],
-    ]
-    return { agentId, providerSessionId, sessionId }
-  }
+    `acp:${JSON.stringify({ agentId, providerSessionId, sessionId })}`
+  const scopeOf = ({ url }: McpAppEndpoint) =>
+    JSON.parse(url.slice("acp:".length)) as SessionScope
 
   const toolsAt = async (endpoint: McpAppEndpoint, refresh = false) =>
     (await toolsOf(scopeOf(endpoint), endpoint.name, refresh)) ?? []
@@ -256,16 +248,19 @@ export function createAcpMcpApps(options: AcpMcpAppsOptions): AcpMcpApps {
     readFile: () => Promise.reject(new McpAppFileError("unavailable")),
     // Checked as Claude's own call is, so the operator may have to approve it.
     callTool: async (endpoint, name, args) => {
-      const { name: server } = endpoint
-      const call = { server, name, arguments: args, checkPermissions: true }
+      const call = {
+        server: endpoint.name,
+        name,
+        arguments: args,
+        checkPermissions: true,
+      }
       try {
         return CallToolResultSchema.parse(
           await ask(scopeOf(endpoint), TOOLS_CALL, call, APPROVED_CALL_MS)
         )
       } catch (error) {
-        // The tool failed or was denied, which the view should hear.
-        if (!(error instanceof RequestError) || error.code !== INTERNAL_ERROR)
-          throw error
+        // The agent refused the call or the tool failed: the view hears why.
+        if (!(error instanceof RequestError)) throw error
         return {
           content: [{ type: "text", text: error.message }],
           isError: true,
