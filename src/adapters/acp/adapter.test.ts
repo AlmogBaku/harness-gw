@@ -4,16 +4,19 @@ import { captureLogs } from "../../../test/support/log-capture"
 import { defaultClock } from "../../../lifecycle"
 import { TurnEventKind, type TurnEvent } from "../../core/events"
 import * as ids from "../../core/ids"
-import { AcpRuntime } from "./adapter"
+import { AcpRuntime, MAX_SCHEDULES } from "./adapter"
 import { READ_KEPT_MS } from "./agent-connection"
 import type {
   AgentDirectory,
   AgentEntry,
   AgentFiles,
   AgentMaker,
+  AgentSchedules,
   NewAgent,
+  Schedule,
   StartingFile,
 } from "./agents"
+import type { SessionOpening } from "./schedules"
 import { FAKE_AGENT_ID, FAKE_FOLDER, fakeAgent } from "./test-utils/fake-agent"
 
 function runtimeOn(agent: ReturnType<typeof fakeAgent>, clock = defaultClock) {
@@ -27,8 +30,10 @@ function runtimeOn(agent: ReturnType<typeof fakeAgent>, clock = defaultClock) {
 }
 
 /**
- * A runtime whose create-Agent tool makes Agents in memory: each made Agent
- * is listed at once and turns ready a moment later, beside a creator Agent.
+ * A runtime whose gateway tools act in memory: each Agent the create-Agent
+ * tool makes is listed at once and turns ready a moment later, beside a
+ * creator Agent; schedules are listed on their Agent; and each Session the
+ * open-Session tool opens is recorded.
  */
 function creatingRuntime(agent: ReturnType<typeof fakeAgent>) {
   const listed: AgentEntry[] = [
@@ -37,8 +42,14 @@ function creatingRuntime(agent: ReturnType<typeof fakeAgent>) {
   const listeners = new Set<() => void>()
   const made: NewAgent[] = []
   const written: { host: string; files: readonly StartingFile[] }[] = []
+  const stored = new Map<string, readonly Schedule[]>()
+  const opened: { agentId: string; opening: SessionOpening }[] = []
   const directory: AgentDirectory = {
-    list: async () => [...(await agent.directory.list()), ...listed],
+    list: async () =>
+      [...(await agent.directory.list()), ...listed].map((entry) => {
+        const schedules = stored.get(entry.agentId) ?? []
+        return schedules.length > 0 ? { ...entry, schedules } : entry
+      }),
     watch(listener) {
       listeners.add(listener)
       return () => listeners.delete(listener)
@@ -64,6 +75,13 @@ function creatingRuntime(agent: ReturnType<typeof fakeAgent>) {
       written.push({ host, files })
     },
   }
+  const schedules: AgentSchedules = {
+    async update(agentId, change) {
+      const next = change(stored.get(agentId) ?? [])
+      stored.set(agentId, next)
+      return next
+    },
+  }
   const runtime = new AcpRuntime({
     directory,
     dialer: agent.dialer,
@@ -71,8 +89,13 @@ function creatingRuntime(agent: ReturnType<typeof fakeAgent>) {
     logger: captureLogs().logger,
     clock: defaultClock,
     creation: { maker, files },
+    schedules,
+    open: async (agentId, opening) => {
+      opened.push({ agentId, opening })
+      return `opened-${opened.length}`
+    },
   })
-  return { runtime, made, written }
+  return { runtime, made, written, stored, opened }
 }
 
 /** The first question or approval the turn asks from now on. */
@@ -92,6 +115,13 @@ function answerOf(outcome: unknown) {
     error: result?.isError === true,
     text: result?.content?.[0]?.text ?? "",
   }
+}
+
+const NIGHTLY = {
+  cron: "0 23 * * *",
+  timezone: "Asia/Jerusalem",
+  title: "Nightly steward",
+  prompt: "Run the nightly steward.",
 }
 
 const HELPER = {
@@ -114,6 +144,7 @@ describe("ACP runtime", () => {
           type: "boolean",
           currentValue: false,
         }),
+        expect.objectContaining({ configId: "agent", currentValue: "default" }),
       ])
 
       await runtime.updateModel(FAKE_AGENT_ID, sessionId, {
@@ -125,6 +156,7 @@ describe("ACP runtime", () => {
       expect(written.settings).toEqual([
         expect.objectContaining({ configId: "mode", currentValue: "plan" }),
         expect.objectContaining({ configId: "ultracode", currentValue: true }),
+        expect.objectContaining({ configId: "agent", currentValue: "default" }),
       ])
       await expect(
         runtime.updateModel(FAKE_AGENT_ID, sessionId, {
@@ -330,9 +362,9 @@ describe("ACP runtime", () => {
     }
   })
 
-  it("refuses to create an Agent in a Session a guest was invited to", async () => {
+  it("lets a Session a guest was invited to only open a Session", async () => {
     const agent = fakeAgent()
-    const { runtime, made } = creatingRuntime(agent)
+    const { runtime, made, stored, opened } = creatingRuntime(agent)
     try {
       const invited = await runtime.resolveInvitedSession(
         FAKE_AGENT_ID,
@@ -354,6 +386,16 @@ describe("ACP runtime", () => {
       expect(outcome.error).toBe(true)
       expect(outcome.text).toContain("a guest was invited to")
       expect(made).toEqual([])
+      expect(
+        answerOf(await agent.callTool(sessionId, "create_schedule", NIGHTLY))
+          .text
+      ).toContain("a guest was invited to")
+      expect(stored.size).toBe(0)
+      const opening = { title: "Interview done", prompt: "Dana answered." }
+      expect(
+        answerOf(await agent.callTool(sessionId, "open_session", opening)).error
+      ).toBe(false)
+      expect(opened).toEqual([{ agentId: FAKE_AGENT_ID, opening }])
       await agent.finish()
 
       // After a restart, the Session's title still says a guest was invited.
@@ -381,21 +423,113 @@ describe("ACP runtime", () => {
     }
   })
 
-  it("refuses a call the agent makes before the gateway knows its Session", async () => {
-    const agent = fakeAgent({
-      callOnNew: { name: "create_agent", args: HELPER },
-    })
-    const { runtime, made } = creatingRuntime(agent)
+  it("keeps a Session's schedules on its own Agent, and refuses one it cannot run", async () => {
+    const agent = fakeAgent()
+    const { runtime, stored } = creatingRuntime(agent)
     try {
-      await runtime.createSession(FAKE_AGENT_ID)
-      const [outcome] = agent.earlyCalls()
-      expect(answerOf(outcome)).toEqual({
+      const { session } = await runtime.createSession(FAKE_AGENT_ID)
+      const call = async (name: string, args: unknown) =>
+        answerOf(await agent.callTool(session.id, name, args))
+
+      const created = await call("create_schedule", NIGHTLY)
+      expect(created.error).toBe(false)
+      const [schedule] = stored.get(FAKE_AGENT_ID)!
+      expect(schedule).toEqual({ id: expect.any(String), ...NIGHTLY })
+      // 23:00 in Jerusalem is 20:00 or 21:00 UTC.
+      expect(created.text).toMatch(
+        new RegExp(
+          `^Created the schedule ${schedule!.id}\\. Its next run is \\d{4}-\\d{2}-\\d{2}T2[01]:00:00\\.000Z\\.$`
+        )
+      )
+      for (const refused of [
+        { ...NIGHTLY, cron: "0 0 23 * * *" },
+        { ...NIGHTLY, cron: "0 25 * * *" },
+        { ...NIGHTLY, timezone: "Mars/Olympus" },
+        { ...NIGHTLY, agentId: "another-agent" },
+      ])
+        expect(await call("create_schedule", refused)).toMatchObject({
+          error: true,
+        })
+      expect(stored.get(FAKE_AGENT_ID)).toHaveLength(1)
+
+      const listed = await call("list_schedules", {})
+      expect(JSON.parse(listed.text)).toEqual([
+        { ...schedule, nextRun: expect.stringMatching(/T2[01]:00:00\.000Z$/) },
+      ])
+      expect(await call("delete_schedule", { id: "unknown" })).toEqual({
         error: true,
-        text: "The Session is not open yet.",
+        text: "This Agent has no schedule unknown.",
       })
-      expect(made).toEqual([])
+      await call("delete_schedule", { id: schedule!.id })
+      expect(await call("list_schedules", {})).toEqual({
+        error: false,
+        text: "This Agent has no schedules.",
+      })
+
+      stored.set(
+        FAKE_AGENT_ID,
+        Array.from({ length: MAX_SCHEDULES }, (_, at) => ({
+          id: `s-${at}`,
+          ...NIGHTLY,
+        }))
+      )
+      expect((await call("create_schedule", NIGHTLY)).text).toContain(
+        "Delete one first"
+      )
+      expect(stored.get(FAKE_AGENT_ID)).toHaveLength(MAX_SCHEDULES)
     } finally {
       await runtime.close()
+    }
+  })
+
+  it("opens a Session on the caller's own Agent through the open-Session tool", async () => {
+    const agent = fakeAgent()
+    const { runtime, opened } = creatingRuntime(agent)
+    try {
+      const { session } = await runtime.createSession(FAKE_AGENT_ID)
+      const opening = {
+        title: "Weekly review",
+        prompt: "Review the week.",
+        agent: "reviewer",
+      }
+      expect(
+        answerOf(await agent.callTool(session.id, "open_session", opening))
+      ).toEqual({
+        error: false,
+        text: 'Opened the Session "Weekly review" as opened-1. Its first turn runs now.',
+      })
+      expect(opened).toEqual([{ agentId: FAKE_AGENT_ID, opening }])
+      const elsewhere = answerOf(
+        await agent.callTool(session.id, "open_session", {
+          ...opening,
+          agentId: "another-agent",
+        })
+      )
+      expect(elsewhere.error).toBe(true)
+      expect(opened).toHaveLength(1)
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it("refuses a call the agent makes before the gateway knows its Session", async () => {
+    for (const [name, args] of [
+      ["create_agent", HELPER],
+      ["open_session", { title: "Early", prompt: "Hello." }],
+    ] as const) {
+      const agent = fakeAgent({ callOnNew: { name, args } })
+      const { runtime, made, opened } = creatingRuntime(agent)
+      try {
+        await runtime.createSession(FAKE_AGENT_ID)
+        const [outcome] = agent.earlyCalls()
+        expect(answerOf(outcome)).toEqual({
+          error: true,
+          text: "The Session is not open yet.",
+        })
+        expect(made.length + opened.length).toBe(0)
+      } finally {
+        await runtime.close()
+      }
     }
   })
 

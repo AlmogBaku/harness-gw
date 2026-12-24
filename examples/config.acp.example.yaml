@@ -19,7 +19,7 @@ runtime:
   # Agents.
   namespace: agents
   # The SandboxTemplate in that namespace that each Agent the create-Agent
-  # tool makes copies. Without it, Sessions get no gateway tools.
+  # tool makes copies. Without it, Sessions get no create-Agent tool.
   template: claude-agent
   # Where each Agent's Sessions run, inside its sandbox: the Agent's home.
   folder: /home/agent

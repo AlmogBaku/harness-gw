@@ -79,7 +79,7 @@ What the reference deployment holds:
 
 | Part                        | What it does                                                                                                                            |
 | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| The gateway's Role          | `get`, `list`, `watch` and `create` on `sandboxes`, and `get` on `sandboxtemplates`, in the Agents' namespace. No pods, no Secrets.     |
+| The gateway's Role          | `get`, `list`, `watch`, `create`, `patch` on `sandboxes`, `get` on `sandboxtemplates`, in the Agents' namespace. No pods, no Secrets.   |
 | `sandboxd-from-gateway`     | A NetworkPolicy: only the gateway's pods reach an Agent's sandboxd ports. Every other way in is closed.                                 |
 | `claude-agent`              | The SandboxTemplate each new Agent copies. Its own NetworkPolicy is off, because it would not cover the Sandboxes the gateway creates.  |
 | The gateway's NetworkPolicy | No pod reaches the operator listener, which has no authentication of its own. `kubectl port-forward` still does.                        |
@@ -100,6 +100,8 @@ What the reference deployment holds:
   `harness-gw.dev/role: creator` annotation, and its
   `_meta.aos.creatorSessionId` from the `harness-gw.dev/creator-session`
   annotation.
+- The Agent's schedules are the `harness-gw.dev/schedules` annotation, which
+  the schedule tools write.
 - To add an Agent, apply another Sandbox like the one in `agents.yaml`. The
   gateway watches the namespace, and the Agent appears without a restart.
 - Agents are read-only in the catalog: a rename, icon, order or archive is
@@ -109,18 +111,54 @@ What the reference deployment holds:
   the Agent's home and its Sessions. Delete the Sandbox and the Agent goes
   away; what becomes of its volume is agent-sandbox's choice.
 
+## The gateway's tools
+
+Every Session gets the gateway's tool server, which claude-agent-acp names
+`harness-gw`: Claude Code calls its tool `open_session` as
+`mcp__harness-gw__open_session`. Each tool acts on the calling Session's own
+Agent, or makes a new one. A Session a guest was invited to can call only
+`open_session`, so an interview there can report to the operator.
+
+| Tool              | What it does                                                                             |
+| ----------------- | ---------------------------------------------------------------------------------------- |
+| `create_agent`    | Creates an Agent; see [Create an Agent](#create-an-agent). Only with `runtime.template`. |
+| `create_schedule` | Adds a schedule to the Agent; see [Schedules](#schedules).                               |
+| `list_schedules`  | Lists the Agent's schedules, each with its next run.                                     |
+| `delete_schedule` | Deletes one of the Agent's schedules, by its id.                                         |
+| `open_session`    | Opens a new Session on the Agent with a title, and sends its first prompt.               |
+
+`open_session` and each scheduled run open the Session as the operator, as
+aos-ui would, also when a guest's Session calls `open_session` and writes its
+prompt. Its first turn runs at once, and the person finds the Session in the
+Agent's Session list. A custom agent named in the call becomes the
+Session's `agent` setting before the prompt; a name the Agent does not have
+fails the run before its prompt.
+
+### Schedules
+
+A schedule is a cron expression of five fields (minute, hour, day of month,
+month, day of week), the IANA timezone it is read in, a title, a prompt of
+up to 4000 characters, and optionally a custom agent. At each time, the
+gateway opens a Session titled with the title and the run's local date and
+time, such as `Nightly steward · 2026-03-02 23:00`, and sends the prompt.
+
+- The schedules live on the Agent's Sandbox, so they outlive the gateway and
+  the Agent's pod. An Agent keeps at most 32.
+- The gateway runs them while it runs. A time at which it was not running is
+  skipped, not made up later.
+- Run one gateway replica: two would each open a Session at every time.
+- The tools need no approval: a schedule only opens Sessions of the Agent
+  that made it.
+
 ## Create an Agent
 
-With `runtime.template` set, every Session gets the gateway's tool server,
-which claude-agent-acp names `harness-gw`. Its one tool, `create_agent`
-(`mcp__harness-gw__create_agent` to Claude Code), creates an Agent from a
+With `runtime.template` set, the tool `create_agent` creates an Agent from a
 name, a description and starting files.
 
 - The person approves every call, in the turn that made it, whatever Claude
   Code's permission mode. Claude Code may ask first under its own permission
   rules. When no turn of the person's runs, as for a subagent that works on
   after its turn, the call is refused.
-- A Session a guest was invited to cannot create an Agent.
 - The gateway creates a Sandbox with the template's pod template, volumes and
   service, labelled and named as an Agent, and waits up to 5 minutes for it to
   turn ready. Nothing in the call can change the image, the resources or the
@@ -133,7 +171,7 @@ name, a description and starting files.
 - The new Agent records the Session that created it, which aos-ui shows as
   the Agent's creator.
 
-The gateway deletes nothing. To remove an Agent, delete its Sandbox.
+The gateway deletes no Agent. To remove an Agent, delete its Sandbox.
 
 ### The creator Agent
 
@@ -231,6 +269,6 @@ bunx vitest run src/adapters/acp
 ```
 
 The tests run both contract suites against an in-memory ACP agent, sandboxd's
-process service and file service against fakes of them, and the Agent list
-and Agent creation against a fake Kubernetes API. Live acceptance needs a
+process service and file service against fakes of them, and the Agent list,
+Agent creation and schedules against a fake Kubernetes API. Live acceptance needs a
 cluster, an Agent image and a real Claude credential.

@@ -295,7 +295,7 @@ const RuntimeSchema = z.discriminatedUnion("kind", [
       .default(["claude-agent-acp"]),
     /**
      * The SandboxTemplate in `namespace` that the create-Agent tool copies
-     * for each new Agent. Without it, Sessions get no gateway tools.
+     * for each new Agent. Without it, Sessions get no create-Agent tool.
      */
     template: z
       .string()
