@@ -213,7 +213,16 @@ again. The Session itself is stored, so nothing but the running turn is lost.
   read for a minute, so the Session's later history pages reuse it. An agent
   with no such read reports history unavailable for a closed Session.
 - The gateway closes an open Session on its agent 15 minutes after the gateway
-  last used it, unless a turn or other work of the agent's runs in it then.
+  last used it, unless someone has it open, a turn or other work of the agent's
+  runs in it then, or a timer set inside it may still start a turn. The gateway
+  knows Claude Code's timers by their tools: it keeps a Session for 7 days
+  after `CronCreate`, and for 2 hours after `ScheduleWakeup`.
+- A turn the agent starts by itself in an open Session, as such a timer does,
+  streams to whoever has the Session open, with its approvals and questions,
+  and can be stopped. With nobody there, it runs, and a question waits until
+  someone opens the Session. Such a timer ends with the agent's program, so
+  work that must outlive a gateway restart belongs in a
+  [schedule](#schedules).
 - Edit and Retry go through `session/rewind`, to the point the agent reported
   before that message. A message the agent reported no point for refuses its
   Edit and Retry with `HGW_REWIND_CONFLICT`. claude-agent-acp reports none for

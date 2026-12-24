@@ -23,13 +23,23 @@ import type { AgentDirectory } from "./agents"
 import type { AgentDialer, AgentProcess } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
 import { TOOL_SERVER_NAME } from "./tools"
-import { Transcript, type KnownUpdate } from "./transcript"
+import { toolNameOf, Transcript, type KnownUpdate } from "./transcript"
 
 /**
  * How long a closed Session's last read answers its later history pages.
  * Only an open Session changes it, and opening it drops the read.
  */
 export const READ_KEPT_MS = 60_000
+
+/**
+ * How long a call of a tool that sets a timer inside the Session may still
+ * start turns there: Claude Code drops a cron job after 7 days, and a wakeup
+ * is at most an hour away.
+ */
+const TIMER_TOOLS: Readonly<Record<string, number>> = {
+  CronCreate: 7 * 24 * 60 * 60_000,
+  ScheduleWakeup: 2 * 60 * 60_000,
+}
 
 const noop = () => {}
 
@@ -78,6 +88,8 @@ export class OpenSession {
   state = "idle"
   /** Work the Session runs past its foreground turn, when the agent lists it. */
   background = false
+  /** Until when, on the clock, a timer set inside may start a turn. */
+  timersUntil = 0
   listener: SessionListener | undefined
   /** The conversation of each child Session its turns spawned. */
   readonly children = new Map<string, Transcript>()
@@ -95,6 +107,10 @@ export class OpenSession {
   }
 }
 
+/** Whether a Session in `state` is in a turn. */
+const works = (state: string) =>
+  state === "running" || state === "requires_action"
+
 /** A stored Session read through `_session/read`, while no turn holds it. */
 type Read = { transcript: Transcript }
 
@@ -106,6 +122,11 @@ export type AgentConnectionOptions = Readonly<{
   folder: string
   /** Hears a change of the Agent's Session list, such as a new title. */
   catalogChanged(): void
+  /**
+   * Hears an open Session begin a turn nobody here prompted, as its timers
+   * do, before that turn's first update; it sets the Session's `listener`.
+   */
+  selfStarted(session: OpenSession): void
   logger: Logger
   clock: Clock
   budget: RetryBudget
@@ -307,7 +328,9 @@ export class AgentConnection {
 
   /** Forgets a Session the agent no longer holds, as after its delete. */
   forget(sessionId: string) {
+    const session = this.#open.get(sessionId)
     this.#open.delete(sessionId)
+    session?.listener?.dropped(new AcpRuntimeError("gone"))
     this.#reading.delete(sessionId)
     this.#unserve(sessionId)
   }
@@ -624,7 +647,18 @@ export class AgentConnection {
         session.background = Boolean(
           (update as { background?: unknown[] | null }).background?.length
         )
+        if (!collecting && !session.listener && works(update.state))
+          this.#options.selfStarted(session)
         break
+      case "tool_call_update": {
+        const timer = TIMER_TOOLS[toolNameOf(update) ?? ""]
+        if (timer)
+          session.timersUntil = Math.max(
+            session.timersUntil,
+            this.#options.clock.now() + timer
+          )
+        break
+      }
       case "config_option_update":
         session.configOptions = update.configOptions ?? session.configOptions
         break

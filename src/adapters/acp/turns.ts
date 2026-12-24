@@ -20,6 +20,7 @@ import {
   type RecoveryRequest,
   type ServerTurnEngine,
   type ServerTurnHandle,
+  type ServerTurnListener,
   type SessionScope,
 } from "../../core/runtime"
 import { storageReceipt } from "../../core/storage-receipt"
@@ -79,6 +80,8 @@ type Turn = {
   shown: Set<string>
   /** Hears the agent end the wait with no answer given here. */
   resumed?: () => void
+  /** When the agent began it by itself, epoch ms; absent for a prompt's turn. */
+  readonly selfStartedAt?: number
   /** The prompt was sent: the agent's turn may now begin and end. */
   prompted: boolean
   /** The agent reported its turn running since the prompt. */
@@ -100,15 +103,17 @@ function turnKey(scope: { agentId: string; providerSessionId: string }) {
 }
 
 /**
- * Turns of the `acp` runtime: one prompt each, run by the agent until it
- * reports its Session idle. A question the agent asks pauses the turn's
- * stream, and the operator's answer continues it.
+ * Turns of the `acp` runtime: one prompt each, or one the agent began by
+ * itself, run by the agent until it reports its Session idle. A question the
+ * agent asks pauses the turn's stream, and the operator's answer continues it.
  */
 export class AcpTurns implements ServerTurnEngine {
   readonly #options: AcpTurnsOptions
   readonly #turns = new Map<string, Turn>()
   /** Each idle Session's close, by the Session it closes. */
   readonly #idle = new Map<string, unknown>()
+  /** Who watches each Session for turns the agent begins by itself. */
+  readonly #watchers = new Map<string, Set<ServerTurnListener>>()
 
   constructor(options: AcpTurnsOptions) {
     this.#options = options
@@ -203,6 +208,57 @@ export class AcpTurns implements ServerTurnEngine {
     return this.#handle(turn)
   }
 
+  /**
+   * Takes on a turn the agent began by itself, in `session`. It is held from
+   * its first update, its questions open, until `discover` hands it over.
+   */
+  selfStarted(connection: AgentConnection, session: OpenSession) {
+    const key = turnKey({
+      agentId: connection.agentId,
+      providerSessionId: session.sessionId,
+    })
+    if (this.#turns.has(key)) return
+    this.#clearIdle(key)
+    const turn = this.#begin(
+      key,
+      `self-${crypto.randomUUID()}`,
+      connection,
+      session,
+      Date.now()
+    )
+    turn.prompted = true
+    turn.running = true
+    for (const watcher of [...(this.#watchers.get(key) ?? [])]) watcher.onTurn()
+  }
+
+  async discover(scope: SessionScope, turnId: string) {
+    const turn = this.#turns.get(turnKey(scope))
+    if (!turn || turn.selfStartedAt === undefined) return undefined
+    turn.turnId = turnId
+    // A question already open is in the stream, which pauses there.
+    return {
+      handle: this.#handle(turn),
+      state: "running" as const,
+      fromStart: true,
+      startedAt: turn.selfStartedAt,
+    }
+  }
+
+  subscribeTurns(scope: SessionScope, listener: ServerTurnListener) {
+    const key = turnKey(scope)
+    const watchers = this.#watchers.get(key) ?? new Set()
+    this.#watchers.set(key, watchers.add(listener))
+    if (this.#turns.get(key)?.selfStartedAt !== undefined)
+      queueMicrotask(() => {
+        if (watchers.has(listener)) listener.onTurn()
+      })
+    return () => {
+      watchers.delete(listener)
+      if (!watchers.size && this.#watchers.get(key) === watchers)
+        this.#watchers.delete(key)
+    }
+  }
+
   /** Ends every turn and every idle close; the runtime's close calls it. */
   dispose() {
     for (const turn of [...this.#turns.values()])
@@ -220,7 +276,8 @@ export class AcpTurns implements ServerTurnEngine {
     key: string,
     turnId: string,
     connection: AgentConnection,
-    session: OpenSession
+    session: OpenSession,
+    selfStartedAt?: number
   ): Turn {
     let settle!: () => void
     const settled = new Promise<void>((resolve) => (settle = resolve))
@@ -233,6 +290,7 @@ export class AcpTurns implements ServerTurnEngine {
       live: new LiveTurn(),
       asks: new Map(),
       shown: new Set(),
+      ...(selfStartedAt === undefined ? {} : { selfStartedAt }),
       prompted: false,
       running: false,
       ended: false,
@@ -431,9 +489,14 @@ export class AcpTurns implements ServerTurnEngine {
     const timer = this.#options.clock.setTimeout(() => {
       this.#idle.delete(key)
       if (this.#turns.has(key) || session.listener) return
-      // Work the agent runs, in a turn of its own or in the background,
-      // keeps its Session open.
-      if (session.background || session.state !== "idle") {
+      // Work the agent runs, in a turn of its own or in the background, a
+      // timer that may start some, and a watcher keep its Session open.
+      if (
+        session.background ||
+        session.state !== "idle" ||
+        session.timersUntil > this.#options.clock.now() ||
+        this.#watchers.has(key)
+      ) {
         this.release(connection, session)
         return
       }
