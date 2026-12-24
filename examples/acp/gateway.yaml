@@ -1,0 +1,127 @@
+# The gateway's side of the reference deployment (docs/runtimes/acp.md): it
+# runs in its own namespace, reads the Agents' Sandboxes and nothing else, and
+# reaches each Agent's sandboxd at its pod address. Create the `harness-gw`
+# namespace, the ConfigMap and the Secret it names first.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: harness-gw
+  namespace: harness-gw
+---
+# Read the Agents' Sandboxes in their namespace. No pods, no Secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: harness-gw
+  namespace: agents
+rules:
+  - apiGroups: [agents.x-k8s.io]
+    resources: [sandboxes]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: harness-gw
+  namespace: agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: harness-gw
+subjects:
+  - kind: ServiceAccount
+    name: harness-gw
+    namespace: harness-gw
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: harness-gw
+  namespace: harness-gw
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: harness-gw
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: harness-gw
+    spec:
+      serviceAccountName: harness-gw
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      # The gateway reads only owner-only regular files as secrets, and a
+      # mounted Secret is neither, so a copy goes to memory first.
+      initContainers:
+        - name: secrets
+          image: ghcr.io/almogbaku/harness-gw:1
+          command:
+            - sh
+            - -c
+            - install -m 0400 /secrets-in/token /run/secrets/sandboxd-token
+          volumeMounts:
+            - name: secrets-in
+              mountPath: /secrets-in
+              readOnly: true
+            - name: secrets
+              mountPath: /run/secrets
+      containers:
+        - name: gateway
+          image: ghcr.io/almogbaku/harness-gw:1
+          env:
+            - name: HARNESS_GW_CONFIG_FILE
+              value: /etc/harness-gw/config.yaml
+            # The compiled gateway trusts the cluster's own CA only when told.
+            - name: NODE_EXTRA_CA_CERTS
+              value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          ports:
+            - name: operator
+              containerPort: 4100
+          volumeMounts:
+            - name: config
+              mountPath: /etc/harness-gw
+              readOnly: true
+            - name: secrets
+              mountPath: /run/secrets
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: harness-gw
+        - name: secrets-in
+          secret:
+            secretName: sandboxd-token
+        - name: secrets
+          emptyDir:
+            medium: Memory
+---
+# The operator listener has no authentication of its own, so no pod in the
+# cluster reaches it, the Agents included. kubectl port-forward still does.
+# Add an ingress rule for what fronts the gateway for aos-ui, such as your
+# ingress controller.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: harness-gw
+  namespace: harness-gw
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: harness-gw
+  policyTypes: [Ingress]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: harness-gw
+  namespace: harness-gw
+spec:
+  selector:
+    app.kubernetes.io/name: harness-gw
+  ports:
+    - name: operator
+      port: 4100
+      targetPort: operator

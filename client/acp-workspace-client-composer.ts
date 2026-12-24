@@ -6,7 +6,11 @@ import {
   type Usage,
 } from "@agentclientprotocol/sdk/experimental/v2/unstable"
 
-import type { SlashCommand } from "../protocol"
+import {
+  SessionSettingSchema,
+  type SessionSetting,
+  type SlashCommand,
+} from "../protocol"
 import {
   HgwStateMetaSchema,
   HgwUsageMetaSchema,
@@ -118,6 +122,35 @@ function effortsOf(option: SelectConfigOption) {
   )
 }
 
+/** One option beyond the model and its effort as the setting it offers. */
+function settingOf(option: SessionConfigOption): SessionSetting[] {
+  const common = {
+    configId: option.configId,
+    name: option.name,
+    ...(option.description ? { description: option.description } : {}),
+    ...(option.category ? { category: option.category } : {}),
+  }
+  const parsed = SessionSettingSchema.safeParse(
+    SessionConfigOption.isSelect(option)
+      ? {
+          type: "select",
+          ...common,
+          currentValue: option.currentValue,
+          options: entriesOf(option).flatMap((entry) =>
+            ("groupId" in entry ? entry.options : [entry]).map((item) => ({
+              value: item.value,
+              name: item.name,
+              ...(item.description ? { description: item.description } : {}),
+            }))
+          ),
+        }
+      : SessionConfigOption.isBoolean(option)
+        ? { type: "boolean", ...common, currentValue: option.currentValue }
+        : undefined
+  )
+  return parsed.success ? [parsed.data] : []
+}
+
 /** Translates ACP config options back into the composer's model projection. */
 export function projectModels(
   options: readonly SessionConfigOption[]
@@ -126,6 +159,11 @@ export function projectModels(
   if (!model) return {}
   const effort = firstSelect(options, EFFORT_CATEGORY)
   const efforts = effort ? effortsOf(effort) : []
+  // The gateway offers at most 32 settings, after the model and its effort.
+  const settings = options
+    .filter((option) => option !== model && option !== effort)
+    .flatMap(settingOf)
+    .slice(0, 32)
   return {
     models: {
       selectedId: model.currentValue,
@@ -135,6 +173,7 @@ export function projectModels(
           ? { ...option, efforts }
           : option
       ),
+      ...(settings.length ? { settings } : {}),
     },
     modelConfigId: model.configId,
     ...(effort ? { effortConfigId: effort.configId } : {}),
@@ -402,16 +441,26 @@ export function createAcpComposerStore(connection: AcpConnection) {
     category: typeof MODEL_CATEGORY | typeof EFFORT_CATEGORY,
     valueId: string
   ) {
+    const projection = sessions.get(sessionId)?.projection
+    const configId =
+      (category === MODEL_CATEGORY
+        ? projection?.modelConfigId
+        : projection?.effortConfigId) ?? category
+    return write(sessionId, configId, valueId)
+  }
+
+  /** Writes one config option; the answer settles what the Session runs. */
+  async function write(
+    sessionId: string,
+    configId: string,
+    value: string | boolean
+  ) {
     const known = sessions.get(sessionId)
     if (!known?.projection.models)
       throw new Error("The Session reports no models")
     const generation = ++known.writes
-    const configId =
-      (category === MODEL_CATEGORY
-        ? known.projection.modelConfigId
-        : known.projection.effortConfigId) ?? category
     const next = projectModels(
-      await connection.setConfigOption(sessionId, configId, valueId)
+      await connection.setConfigOption(sessionId, configId, value)
     )
     if (!stale(sessionId, known, generation)) {
       project(known, sessionId, next)
@@ -436,5 +485,11 @@ export function createAcpComposerStore(connection: AcpConnection) {
       select(sessionId, MODEL_CATEGORY, selectedId),
     selectEffort: (sessionId: string, effortId: string) =>
       select(sessionId, EFFORT_CATEGORY, effortId),
+    /** Sets one of the Session's `settings` by its `configId`. */
+    selectSetting: (
+      sessionId: string,
+      configId: string,
+      value: string | boolean
+    ) => write(sessionId, configId, value),
   }
 }

@@ -47,6 +47,30 @@ function configOptions(model: string, effort: string): SessionConfigOption[] {
   ]
 }
 
+/** The model and effort with a select and a switch of the Session's own. */
+function withSettings(mode: string): SessionConfigOption[] {
+  return [
+    ...configOptions("sonnet", "low"),
+    {
+      configId: "mode",
+      name: "Mode",
+      category: "mode",
+      type: "select",
+      currentValue: mode,
+      options: [
+        { value: "default", name: "Default" },
+        { value: "plan", name: "Plan" },
+      ],
+    },
+    {
+      configId: "ultracode",
+      name: "Ultracode",
+      type: "boolean",
+      currentValue: false,
+    },
+  ]
+}
+
 /**
  * The three connection seams the store uses; the rest is never reached. A
  * `held` setup is handed with the subscription, as the connection hands what
@@ -59,6 +83,7 @@ function createStore({
 }: { reported?: boolean; deferred?: boolean; held?: AcpSessionSetup } = {}) {
   /** Each deferred write's answer, sent when the test calls it. */
   const answers: (() => void)[] = []
+  const writes: [string, unknown][] = []
   let onUpdate: AcpSessionUpdateListener = () => undefined
   let onReplay: AcpSessionReplayListener = () => undefined
   let onSetup: (setup: AcpSessionSetup) => void = () => undefined
@@ -71,10 +96,13 @@ function createStore({
       return () => undefined
     },
     setConfigOption: (_: string, configId: string, value: string) => {
+      writes.push([configId, value])
       const answer =
         configId === "session-model"
           ? configOptions(value, "low")
-          : configOptions("sonnet", value)
+          : configId === "mode"
+            ? withSettings(value)
+            : configOptions("sonnet", value)
       return deferred
         ? new Promise((resolve) => answers.push(() => resolve(answer)))
         : Promise.resolve(answer)
@@ -108,6 +136,7 @@ function createStore({
     idle,
     release,
     answers,
+    writes,
     replay: () => onReplay(),
     setup: (setup: AcpSessionSetup) => onSetup(setup),
   }
@@ -248,6 +277,29 @@ describe("createAcpComposerStore model feed", () => {
     })
     expect(feed.current()).toEqual({ selectedId: "opus", effortId: "high" })
     expect(listener).toHaveBeenCalledTimes(1)
+  })
+
+  it("projects the Session's own settings and writes one by its configId", async () => {
+    const { store, emit, writes } = createStore()
+    emit({
+      sessionUpdate: "config_option_update",
+      configOptions: withSettings("default"),
+    })
+    expect(store.models(SESSION_ID)?.settings).toEqual([
+      expect.objectContaining({ configId: "mode", currentValue: "default" }),
+      expect.objectContaining({
+        configId: "ultracode",
+        type: "boolean",
+        currentValue: false,
+      }),
+    ])
+
+    const models = await store.selectSetting(SESSION_ID, "mode", "plan")
+    expect(writes).toEqual([["mode", "plan"]])
+    expect(models.settings?.[0]).toMatchObject({
+      configId: "mode",
+      currentValue: "plan",
+    })
   })
 
   it("follows the Session onto what its newest write settled", async () => {

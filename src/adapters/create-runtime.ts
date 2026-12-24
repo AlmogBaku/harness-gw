@@ -4,6 +4,7 @@ import type { RuntimeInstance } from "../core/runtime"
 import type { McpServerOverrides } from "../mcp-apps/client"
 import type { CredentialValues } from "../redaction"
 import { readSecretFile } from "../secrets"
+import { createAcpRuntime } from "./acp/factory"
 import { createHermesRuntime } from "./hermes/factory"
 import {
   createOpenClawRuntime,
@@ -38,6 +39,8 @@ export const createRuntimeInstance: RuntimeFactory = (
       return createOpenCodeRuntime(config, limits, services)
     case "openclaw":
       return createOpenClawRuntime(config, limits, services)
+    case "acp":
+      return createAcpRuntime(config, limits, services)
   }
 }
 
@@ -55,5 +58,8 @@ export async function readRuntimeCredentials(
       return
     case "openclaw":
       await readOpenClawCredentials(config, credentials)
+      return
+    case "acp":
+      await readSecretFile(config.sandboxd.tokenFile)
   }
 }

@@ -6,7 +6,8 @@
 [![License](https://img.shields.io/github/license/AlmogBaku/harness-gw)](LICENSE)
 
 > One [Agent Client Protocol](https://agentclientprotocol.com) surface over
-> Hermes, OpenClaw and OpenCode, and the browser SDK that speaks it.
+> Hermes, OpenClaw, OpenCode and ACP agents such as Claude Code, and the
+> browser SDK that speaks it.
 
 Each agent harness has its own native API. harness-gw attaches to one of them
 and gives every client the same thing: an ACP v2 WebSocket for Sessions and
@@ -16,7 +17,7 @@ history; the gateway adds no database.
 
 ```text
 browser ── @harness-gw/sdk ──► /api/v1/acp (WebSocket) ─┐
-                             └► /api/v1/*   (HTTP)    ──┤ harness-gw ──► Hermes | OpenClaw | OpenCode
+                             └► /api/v1/*   (HTTP)    ──┤ harness-gw ──► Hermes | OpenClaw | OpenCode | ACP agents
 guest   ── invite link ──────► guest listener ──────────┘     │
                                                               └─ MCP ──► MCP Apps servers
 ```
@@ -173,6 +174,7 @@ with `bun run gateway`.
 | [docs/runtimes/hermes.md](docs/runtimes/hermes.md)                                             | Running against Hermes, the primary harness                                                    |
 | [docs/runtimes/openclaw.md](docs/runtimes/openclaw.md)                                         | Running against OpenClaw                                                                       |
 | [docs/runtimes/opencode.md](docs/runtimes/opencode.md)                                         | Running against OpenCode                                                                       |
+| [docs/runtimes/acp.md](docs/runtimes/acp.md)                                                   | Running ACP agents such as Claude Code on Kubernetes, with the deployment guide                |
 | [docs/development/runtime-adapter-authoring.md](docs/development/runtime-adapter-authoring.md) | Writing an adapter for another harness                                                         |
 | [docs/design](docs/design)                                                                     | The gateway's architecture and its V1 design                                                   |
 

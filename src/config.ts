@@ -282,6 +282,25 @@ const RuntimeSchema = z.discriminatedUnion("kind", [
   }),
   z.strictObject({
     ...RuntimeFields,
+    kind: z.literal("acp"),
+    /** The Kubernetes namespace whose labelled Sandboxes are the Agents. */
+    namespace: z.string().regex(/^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/u),
+    /** The folder every Agent's Sessions run in, inside its sandbox. */
+    folder: AbsoluteDirectorySchema,
+    /** The ACP agent program each sandbox runs, with its arguments. */
+    command: z
+      .array(z.string().min(1).max(4096))
+      .min(1)
+      .max(64)
+      .default(["claude-agent-acp"]),
+    /** Each sandbox's process service, which starts the agent program. */
+    sandboxd: z.strictObject({
+      port: z.number().int().min(1).max(65_535).default(9090),
+      tokenFile: AbsoluteSecretFileSchema,
+    }),
+  }),
+  z.strictObject({
+    ...RuntimeFields,
     kind: z.literal("openclaw"),
     baseUrl: WebSocketUrlSchema,
     deviceIdentityFile: AbsoluteSecretFileSchema,

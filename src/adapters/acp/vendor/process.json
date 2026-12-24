@@ -1,0 +1,347 @@
+{
+  "nested": {
+    "process": {
+      "nested": {
+        "v1": {
+          "options": {
+            "go_package": "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/process/v1;processv1",
+            "java_multiple_files": true,
+            "java_package": "io.sandboxd.packages.sandboxd.spec.process"
+          },
+          "nested": {
+            "ProcessService": {
+              "methods": {
+                "Start": {
+                  "requestType": "StartRequest",
+                  "responseType": "StartResponse",
+                  "responseStream": true
+                },
+                "Execute": {
+                  "requestType": "ExecuteRequest",
+                  "responseType": "ExecuteResponse"
+                },
+                "ExecuteWithLimits": {
+                  "requestType": "ExecuteWithLimitsRequest",
+                  "responseType": "ExecuteWithLimitsResponse"
+                },
+                "WriteStdin": {
+                  "requestType": "WriteStdinRequest",
+                  "responseType": "WriteStdinResponse"
+                },
+                "SendSignal": {
+                  "requestType": "SendSignalRequest",
+                  "responseType": "SendSignalResponse"
+                },
+                "ResizeTTY": {
+                  "requestType": "ResizeTTYRequest",
+                  "responseType": "ResizeTTYResponse"
+                }
+              }
+            },
+            "Signal": {
+              "values": {
+                "SIGNAL_UNSPECIFIED": 0,
+                "SIGNAL_SIGINT": 2,
+                "SIGNAL_SIGKILL": 9,
+                "SIGNAL_SIGTERM": 15
+              }
+            },
+            "PTY": {
+              "fields": {
+                "cols": {
+                  "type": "uint32",
+                  "id": 1
+                },
+                "rows": {
+                  "type": "uint32",
+                  "id": 2
+                }
+              }
+            },
+            "ProcessConfig": {
+              "oneofs": {
+                "_cwd": {
+                  "oneof": [
+                    "cwd"
+                  ]
+                }
+              },
+              "fields": {
+                "command": {
+                  "rule": "repeated",
+                  "type": "string",
+                  "id": 1
+                },
+                "env_vars": {
+                  "keyType": "string",
+                  "type": "string",
+                  "id": 2
+                },
+                "cwd": {
+                  "type": "string",
+                  "id": 3,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                }
+              }
+            },
+            "StartRequest": {
+              "oneofs": {
+                "_pty": {
+                  "oneof": [
+                    "pty"
+                  ]
+                }
+              },
+              "fields": {
+                "config": {
+                  "type": "ProcessConfig",
+                  "id": 1
+                },
+                "pty": {
+                  "type": "PTY",
+                  "id": 2,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                }
+              }
+            },
+            "InitEvent": {
+              "fields": {
+                "process_id": {
+                  "type": "int32",
+                  "id": 1
+                }
+              }
+            },
+            "ExitEvent": {
+              "fields": {
+                "exit_code": {
+                  "type": "int32",
+                  "id": 1
+                }
+              }
+            },
+            "StartResponse": {
+              "oneofs": {
+                "event": {
+                  "oneof": [
+                    "init",
+                    "stdout",
+                    "stderr",
+                    "exit"
+                  ]
+                }
+              },
+              "fields": {
+                "init": {
+                  "type": "InitEvent",
+                  "id": 1
+                },
+                "stdout": {
+                  "type": "bytes",
+                  "id": 2
+                },
+                "stderr": {
+                  "type": "bytes",
+                  "id": 3
+                },
+                "exit": {
+                  "type": "ExitEvent",
+                  "id": 4
+                }
+              }
+            },
+            "ExecuteRequest": {
+              "fields": {
+                "config": {
+                  "type": "ProcessConfig",
+                  "id": 1
+                }
+              }
+            },
+            "ExecuteResponse": {
+              "fields": {
+                "exit_code": {
+                  "type": "int32",
+                  "id": 1
+                },
+                "stdout": {
+                  "type": "bytes",
+                  "id": 2
+                },
+                "stderr": {
+                  "type": "bytes",
+                  "id": 3
+                }
+              }
+            },
+            "ExecuteWithLimitsRequest": {
+              "oneofs": {
+                "_stdout_limit_bytes": {
+                  "oneof": [
+                    "stdout_limit_bytes"
+                  ]
+                },
+                "_stderr_limit_bytes": {
+                  "oneof": [
+                    "stderr_limit_bytes"
+                  ]
+                }
+              },
+              "fields": {
+                "config": {
+                  "type": "ProcessConfig",
+                  "id": 1
+                },
+                "stdout_limit_bytes": {
+                  "type": "uint64",
+                  "id": 2,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                },
+                "stderr_limit_bytes": {
+                  "type": "uint64",
+                  "id": 3,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                },
+                "time_limit": {
+                  "type": "google.protobuf.Duration",
+                  "id": 4
+                }
+              }
+            },
+            "ExecuteTerminationReason": {
+              "values": {
+                "EXECUTE_TERMINATION_REASON_UNSPECIFIED": 0,
+                "EXECUTE_TERMINATION_REASON_EXITED": 1,
+                "EXECUTE_TERMINATION_REASON_TIME_LIMIT_EXCEEDED": 2
+              }
+            },
+            "ExecuteWithLimitsResponse": {
+              "fields": {
+                "exit_code": {
+                  "type": "int32",
+                  "id": 1
+                },
+                "stdout": {
+                  "type": "bytes",
+                  "id": 2
+                },
+                "stderr": {
+                  "type": "bytes",
+                  "id": 3
+                },
+                "termination_reason": {
+                  "type": "ExecuteTerminationReason",
+                  "id": 4
+                },
+                "elapsed_duration": {
+                  "type": "google.protobuf.Duration",
+                  "id": 5
+                },
+                "stdout_truncated": {
+                  "type": "bool",
+                  "id": 6
+                },
+                "stderr_truncated": {
+                  "type": "bool",
+                  "id": 7
+                }
+              }
+            },
+            "WriteStdinRequest": {
+              "oneofs": {
+                "payload": {
+                  "oneof": [
+                    "input",
+                    "eof"
+                  ]
+                }
+              },
+              "fields": {
+                "process_id": {
+                  "type": "int32",
+                  "id": 1
+                },
+                "input": {
+                  "type": "bytes",
+                  "id": 2
+                },
+                "eof": {
+                  "type": "google.protobuf.Empty",
+                  "id": 3
+                }
+              }
+            },
+            "WriteStdinResponse": {
+              "fields": {}
+            },
+            "SendSignalRequest": {
+              "fields": {
+                "process_id": {
+                  "type": "int32",
+                  "id": 1
+                },
+                "signal": {
+                  "type": "Signal",
+                  "id": 2
+                }
+              }
+            },
+            "SendSignalResponse": {
+              "fields": {}
+            },
+            "ResizeTTYRequest": {
+              "fields": {
+                "process_id": {
+                  "type": "int32",
+                  "id": 1
+                },
+                "cols": {
+                  "type": "uint32",
+                  "id": 2
+                },
+                "rows": {
+                  "type": "uint32",
+                  "id": 3
+                }
+              }
+            },
+            "ResizeTTYResponse": {
+              "fields": {}
+            }
+          }
+        }
+      }
+    },
+    "google": {
+      "nested": {
+        "protobuf": {
+          "nested": {
+            "Duration": {
+              "fields": {
+                "seconds": {
+                  "type": "int64",
+                  "id": 1
+                },
+                "nanos": {
+                  "type": "int32",
+                  "id": 2
+                }
+              }
+            },
+            "Empty": {
+              "fields": {}
+            }
+          }
+        }
+      }
+    }
+  }
+}

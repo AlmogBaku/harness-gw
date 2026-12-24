@@ -1,0 +1,539 @@
+/**
+ * An in-memory ACP agent, the stand-in for claude-agent-acp the contract
+ * suites run the `acp` runtime against. It speaks the SDK's own agent side
+ * over in-memory streams, stores each Session's updates and replays them on
+ * `session/resume` and `_session/read`, as claude-agent-acp does.
+ *
+ * Test-only.
+ */
+import {
+  agent,
+  methods,
+  RequestError,
+  type AgentConnection,
+  type SessionUpdate,
+} from "@agentclientprotocol/sdk/experimental/v2/unstable"
+
+import type { CallerError } from "../../../core/failures"
+import type { AgentDirectory, AgentEntry } from "../agents"
+import type { AgentDialer } from "../connection"
+import { AcpRuntimeError } from "../failures"
+
+export const FAKE_AGENT_ID = "fake-agent"
+export const FAKE_FOLDER = "/home/agent"
+/** What every native refusal carries, so a test can find it in a cause chain. */
+const NATIVE = "fake-agent-native-failure"
+
+type StoredSession = {
+  sessionId: string
+  title?: string
+  updatedAt: string
+  updates: SessionUpdate[]
+  model: string
+  effort: string
+  mode: string
+  ultracode: boolean
+  systemPrompt?: unknown
+}
+
+type Running = {
+  sessionId: string
+  replies: number
+  connection: AgentConnection
+}
+
+const MODELS = [
+  { value: "default", name: "Default" },
+  { value: "sonnet", name: "Sonnet" },
+]
+const EFFORTS = [
+  { value: "low", name: "Low" },
+  { value: "high", name: "High" },
+]
+const MODES = [
+  { value: "default", name: "Default" },
+  { value: "plan", name: "Plan" },
+]
+
+function configOptions(session: StoredSession) {
+  return [
+    {
+      configId: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: session.model,
+      options: MODELS,
+    },
+    {
+      configId: "effort",
+      name: "Effort",
+      category: "thought_level",
+      type: "select",
+      currentValue: session.effort,
+      options: EFFORTS,
+    },
+    {
+      configId: "mode",
+      name: "Mode",
+      category: "mode",
+      type: "select",
+      currentValue: session.mode,
+      options: MODES,
+    },
+    {
+      configId: "ultracode",
+      name: "Ultracode",
+      category: "model_config",
+      type: "boolean",
+      currentValue: session.ultracode,
+    },
+  ]
+}
+
+const COMMANDS = [{ type: "command", name: "compact", description: "Compact" }]
+
+function nativeError() {
+  return RequestError.internalError({ fake: NATIVE })
+}
+
+/** Whether `error` is a refusal the fake answered. */
+export function isFakeNative(error: unknown) {
+  if (error instanceof RequestError)
+    return (error.data as { fake?: string } | undefined)?.fake === NATIVE
+  return error instanceof Error && error.message === NATIVE
+}
+
+/** `sessionRead: false` is an agent that cannot read a stored Session. */
+export function fakeAgent({ sessionRead = true } = {}) {
+  const sessions = new Map<string, StoredSession>()
+  /** Which connection holds each Session open. */
+  const openOn = new Map<string, AgentConnection>()
+  const connections = new Set<{ connection: AgentConnection; end(): void }>()
+  let failing = false
+  let refused: CallerError | undefined
+  let down = false
+  let calls = 0
+  let ids = 0
+  let rewinds = 0
+  let reads = 0
+  let closes = 0
+  let running: Running | undefined
+  const cancels: (() => void)[] = []
+
+  const id = (prefix: string) => `${prefix}-${(ids += 1)}`
+  const now = () => new Date(Date.UTC(2026, 11, 22, 9, 0, ids)).toISOString()
+
+  function store(prefix = "session") {
+    const session: StoredSession = {
+      sessionId: id(prefix),
+      updatedAt: now(),
+      updates: [],
+      model: "default",
+      effort: "low",
+      mode: "default",
+      ultracode: false,
+    }
+    sessions.set(session.sessionId, session)
+    return session
+  }
+
+  function stored(sessionId: string) {
+    const session = sessions.get(sessionId)
+    if (!session) throw RequestError.sessionNotFound(sessionId)
+    return session
+  }
+
+  /** Refuses the call as the fake is told to. */
+  function check() {
+    calls += 1
+    if (failing) throw nativeError()
+  }
+
+  async function send(
+    connection: AgentConnection,
+    sessionId: string,
+    update: Record<string, unknown>
+  ) {
+    await connection.client.notify(methods.client.session.update, {
+      sessionId,
+      update: update as never,
+    })
+  }
+
+  /** Sends an update of a Session and stores it for its replays. */
+  async function record(sessionId: string, update: Record<string, unknown>) {
+    const session = stored(sessionId)
+    session.updates.push(update as never)
+    session.updatedAt = now()
+    const connection = openOn.get(sessionId)
+    if (connection) await send(connection, sessionId, update)
+  }
+
+  async function replay(connection: AgentConnection, session: StoredSession) {
+    for (const update of session.updates)
+      await send(connection, session.sessionId, update)
+  }
+
+  function running_() {
+    if (!running) throw new Error("No turn is running")
+    return running
+  }
+
+  /** The agent side of one connection; `self` names that connection. */
+  const appFor = (self: { connection?: AgentConnection }) =>
+    agent({ name: "fake-agent" })
+      .onRequest(methods.agent.initialize, () => {
+        check()
+        return {
+          protocolVersion: 2,
+          info: { name: "fake-agent", version: "1.0.0" },
+          capabilities: {
+            session: {
+              delete: {},
+              fork: {},
+              title: {},
+              options: {},
+              systemPrompt: {},
+            },
+          },
+          ...(sessionRead && { _meta: { sessionRead: { supported: true } } }),
+        } as never
+      })
+      .onRequest(methods.agent.session.new, ({ params }) => {
+        check()
+        const session = store()
+        session.systemPrompt = params.systemPrompt ?? undefined
+        // A new Session is open on the connection that created it.
+        openOn.set(session.sessionId, self.connection!)
+        return {
+          sessionId: session.sessionId,
+          configOptions: configOptions(session),
+          availableCommands: COMMANDS,
+        } as never
+      })
+      .onRequest(methods.agent.session.list, () => {
+        check()
+        return {
+          // A Session is stored, and listed, from its first message on.
+          sessions: [...sessions.values()]
+            .filter((session) => session.updates.length > 0)
+            .map((session) => ({
+              sessionId: session.sessionId,
+              cwd: FAKE_FOLDER,
+              ...(session.title ? { title: session.title } : {}),
+              updatedAt: session.updatedAt,
+            })),
+        }
+      })
+      .onRequest(methods.agent.session.resume, async ({ params }) => {
+        check()
+        const session = stored(params.sessionId)
+        const connection = self.connection!
+        await replay(connection, session)
+        await send(connection, session.sessionId, {
+          sessionUpdate: "state_update",
+          state: "idle",
+        })
+        openOn.set(session.sessionId, connection)
+        return {
+          configOptions: configOptions(session),
+          availableCommands: COMMANDS,
+        } as never
+      })
+      .onRequest(methods.agent.session.close, ({ params }) => {
+        check()
+        openOn.delete(params.sessionId)
+        closes += 1
+        return {}
+      })
+      .onRequest(methods.agent.session.delete, ({ params }) => {
+        check()
+        stored(params.sessionId)
+        sessions.delete(params.sessionId)
+        openOn.delete(params.sessionId)
+        return {}
+      })
+      .onRequest(methods.agent.session.fork, ({ params }) => {
+        check()
+        const source = stored(params.sessionId)
+        const fork = store()
+        fork.updates = [...source.updates]
+        if (source.title) fork.title = source.title
+        return { sessionId: fork.sessionId } as never
+      })
+      .onRequest(methods.agent.session.setTitle, async ({ params }) => {
+        check()
+        const session = stored(params.sessionId)
+        session.title = params.title ?? undefined
+        return { title: params.title ?? null } as never
+      })
+      .onRequest(methods.agent.session.options, ({ params }) => {
+        check()
+        const session = stored(params.sessionId ?? "")
+        return {
+          configOptions: configOptions(session),
+          availableCommands: COMMANDS,
+        } as never
+      })
+      .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
+        check()
+        const session = stored(params.sessionId)
+        const value = String(params.value)
+        if (params.configId === "model") session.model = value
+        if (params.configId === "effort") session.effort = value
+        if (params.configId === "mode") session.mode = value
+        if (params.configId === "ultracode")
+          session.ultracode = params.value === true
+        return { configOptions: configOptions(session) } as never
+      })
+      .onRequest(methods.agent.session.prompt, async ({ params }) => {
+        check()
+        const session = stored(params.sessionId)
+        const connection = openOn.get(session.sessionId)
+        if (!connection || connection !== self.connection)
+          throw RequestError.invalidRequest({ reason: "session not open" })
+        const messageId = id("user")
+        await record(session.sessionId, {
+          sessionUpdate: "user_message",
+          messageId,
+          content: params.prompt,
+        })
+        await record(session.sessionId, {
+          sessionUpdate: "cursor_update",
+          cursorId: `before:${messageId}`,
+          capabilities: { fork: {}, rewind: {} },
+          anchor: { type: "user_message", messageId, position: "before" },
+        })
+        await send(connection, session.sessionId, {
+          sessionUpdate: "state_update",
+          state: "running",
+        })
+        running = { sessionId: session.sessionId, replies: 0, connection }
+        return { messageId }
+      })
+      .onNotification(methods.agent.session.cancel, () => {
+        for (const wake of cancels.splice(0)) wake()
+      })
+      .onRequest(
+        "session/rewind",
+        (params) => params as { sessionId: string; cursorId: string },
+        async ({ params }) => {
+          check()
+          const session = stored(params.sessionId)
+          const messageId = params.cursorId.replace(/^before:/u, "")
+          const index = session.updates.findIndex(
+            (update) =>
+              update.sessionUpdate === "user_message" &&
+              (update as { messageId?: string }).messageId === messageId
+          )
+          if (index < 0) throw RequestError.invalidParams({ cursor: "unknown" })
+          session.updates.splice(index)
+          rewinds += 1
+          const connection = openOn.get(session.sessionId)
+          if (connection)
+            await send(connection, session.sessionId, {
+              sessionUpdate: "session_rewound",
+              cursorId: params.cursorId,
+            })
+          return {}
+        }
+      )
+      .onRequest(
+        "_session/read",
+        (params) => params as { sessionId: string },
+        async ({ params }) => {
+          check()
+          reads += 1
+          const session = stored(params.sessionId)
+          if (openOn.get(session.sessionId) === self.connection)
+            throw RequestError.invalidRequest({
+              reason: "session_already_open",
+            })
+          await replay(self.connection!, session)
+          return { cursorId: `read:${session.sessionId}` }
+        }
+      )
+
+  const directory: AgentDirectory = {
+    async list(): Promise<AgentEntry[]> {
+      calls += 1
+      if (down || failing) throw new Error(NATIVE)
+      if (refused) throw new AcpRuntimeError(refused)
+      return [
+        {
+          agentId: FAKE_AGENT_ID,
+          name: "Fake Agent",
+          description: "The contract's Agent",
+          revision: "1",
+          host: "10.0.0.7",
+        },
+      ]
+    },
+    watch: () => () => {},
+    close() {},
+  }
+
+  const dialer: AgentDialer = async () => {
+    calls += 1
+    if (down) throw new Error(NATIVE)
+    const toAgent = new TransformStream()
+    const toClient = new TransformStream()
+    const self: { connection?: AgentConnection } = {}
+    const connection = appFor(self).connect({
+      readable: toAgent.readable,
+      writable: toClient.writable,
+    })
+    self.connection = connection
+    let end!: () => void
+    const closed = new Promise<void>((resolve) => (end = resolve))
+    const entry = {
+      connection,
+      end() {
+        for (const [sessionId, holder] of openOn)
+          if (holder === connection) openOn.delete(sessionId)
+        if (running?.connection === connection) running = undefined
+        connections.delete(entry)
+        connection.close()
+        end()
+      },
+    }
+    connections.add(entry)
+    return {
+      stream: { readable: toClient.readable, writable: toAgent.writable },
+      closed,
+      async close() {
+        entry.end()
+      },
+    }
+  }
+
+  return {
+    directory,
+    dialer,
+    /** A stored Session holding one earlier exchange. */
+    /** Stores a Session titled `title` holding each of `said` with a reply. */
+    storeSession(title: string, said: readonly string[] = []) {
+      const session = store()
+      session.title = title
+      for (const text of said)
+        session.updates.push(
+          {
+            sessionUpdate: "user_message",
+            messageId: id("user"),
+            content: [{ type: "text", text }],
+          } as never,
+          {
+            sessionUpdate: "agent_message_chunk",
+            messageId: id("reply"),
+            content: { type: "text", text: "Earlier reply." },
+          } as never
+        )
+      return session.sessionId
+    },
+    session() {
+      const session = store()
+      session.updates.push(
+        {
+          sessionUpdate: "user_message",
+          messageId: id("user"),
+          content: [{ type: "text", text: "Earlier prompt" }],
+        } as never,
+        {
+          sessionUpdate: "agent_message_chunk",
+          messageId: id("reply"),
+          content: { type: "text", text: "Earlier reply." },
+        } as never
+      )
+      return session.sessionId
+    },
+    sessions,
+    calls: () => calls,
+    rewinds: () => rewinds,
+    /** How many `_session/read` calls the agent answered. */
+    reads: () => reads,
+    closes: () => closes,
+    /** The title and system prompt a stored Session holds. */
+    stored: (sessionId: string) => {
+      const { title, systemPrompt } = stored(sessionId)
+      return { title, systemPrompt }
+    },
+    failNative() {
+      failing = true
+      return isFakeNative
+    },
+    refuseAsCaller(kind: CallerError) {
+      refused = kind
+    },
+    dropLink() {
+      down = true
+      for (const entry of [...connections]) entry.end()
+    },
+    restoreLink() {
+      down = false
+    },
+    deleteSession(sessionId: string) {
+      sessions.delete(sessionId)
+      openOn.delete(sessionId)
+    },
+    /** Resolves at the next `session/cancel` the agent receives. */
+    cancelled: () => new Promise<void>((resolve) => cancels.push(resolve)),
+    /** Sends an update of the running turn's Session, stored. */
+    async update(update: Record<string, unknown>) {
+      await record(running_().sessionId, update)
+    },
+    /** Changes the running Session's mode itself, as when it leaves plan mode. */
+    async changeMode(mode: string) {
+      const session = stored(running_().sessionId)
+      session.mode = mode
+      await record(session.sessionId, {
+        sessionUpdate: "config_option_update",
+        configOptions: configOptions(session),
+      })
+    },
+    /** Sends an update of another Session, as a child the turn spawned. */
+    async childUpdate(childId: string, update: Record<string, unknown>) {
+      await send(running_().connection, childId, update)
+    },
+    /** Asks the running turn's operator; resolves with the answer. */
+    ask(method: string, params: Record<string, unknown>, signal?: AbortSignal) {
+      const { connection, sessionId } = running_()
+      return connection.client.request(
+        method as never,
+        { sessionId, ...params } as never,
+        signal ? { cancellationSignal: signal } : undefined
+      ) as Promise<unknown>
+    },
+    /** Streams one reply fragment into the running turn. */
+    async progress(text = "Contract reply.") {
+      const turn = running_()
+      turn.replies += 1
+      await record(turn.sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        messageId: `${turn.sessionId}-reply-${turn.replies}`,
+        content: { type: "text", text },
+      })
+    },
+    /** Ends the running turn as the agent does, idle with its usage. */
+    async finish(stopReason = "end_turn") {
+      const turn = running_()
+      const connection = openOn.get(turn.sessionId) ?? turn.connection
+      await send(connection, turn.sessionId, {
+        sessionUpdate: "usage_update",
+        used: 1_200,
+        size: 200_000,
+        cost: { amount: 0.42, currency: "USD" },
+      })
+      running = undefined
+      await send(connection, turn.sessionId, {
+        sessionUpdate: "state_update",
+        state: "idle",
+        stopReason,
+        usage: { inputTokens: 1_000, outputTokens: 200, totalTokens: 1_200 },
+      })
+    },
+    running: () => running?.sessionId,
+  }
+}
+
+export type FakeAgent = ReturnType<typeof fakeAgent>

@@ -1,0 +1,458 @@
+import {
+  methods,
+  RequestError,
+  type SessionUpdate,
+} from "@agentclientprotocol/sdk/experimental/v2/unstable"
+
+import type { Clock, Logger } from "../../../lifecycle"
+import {
+  isRepliesTurn,
+  TurnEventKind,
+  type RequestReply,
+  type TurnEvent,
+  type TurnInput,
+} from "../../core/events"
+import {
+  ServerRequestStaleError,
+  ServerTurnConflictError,
+  ServerTurnStopNotDispatchedError,
+  ServerTurnUncertainError,
+  type RecoveryRequest,
+  type ServerTurnEngine,
+  type ServerTurnHandle,
+  type SessionScope,
+} from "../../core/runtime"
+import { storageReceipt } from "../../core/storage-receipt"
+import type { AgentAsk, AgentConnection, OpenSession } from "./agent-connection"
+import { AcpRuntimeError } from "./failures"
+import { LiveTurn } from "./live"
+import { mapAsk, type MappedAsk } from "./requests"
+
+/** How long a Session stays open on its agent after its last turn ended. */
+export const SESSION_IDLE_MS = 15 * 60_000
+
+/** ACP's rewind, newer than the pinned SDK's method list. */
+const REWIND = "session/rewind"
+
+/** One turn's events, read by the coordinator across the turn's waits. */
+class TurnQueue implements AsyncIterable<TurnEvent> {
+  readonly #values: TurnEvent[] = []
+  readonly #waiters: (() => void)[] = []
+  #closed = false
+
+  push(event: TurnEvent) {
+    if (this.#closed) return
+    this.#values.push(event)
+    this.#waiters.shift()?.()
+  }
+
+  close() {
+    this.#closed = true
+    for (const wake of this.#waiters.splice(0)) wake()
+  }
+
+  async *[Symbol.asyncIterator]() {
+    while (true) {
+      const value = this.#values.shift()
+      if (value) {
+        yield value
+        continue
+      }
+      if (this.#closed) return
+      await new Promise<void>((resolve) => this.#waiters.push(resolve))
+    }
+  }
+}
+
+type Ask = { mapped: MappedAsk; resolve(answer: unknown): void }
+
+type Turn = {
+  readonly key: string
+  turnId: string
+  readonly connection: AgentConnection
+  readonly session: OpenSession
+  readonly queue: TurnQueue
+  readonly live: LiveTurn
+  /** The agent's questions still open, by the request id shown for each. */
+  readonly asks: Map<string, Ask>
+  /** The open questions the turn now waits on, shown in one batch. */
+  shown: Set<string>
+  /** Hears the agent end the wait with no answer given here. */
+  resumed?: () => void
+  /** The prompt was sent: the agent's turn may now begin and end. */
+  prompted: boolean
+  /** The agent reported its turn running since the prompt. */
+  running: boolean
+  ended: boolean
+  readonly settled: Promise<void>
+  settle(): void
+}
+
+export type AcpTurnsOptions = Readonly<{
+  /** The connection to one Agent's agent program. */
+  connection(agentId: string): AgentConnection
+  clock: Clock
+  logger: Logger
+}>
+
+function turnKey(scope: { agentId: string; providerSessionId: string }) {
+  return `${scope.agentId}\u0000${scope.providerSessionId}`
+}
+
+/**
+ * Turns of the `acp` runtime: one prompt each, run by the agent until it
+ * reports its Session idle. A question the agent asks pauses the turn's
+ * stream, and the operator's answer continues it.
+ */
+export class AcpTurns implements ServerTurnEngine {
+  readonly #options: AcpTurnsOptions
+  readonly #turns = new Map<string, Turn>()
+  /** Each idle Session's close, by the Session it closes. */
+  readonly #idle = new Map<string, unknown>()
+
+  constructor(options: AcpTurnsOptions) {
+    this.#options = options
+  }
+
+  /** Turns running now; the runtime contract counts them. */
+  get size() {
+    return this.#turns.size
+  }
+
+  /** Whether a turn of this gateway runs in the Session now. */
+  running(agentId: string, providerSessionId: string) {
+    return this.#turns.has(turnKey({ agentId, providerSessionId }))
+  }
+
+  async start(
+    scope: SessionScope,
+    input: TurnInput,
+    _attachments?: unknown,
+    signal?: AbortSignal
+  ): Promise<ServerTurnHandle> {
+    const key = turnKey(scope)
+    if (isRepliesTurn(input))
+      return this.#answer(key, input.turnId, input.replies)
+    if (this.#turns.has(key)) throw new ServerTurnConflictError()
+    const connection = this.#options.connection(scope.agentId)
+    const session = await connection.open(scope.providerSessionId, signal)
+    // The agent may run work of its own in the Session, as after a schedule.
+    if (this.#turns.has(key) || session.listener || session.state !== "idle") {
+      this.release(connection, session)
+      throw new ServerTurnConflictError()
+    }
+    this.#clearIdle(key)
+    const turn = this.#begin(key, input.turnId, connection, session)
+    const { sessionId } = session
+
+    if (input.rewindSourceId !== undefined) {
+      const cursorId = session.transcript.rewindCursor(input.rewindSourceId)
+      if (!cursorId) {
+        const receipt = storageReceipt()
+        const failed: TurnEvent = {
+          kind: TurnEventKind.TurnFailed,
+          code: "HGW_REWIND_CONFLICT",
+          message:
+            "This message cannot be edited or retried: the Session no longer holds it, or the agent offers no point to rewind to before it.",
+        }
+        this.#end(turn, failed)
+        receipt.end(failed, { unstored: true })
+        return this.#handle(turn, receipt.promise)
+      }
+      try {
+        await connection.request(REWIND, { sessionId, cursorId }, signal)
+      } catch (error) {
+        this.#abandon(turn)
+        throw error
+      }
+    }
+
+    const receipt = storageReceipt()
+    turn.prompted = true
+    let answer: { messageId: string }
+    try {
+      answer = await connection.request<{ messageId: string }>(
+        methods.agent.session.prompt,
+        { sessionId, prompt: [{ type: "text", text: input.prompt }] },
+        signal
+      )
+    } catch (error) {
+      if (error instanceof RequestError) {
+        // The agent refused the prompt, storing none of it.
+        this.#abandon(turn)
+        throw error
+      }
+      // The prompt may have landed: its turn runs on for a recovery to find.
+      const uncertain = new ServerTurnUncertainError()
+      uncertain.cause = error
+      throw uncertain
+    }
+    receipt.resolve(answer.messageId)
+    return this.#handle(turn, receipt.promise)
+  }
+
+  async recover(
+    scope: SessionScope,
+    request: RecoveryRequest
+  ): Promise<ServerTurnHandle> {
+    const turn = this.#turns.get(turnKey(scope))
+    // The agent program ends with its connection, and every turn with it, so
+    // only a turn this connection still runs can be found again.
+    if (!turn || turn.turnId !== request.turnId)
+      throw new AcpRuntimeError("gone")
+    return this.#handle(turn)
+  }
+
+  /** Ends every turn and every idle close; the runtime's close calls it. */
+  dispose() {
+    for (const turn of [...this.#turns.values()])
+      this.#end(turn, {
+        kind: TurnEventKind.TurnFailed,
+        code: "HGW_CONNECTION_INTERRUPTED",
+        message: "The gateway closed while the turn ran.",
+      })
+    for (const timer of this.#idle.values())
+      this.#options.clock.clearTimeout(timer)
+    this.#idle.clear()
+  }
+
+  #begin(
+    key: string,
+    turnId: string,
+    connection: AgentConnection,
+    session: OpenSession
+  ): Turn {
+    let settle!: () => void
+    const settled = new Promise<void>((resolve) => (settle = resolve))
+    const turn: Turn = {
+      key,
+      turnId,
+      connection,
+      session,
+      queue: new TurnQueue(),
+      live: new LiveTurn(),
+      asks: new Map(),
+      shown: new Set(),
+      prompted: false,
+      running: false,
+      ended: false,
+      settled,
+      settle,
+    }
+    this.#turns.set(key, turn)
+    session.listener = {
+      update: (update, childSessionId) =>
+        this.#update(turn, update, childSessionId),
+      ask: (ask) => this.#ask(turn, ask),
+      dropped: () =>
+        this.#end(turn, {
+          kind: TurnEventKind.TurnFailed,
+          code: "HGW_CONNECTION_INTERRUPTED",
+          message: "The connection to the agent was lost.",
+        }),
+    }
+    turn.queue.push({ kind: TurnEventKind.TurnStarted })
+    return turn
+  }
+
+  #handle(turn: Turn, stored?: Promise<string>): ServerTurnHandle {
+    const { connection } = turn
+    return {
+      events: turn.queue,
+      settled: turn.settled,
+      stop: () => this.#stop(turn),
+      stopChild: (childSessionId) =>
+        connection.notify(methods.agent.session.cancel, {
+          sessionId: childSessionId,
+        }),
+      // A lost connection ends the agent program, so no position outlives it.
+      recoveryPosition: () => undefined,
+      ...(stored ? { stored } : {}),
+      wait: {
+        continue: (turnId) => {
+          turn.turnId = turnId
+          turn.resumed = undefined
+          this.#present(turn)
+        },
+        onResumed: (listener) => {
+          // The agent may have ended the wait before anyone listened for it.
+          if (turn.shown.size && !turn.ended) turn.resumed = listener
+          else listener()
+        },
+      },
+    }
+  }
+
+  #update(turn: Turn, update: SessionUpdate, childSessionId?: string) {
+    if (turn.ended) return
+    if (childSessionId) {
+      for (const event of turn.live.child(childSessionId, update))
+        turn.queue.push(event)
+      return
+    }
+    if (
+      update.sessionUpdate === "state_update" &&
+      update.state !== "idle" &&
+      turn.prompted
+    )
+      turn.running = true
+    const { events, ended } = turn.live.own(update)
+    for (const event of events) turn.queue.push(event)
+    // An idle the agent reported before this turn's work began is not its end.
+    if (ended && turn.running) this.#end(turn, ended)
+  }
+
+  #ask(turn: Turn, ask: AgentAsk): Promise<unknown> {
+    const requestId = crypto.randomUUID()
+    const mapped = turn.ended ? undefined : mapAsk(ask, requestId)
+    // A question nobody here can show is dismissed, as an unanswered one is.
+    if (!mapped)
+      return Promise.resolve(
+        ask.kind === "permission"
+          ? { outcome: { outcome: "cancelled" } }
+          : { action: "cancel" }
+      )
+    return new Promise((resolve) => {
+      turn.asks.set(requestId, { mapped, resolve })
+      ask.signal.addEventListener(
+        "abort",
+        () => this.#withdraw(turn, requestId),
+        { once: true }
+      )
+      this.#present(turn)
+    })
+  }
+
+  /** Shows every open question at once, unless a batch waits already. */
+  #present(turn: Turn) {
+    if (turn.ended || turn.shown.size || turn.asks.size === 0) return
+    turn.shown = new Set(turn.asks.keys())
+    turn.queue.push({
+      kind: TurnEventKind.TurnRequiresAction,
+      requests: [...turn.asks.values()].map(({ mapped }) => mapped.request),
+    })
+    turn.queue.push({ kind: TurnEventKind.TurnStarted })
+  }
+
+  /** The agent took back a question, as when its work moved on. */
+  #withdraw(turn: Turn, requestId: string) {
+    const ask = turn.asks.get(requestId)
+    if (!ask) return
+    turn.asks.delete(requestId)
+    ask.resolve(ask.mapped.dismissed())
+    if (!turn.shown.delete(requestId) || turn.shown.size) return
+    const resumed = turn.resumed
+    turn.resumed = undefined
+    resumed?.()
+  }
+
+  #answer(
+    key: string,
+    turnId: string,
+    replies: readonly RequestReply[]
+  ): ServerTurnHandle {
+    const turn = this.#turns.get(key)
+    if (!turn || turn.ended || !turn.shown.size)
+      throw new ServerRequestStaleError()
+    const answered = replies.flatMap((reply) => {
+      const ask = turn.shown.has(reply.requestId)
+        ? turn.asks.get(reply.requestId)
+        : undefined
+      return ask ? [{ ask, reply }] : []
+    })
+    if (!answered.length) throw new ServerRequestStaleError()
+    turn.turnId = turnId
+    turn.shown = new Set()
+    turn.resumed = undefined
+    for (const { ask, reply } of answered) {
+      turn.asks.delete(reply.requestId)
+      ask.resolve(ask.mapped.answer(reply))
+    }
+    this.#present(turn)
+    return this.#handle(turn)
+  }
+
+  async #stop(turn: Turn): Promise<"stopping" | "idle"> {
+    if (turn.ended) return "idle"
+    try {
+      await turn.connection.notify(methods.agent.session.cancel, {
+        sessionId: turn.session.sessionId,
+      })
+    } catch (error) {
+      throw new ServerTurnStopNotDispatchedError(error)
+    }
+    // ACP answers the open questions cancelled once the cancel is sent.
+    for (const requestId of [...turn.asks.keys()])
+      this.#withdraw(turn, requestId)
+    return "stopping"
+  }
+
+  /** A turn that never reached the agent ends with no event of its own. */
+  #abandon(turn: Turn) {
+    this.#detach(turn)
+    turn.queue.close()
+    this.release(turn.connection, turn.session)
+  }
+
+  #end(turn: Turn, ending: TurnEvent) {
+    if (turn.ended) return
+    turn.queue.push(ending)
+    turn.queue.close()
+    this.#detach(turn)
+    // Whoever waits on an unanswered question reads on to the turn's end.
+    const resumed = turn.resumed
+    turn.resumed = undefined
+    resumed?.()
+    this.release(turn.connection, turn.session)
+  }
+
+  #detach(turn: Turn) {
+    turn.ended = true
+    for (const ask of turn.asks.values()) ask.resolve(ask.mapped.dismissed())
+    turn.asks.clear()
+    turn.shown = new Set()
+    if (turn.session.listener && this.#turns.get(turn.key) === turn)
+      turn.session.listener = undefined
+    if (this.#turns.get(turn.key) === turn) this.#turns.delete(turn.key)
+    turn.settle()
+  }
+
+  /**
+   * Closes `session` on its agent once it stayed idle long enough, with no
+   * turn of this gateway's and no work of the agent's own in it.
+   */
+  release(connection: AgentConnection, session: OpenSession) {
+    const key = turnKey({
+      agentId: connection.agentId,
+      providerSessionId: session.sessionId,
+    })
+    if (connection.opened(session.sessionId) !== session) return
+    this.#clearIdle(key)
+    const timer = this.#options.clock.setTimeout(() => {
+      this.#idle.delete(key)
+      if (this.#turns.has(key) || session.listener) return
+      // Work the agent runs, in a turn of its own or in the background,
+      // keeps its Session open.
+      if (session.background || session.state !== "idle") {
+        this.release(connection, session)
+        return
+      }
+      connection
+        .close(session.sessionId)
+        .catch((err: unknown) =>
+          this.#options.logger.warn(
+            { err, sessionId: session.sessionId },
+            "acp.session.close_failed"
+          )
+        )
+    }, SESSION_IDLE_MS)
+    this.#idle.set(key, timer)
+  }
+
+  #clearIdle(key: string) {
+    const timer = this.#idle.get(key)
+    if (timer === undefined) return
+    this.#options.clock.clearTimeout(timer)
+    this.#idle.delete(key)
+  }
+}

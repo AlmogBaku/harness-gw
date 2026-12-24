@@ -511,7 +511,7 @@ export function createAcpWorkspaceClient({
     modelFeed: composer.modelFeed,
     selectModel: composer.selectModel,
     selectEffort: composer.selectEffort,
-    /** One provider write per half; the response settles what the Session runs. */
+    /** One provider write per part; the response settles what the Session runs. */
     async updateModel(
       sessionId: string,
       patch: SessionModelUpdateRequest
@@ -522,6 +522,12 @@ export function createAcpWorkspaceClient({
           : await composer.selectModel(sessionId, patch.selectedId)
       if (patch.effortId !== undefined)
         models = await composer.selectEffort(sessionId, patch.effortId)
+      if (patch.setting !== undefined)
+        models = await composer.selectSetting(
+          sessionId,
+          patch.setting.configId,
+          patch.setting.value
+        )
       if (!models) throw new Error("The Session reports no models")
       return {
         selectedId: models.selectedId,

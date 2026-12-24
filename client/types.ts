@@ -286,10 +286,14 @@ export interface AcpConnection {
     meta: z.infer<typeof HgwPromptMetaSchema>
   ): Promise<{ messageId: string }>
   cancel(sessionId: string): void
+  /**
+   * Sets one config option: a select by the `value` of one of its choices, a
+   * switch (`type: "boolean"`) by `true` or `false`.
+   */
   setConfigOption(
     sessionId: string,
     configId: string,
-    value: string
+    value: string | boolean
   ): Promise<SessionConfigOption[]>
   /**
    * Ends the Session with ACP's `session/close`, which stops its work, and

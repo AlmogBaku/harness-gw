@@ -261,7 +261,7 @@ function deepMerge(
 
 export const GATEWAY_ENV_PREFIX = "HARNESS_GW_"
 
-const RUNTIME_KINDS = ["hermes", "opencode", "openclaw"] as const
+const RUNTIME_KINDS = ["hermes", "opencode", "openclaw", "acp"] as const
 
 type RuntimeKind = (typeof RUNTIME_KINDS)[number]
 
@@ -345,6 +345,30 @@ export const GATEWAY_ENV_OVERRIDES: readonly GatewayEnvOverride[] = [
     suffix: "RUNTIME_DEVICE_TOKEN_FILE",
     type: "string",
     appliesWhen: "openclaw",
+  },
+  {
+    path: ["runtime", "namespace"],
+    suffix: "RUNTIME_NAMESPACE",
+    type: "string",
+    appliesWhen: "acp",
+  },
+  {
+    path: ["runtime", "folder"],
+    suffix: "RUNTIME_FOLDER",
+    type: "string",
+    appliesWhen: "acp",
+  },
+  {
+    path: ["runtime", "sandboxd", "port"],
+    suffix: "RUNTIME_SANDBOXD_PORT",
+    type: "int",
+    appliesWhen: "acp",
+  },
+  {
+    path: ["runtime", "sandboxd", "tokenFile"],
+    suffix: "RUNTIME_SANDBOXD_TOKEN_FILE",
+    type: "string",
+    appliesWhen: "acp",
   },
   {
     path: ["limits", "activeExecutions"],
