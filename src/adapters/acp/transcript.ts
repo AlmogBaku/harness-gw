@@ -14,6 +14,7 @@ import type {
 import { ChildSessionStatus } from "../../core/events"
 import { canonicalAosToolName } from "../../core/aos-tool-names"
 import { validIdentifier } from "../../core/identifier"
+import { attach } from "./attachments"
 import { projectTodos, TODO_STATUS_ALIASES, type Todo } from "../todos"
 
 export type SessionMessage = SessionHistoryResponse["messages"][number] & {
@@ -229,6 +230,15 @@ export class Transcript {
       : undefined
   }
 
+  /** Whether the user message `messageId` attached an image or a file. */
+  attached(messageId: string) {
+    const message = this.#byId.get(messageId)
+    return Boolean(
+      message?.attachments ||
+      message?.content.some(({ type }) => type === "image")
+    )
+  }
+
   /**
    * Drops the user message `cursorId` rewinds before, and everything after
    * it, as the agent's own `session_rewound` did.
@@ -327,13 +337,17 @@ export class Transcript {
   ) {
     const message = this.#message(messageId, "user", at)
     // A user message with content replaces it; a chunk extends it.
-    if (Array.isArray(update.content)) message.content = []
+    if (Array.isArray(update.content)) {
+      message.content = []
+      delete message.attachments
+    }
     const blocks = Array.isArray(update.content)
       ? update.content
       : update.content
         ? [update.content]
         : []
-    appendText(message, "text", blocks.map(blockText).join(""))
+    for (const block of blocks)
+      if (!attach(message, block)) appendText(message, "text", blockText(block))
     this.#reply = undefined
     this.#unplaced = []
   }

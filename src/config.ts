@@ -304,7 +304,7 @@ const RuntimeSchema = z.discriminatedUnion("kind", [
     /** Each sandbox's process service, which starts the agent program. */
     sandboxd: z.strictObject({
       port: z.number().int().min(1).max(65_535).default(9090),
-      /** sandboxd's file service, which writes a new Agent's starting files. */
+      /** sandboxd's file service, which writes starting files and attachments. */
       filesPort: z.number().int().min(1).max(65_535).default(8080),
       tokenFile: AbsoluteSecretFileSchema,
     }),

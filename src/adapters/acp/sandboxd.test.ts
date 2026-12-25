@@ -153,6 +153,22 @@ describe("createSandboxdDialer", () => {
     expect(value).toEqual(reply)
   })
 
+  it("carries a message larger than one gRPC call takes", async () => {
+    const agent = await dialer()(ADDRESS, new AbortController().signal)
+    const request: AnyMessage = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "session/prompt",
+      params: { data: "A".repeat(5 * 1024 * 1024) },
+    }
+
+    await agent.stream.writable.getWriter().write(request)
+
+    expect(sandboxd.programs[0]!.stdin === `${JSON.stringify(request)}\n`).toBe(
+      true
+    )
+  })
+
   it("sends SIGTERM on close and settles closed", async () => {
     const agent = await dialer()(ADDRESS, new AbortController().signal)
     const [program] = sandboxd.programs
