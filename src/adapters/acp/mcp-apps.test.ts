@@ -129,10 +129,10 @@ describe("MCP Apps of an ACP Agent", () => {
       await callIn(started, agent, sessionId, "mcp__my__charts__draw")
       for (const [payload, answer] of [
         [
-          "once",
+          "yes",
           { structuredContent: { server: "my__charts", tool: "points" } },
         ],
-        ["deny", { isError: true }],
+        ["no", { isError: true }],
       ] as const) {
         // The call comes while Claude still answers, whose turn ends first.
         const answering = await turns.start(scope, {

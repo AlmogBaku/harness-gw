@@ -72,15 +72,18 @@ export type AgentMaker = Readonly<{
   create(agent: NewAgent): Promise<string>
 }>
 
-/** One starting file of a new Agent, at a path inside its home. */
-export type StartingFile = Readonly<{ path: string; content: string }>
+/** One file for an Agent, at a path inside its home. */
+export type HomeFile = Readonly<{
+  path: string
+  content: string | Uint8Array<ArrayBuffer>
+}>
 
-/** Writes starting files into an Agent's sandbox. */
+/** Writes files into an Agent's sandbox. */
 export type AgentFiles = Readonly<{
   /** Writes each file new, and fails on a path that exists already. */
   write(
     host: string,
-    files: readonly StartingFile[],
+    files: readonly HomeFile[],
     signal?: AbortSignal
   ): Promise<void>
 }>

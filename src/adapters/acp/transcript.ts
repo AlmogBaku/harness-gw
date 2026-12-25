@@ -14,6 +14,7 @@ import type {
 import { ChildSessionStatus } from "../../core/events"
 import { canonicalAosToolName } from "../../core/aos-tool-names"
 import { validIdentifier } from "../../core/identifier"
+import { attach } from "./attachments"
 import { projectTodos, TODO_STATUS_ALIASES, type Todo } from "../todos"
 
 export type SessionMessage = SessionHistoryResponse["messages"][number] & {
@@ -216,11 +217,26 @@ export class Transcript {
       this.#rewinds.set(anchor.messageId, cursor.cursorId)
   }
 
+  /** Marks the user message as one the running turn took in. */
+  corrected(messageId: string) {
+    const message = this.#byId.get(messageId)
+    if (message) message.correction = true
+  }
+
   /** The cursor that rewinds to just before the user message `messageId`. */
   rewindCursor(messageId: string): string | undefined {
     return this.#byId.get(messageId)?.role === "user"
       ? this.#rewinds.get(messageId)
       : undefined
+  }
+
+  /** Whether the user message `messageId` attached an image or a file. */
+  attached(messageId: string) {
+    const message = this.#byId.get(messageId)
+    return Boolean(
+      message?.attachments ||
+      message?.content.some(({ type }) => type === "image")
+    )
   }
 
   /**
@@ -321,13 +337,17 @@ export class Transcript {
   ) {
     const message = this.#message(messageId, "user", at)
     // A user message with content replaces it; a chunk extends it.
-    if (Array.isArray(update.content)) message.content = []
+    if (Array.isArray(update.content)) {
+      message.content = []
+      delete message.attachments
+    }
     const blocks = Array.isArray(update.content)
       ? update.content
       : update.content
         ? [update.content]
         : []
-    appendText(message, "text", blocks.map(blockText).join(""))
+    for (const block of blocks)
+      if (!attach(message, block)) appendText(message, "text", blockText(block))
     this.#reply = undefined
     this.#unplaced = []
   }

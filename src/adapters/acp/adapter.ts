@@ -22,6 +22,7 @@ import {
   newestSessionFirst,
   type AgentCatalogEntry,
   type AgentCatalogResponse,
+  type SessionAttachmentStageRequest,
   type RuntimeInfo,
   type Session,
   type SessionCatalogResponse,
@@ -41,6 +42,7 @@ import {
   type ServerRuntimeTranslation,
   type SessionPatch,
 } from "../../core/runtime"
+import { MAX_ARTIFACT_BYTES } from "../../core/artifact-path"
 import { AgentConnection } from "./agent-connection"
 import type {
   AgentDirectory,
@@ -51,6 +53,12 @@ import type {
   AgentSchedules,
   Schedule,
 } from "./agents"
+import {
+  AcpAttachmentStage,
+  attachmentInputs,
+  ATTACHMENTS,
+  promptAttachments,
+} from "./attachments"
 import type { AgentDialer } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
 import { Marks } from "./marks"
@@ -82,13 +90,15 @@ export type AcpRuntimeOptions = Readonly<{
   dialer: AgentDialer
   /** The folder every Agent's Sessions run in, inside its sandbox. */
   folder: string
+  /** Writes attachments and starting files into an Agent's home. */
+  files: AgentFiles
   logger: Logger
   clock: Clock
   /**
-   * How the create-Agent tool makes Agents and writes their starting files.
-   * Without it, Sessions get no create-Agent tool.
+   * How the create-Agent tool makes Agents. Without it, Sessions get no
+   * create-Agent tool.
    */
-  creation?: Readonly<{ maker: AgentMaker; files: AgentFiles }>
+  creation?: Readonly<{ maker: AgentMaker }>
   /** Where the schedule tools keep schedules; without it, they are not served. */
   schedules?: AgentSchedules
   /** Where the Sessions' pins and read state are kept. */
@@ -145,10 +155,12 @@ function slashCommandsOf(commands: readonly AvailableCommand[]) {
  * Pins and read state, which the agent does not have, are the gateway's.
  */
 export class AcpRuntime implements ServerRuntime {
+  readonly turns: AcpTurns
   readonly translation: ServerRuntimeTranslation = {
+    /** The agent stores a message its running turn took in as a user turn. */
+    steerAck: "in-history",
     relighting: ["turn-finished", "turn-failed"],
   }
-  readonly turns: AcpTurns
   readonly mcpApps: AcpMcpApps
   /** The directory and each agent connection report their own outages. */
   readonly link: ServerLink = READY_LINK
@@ -323,10 +335,7 @@ export class AcpRuntime implements ServerRuntime {
         sessionDeletion: up,
         sessionTurn: up,
         sessionStop: up,
-        sessionSteer: {
-          status: "unavailable",
-          reason: "native-steering-unproven",
-        },
+        sessionSteer: up,
         sessionReadState: up,
       },
     })
@@ -606,8 +615,11 @@ export class AcpRuntime implements ServerRuntime {
       },
       interactions: {
         steering: {
-          status: "unavailable",
-          reason: "native-steering-unproven",
+          status: "available",
+          scope: "active-turn",
+          semantics: "visible-user-message",
+          input: "text",
+          fallback: "provider-queue",
         },
         // A message the agent reported no rewind for refuses its Edit.
         rewind: { status: "available", scope: "user-turn" },
@@ -639,13 +651,12 @@ export class AcpRuntime implements ServerRuntime {
         },
       },
       content: {
-        attachments: {
-          status: "unavailable",
-          reason: "native-attachments-unavailable",
-        },
+        attachments: ATTACHMENTS,
+        // The images a Session's prompts attached, served from its history.
         artifacts: {
-          status: "unavailable",
-          reason: "native-artifacts-unavailable",
+          status: "available",
+          scope: "session",
+          maxBytes: MAX_ARTIFACT_BYTES,
         },
         mcpApps: { status: "unavailable", reason: "mcp-apps-unavailable" },
         transcription: {
@@ -708,8 +719,32 @@ export class AcpRuntime implements ServerRuntime {
     }
   }
 
-  async stageAttachments(): Promise<ServerAttachmentStage> {
-    throw new AcpRuntimeError("unsupported")
+  async stageAttachments(
+    agentId: string,
+    _publicSessionId: string,
+    attachments: SessionAttachmentStageRequest["attachments"]
+  ): Promise<ServerAttachmentStage> {
+    const inputs = attachmentInputs(attachments)
+    if (!inputs) throw new AcpRuntimeError("invalid_request")
+    return new AcpAttachmentStage(attachments, inputs, async (signal) => {
+      const { capabilities } =
+        await this.#connection(agentId).initialized(signal)
+      const { blocks, files } = promptAttachments(
+        inputs,
+        capabilities?.session?.prompt,
+        this.#options.folder
+      )
+      if (files.length) {
+        const { host } = await this.#agent(agentId)
+        if (!host) throw new AcpRuntimeError("unavailable")
+        try {
+          await this.#options.files.write(host, files, signal)
+        } catch (cause) {
+          throw new AcpRuntimeError("unavailable", { cause })
+        }
+      }
+      return blocks
+    })
   }
 
   async artifact(): Promise<never> {
@@ -769,6 +804,8 @@ export class AcpRuntime implements ServerRuntime {
         catalogChanged: () => this.#catalogChanged(),
         selfStarted: (session, asking) =>
           this.turns.selfStarted(this.#connection(agentId), session, asking),
+        noticed: (sessionId, notice) =>
+          this.turns.notice(agentId, sessionId, notice),
         logger: this.#options.logger,
         clock: this.#options.clock,
         budget: this.#budget,
@@ -891,7 +928,8 @@ export class AcpRuntime implements ServerRuntime {
     input: CreateAgentInput,
     signal: AbortSignal
   ): Promise<string> {
-    const { maker, files } = this.#options.creation!
+    const { files } = this.#options
+    const { maker } = this.#options.creation!
     const paths = input.files.map(({ path }) => path)
     const approval = await this.#connection(agentId).approve(
       sessionId,

@@ -19,6 +19,7 @@ import {
 import { Deadline, type Clock, type Logger } from "../../../lifecycle"
 import { createLink, type Link, type RetryBudget } from "../../core/link"
 import { ADAPTER_CALL_MS, LINK_WAIT_MS } from "../../core/limits"
+import type { SessionNotice } from "../../core/member"
 import type { AgentDirectory } from "./agents"
 import type { AgentDialer, AgentProcess } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
@@ -95,6 +96,9 @@ export class OpenSession {
   /** The conversation of each child Session its turns spawned. */
   readonly children = new Map<string, Transcript>()
 
+  /** Messages sent into the running turn that the agent has not taken yet. */
+  steers = 0
+
   constructor(readonly sessionId: string) {}
 
   /** The child Session's conversation, held from its first update. */
@@ -130,6 +134,8 @@ export type AgentConnectionOptions = Readonly<{
    * call of an MCP App's page.
    */
   selfStarted(session: OpenSession, asking?: boolean): void
+  /** Hears a notice about a Session, or about a child of it. */
+  noticed(sessionId: string, notice: SessionNotice): void
   logger: Logger
   clock: Clock
   budget: RetryBudget
@@ -362,9 +368,18 @@ export class AgentConnection {
       params: {
         sessionId,
         ...request,
+        // The gateway's own names, which clients word in the reader's language.
         options: [
-          { optionId: APPROVE, kind: "allow_once", name: "Approve" },
-          { optionId: "deny", kind: "reject_once", name: "Deny" },
+          {
+            optionId: APPROVE,
+            kind: "allow_once",
+            name: "Allow once",
+          },
+          {
+            optionId: "deny",
+            kind: "reject_once",
+            name: "Deny",
+          },
         ],
       },
       signal,
@@ -625,6 +640,18 @@ export class AgentConnection {
     const at = new Date().toISOString()
     const parent = this.#parents.get(sessionId)
     const collecting = this.#collecting.get(parent ?? sessionId)
+    if (update.sessionUpdate === "notice") {
+      if (!collecting)
+        this.#options.noticed(parent ?? sessionId, {
+          severity:
+            update.severity === "warning" || update.severity === "error"
+              ? update.severity
+              : "info",
+          title: update.title,
+          ...(update.description ? { description: update.description } : {}),
+        })
+      return
+    }
     // A Session's own replay also reports its settings and its state.
     const session =
       this.#open.get(parent ?? sessionId) ??
@@ -642,6 +669,10 @@ export class AgentConnection {
       return
     }
     if (!collecting) session.transcript.apply(update, at)
+    if (update.sessionUpdate === "user_message" && session.steers > 0) {
+      session.steers -= 1
+      session.transcript.corrected(update.messageId)
+    }
     // A rewind is newer than the pinned SDK's update kinds.
     if ((received.sessionUpdate as string) === "session_rewound")
       session.transcript.rewound(

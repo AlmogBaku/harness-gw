@@ -2,7 +2,7 @@ import type { RequestPermissionRequest } from "@agentclientprotocol/sdk/experime
 
 import {
   HGW_META_KEY,
-  HGW_PERMISSION_KIND_SESSION,
+  HGW_PERMISSION_NAMES,
   HgwPermissionMetaSchema,
 } from "../protocol/acp"
 
@@ -26,7 +26,7 @@ import type { AcpConnection, AcpPendingRequest } from "./types"
 export type AcpApprovalOption = {
   readonly id: string
   readonly kind: string
-  /** Only a kind the card cannot name keeps the provider's own wording. */
+  /** The provider's own wording; absent for a choice the card words itself. */
   readonly label?: string
 }
 
@@ -75,13 +75,11 @@ const STANDARD_KINDS: Readonly<Record<string, string>> = {
 const EMPTY: readonly AcpApproval[] = Object.freeze([])
 
 function optionsOf(request: RequestPermissionRequest): AcpApprovalOption[] {
-  return request.options.map(({ optionId, name, kind }) => {
-    const standard = STANDARD_KINDS[kind]
-    if (standard !== undefined) return { id: optionId, kind: standard }
-    return kind === HGW_PERMISSION_KIND_SESSION
-      ? { id: optionId, kind }
-      : { id: optionId, kind, label: name }
-  })
+  return request.options.map(({ optionId, name, kind }) => ({
+    id: optionId,
+    kind: STANDARD_KINDS[kind] ?? kind,
+    ...(name === HGW_PERMISSION_NAMES[kind] ? {} : { label: name }),
+  }))
 }
 
 function guardedToolCallId(request: RequestPermissionRequest) {

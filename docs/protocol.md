@@ -1393,9 +1393,18 @@ ACP delivers pending interactions as `session/request_permission` or
 The vendor permission kind `_allow_session` (`HGW_PERMISSION_KIND_SESSION`,
 ) represents Hermes' "allow for this session" scope.
 
+Every option the runtime named is offered under its own name, two of one kind
+included, and `optionId` tells them apart. The gateway's own choices carry the
+names in `HGW_PERMISSION_NAMES`, which the SDK client leaves for the browser to
+word in the reader's language; any other name reaches the card as the option's
+`label`.
+
 A permission names the call it guards in `subject.toolCall` when the adapter
 knows it: OpenCode from the native `source.callID`, Hermes from the one tool
-still running when the approval arrives. OpenClaw approvals name no call. The
+still running when the approval arrives, ACP from the request's own subject.
+OpenClaw approvals name no call. On the ACP runtime, `tool_call_update`s before
+the request give that call its whole `rawInput` and, as `diff` content, the
+change it would make, so the card shows what is approved. The
 SDK client (`acp-approvals.ts`) holds each request for the connection's
 lifetime. A request still pending when a client reconnects is sent again.
 
@@ -1404,7 +1413,8 @@ lifetime. A request still pending when a client reconnects is sent again.
 plus the `toolCallId` that asked it when the adapter knows the call. It never
 uses ACP's request scope, which names a JSON-RPC request outside any Session,
 so its id rides only in `_meta.hgw.requestId`. Each question carries
-`{ id?, header, prompt, options[], multiple?, custom? }`. A multi-select
+`{ id?, header, prompt, options[], multiple?, custom? }`, each option
+`{ label, value?, description? }`. A multi-select
 question must declare `items.enum` in the ACP property schema
 (`src/acp/translate/requests.ts`); a free-text answer
 remains valid because the response schema does not constrain values to the enum.

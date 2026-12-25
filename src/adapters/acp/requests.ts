@@ -1,3 +1,5 @@
+import type { ToolCallUpdate } from "@agentclientprotocol/sdk/experimental/v2/unstable"
+
 import {
   PendingRequestKind,
   ReplyStatus,
@@ -7,27 +9,26 @@ import {
 } from "../../core/events"
 import type { AgentAsk } from "./agent-connection"
 
-/** The gateway's approval choices, by the ACP option kinds that carry them. */
-const CHOICES: Readonly<Record<string, string>> = {
-  allow_once: "once",
-  allow_always: "always",
-  reject_once: "deny",
-  reject_always: "deny",
-}
-
 /** The suffix claude-agent-acp gives a question's free-text "Other" field. */
 const CUSTOM_SUFFIX = "_custom"
+
+type Choice = { const?: unknown; description?: string | null }
 
 type Property = {
   type?: string
   title?: string
   description?: string
   enum?: unknown[]
-  oneOf?: { const?: unknown }[]
-  items?: { enum?: unknown[]; anyOf?: { const?: unknown }[] }
+  oneOf?: Choice[]
+  items?: { enum?: unknown[]; anyOf?: Choice[] }
 }
 
-type Field = { key: string; custom?: string; question: PendingQuestion }
+type Field = {
+  key: string
+  type?: string
+  custom?: string
+  question: PendingQuestion
+}
 
 /** A question or approval as the coordinator asks it, and how to answer it. */
 export type MappedAsk = Readonly<{
@@ -44,13 +45,24 @@ function strings(values: readonly unknown[] | undefined) {
   )
 }
 
-function choicesOf(property: Property) {
-  return [
-    ...strings(property.enum),
-    ...strings(property.oneOf?.map((option) => option.const)),
-    ...strings(property.items?.enum),
-    ...strings(property.items?.anyOf?.map((option) => option.const)),
+function choicesOf({ type, enum: values, oneOf, items }: Property) {
+  const plain = type === "boolean" ? ["true", "false"] : values
+  const choices: Choice[] = [
+    ...[...(plain ?? []), ...(items?.enum ?? [])].map((value) => ({
+      const: value,
+    })),
+    ...(oneOf ?? []),
+    ...(items?.anyOf ?? []),
   ]
+  return choices.filter((choice) => strings([choice.const]).length > 0)
+}
+
+/** One answer in its field's own type; text no number reads as goes as typed. */
+function valueOf(type: string | undefined, answer: string) {
+  if (type === "boolean") return answer === "true"
+  if (type !== "number" && type !== "integer") return answer
+  const number = Number(answer)
+  return Number.isNaN(number) ? answer : number
 }
 
 /** One form's fields as questions, an "Other" field joined to its question. */
@@ -75,11 +87,17 @@ function fieldsOf(
       property.description || (keys.length <= 2 ? message : undefined)
     fields.push({
       key,
+      ...(property.type ? { type: property.type } : {}),
       ...(custom ? { custom } : {}),
       question: {
         ...(property.title ? { label: property.title } : {}),
         ...(text ? { text } : {}),
-        choices,
+        choices: strings(choices.map((choice) => choice.const)),
+        ...(choices.some((choice) => choice.description)
+          ? {
+              descriptions: choices.map((choice) => choice.description ?? ""),
+            }
+          : {}),
         multiple: property.type === "array",
         custom: custom !== undefined || choices.length === 0,
       },
@@ -102,9 +120,10 @@ function formContent(fields: readonly Field[], answers: unknown) {
     )
     if (field.question.multiple) {
       if (picked.length) content[field.key] = picked
-    } else if (picked[0] !== undefined) content[field.key] = picked[0]
+    } else if (picked[0] !== undefined)
+      content[field.key] = valueOf(field.type, picked[0])
     else if (typed[0] !== undefined && !field.custom)
-      content[field.key] = typed[0]
+      content[field.key] = valueOf(field.type, typed[0])
     if (field.custom && typed.length) content[field.custom] = typed.join(", ")
   })
   return content
@@ -117,6 +136,16 @@ export function dismissed({ kind }: AgentAsk): unknown {
     : { action: "cancel" }
 }
 
+/** The tool call an approval is about, as the agent describes it there. */
+export function askedCall(ask: AgentAsk): ToolCallUpdate | undefined {
+  if (ask.kind !== "permission") return undefined
+  const subject = ask.params.subject as
+    | { type: string; toolCall?: ToolCallUpdate }
+    | null
+    | undefined
+  return subject?.type === "tool_call" ? subject.toolCall : undefined
+}
+
 /** Maps one ask of the agent to the request the operator answers. */
 export function mapAsk(
   ask: AgentAsk,
@@ -125,18 +154,8 @@ export function mapAsk(
   const child = ask.childSessionId ? { childSessionId: ask.childSessionId } : {}
   if (ask.kind === "permission") {
     const { params } = ask
-    const options = new Map<string, string>()
-    for (const option of params.options) {
-      const choice = CHOICES[option.kind]
-      if (choice && !options.has(choice)) options.set(choice, option.optionId)
-    }
-    if (options.size === 0) return undefined
-    const subject = params.subject as
-      | { type?: string; toolCall?: { toolCallId?: string } }
-      | null
-      | undefined
-    const toolCallId =
-      subject?.type === "tool_call" ? subject.toolCall?.toolCallId : undefined
+    if (params.options.length === 0) return undefined
+    const toolCallId = askedCall(ask)?.toolCallId
     return {
       request: {
         requestId,
@@ -144,20 +163,20 @@ export function mapAsk(
         message: params.description || params.title,
         ...(toolCallId ? { toolCallId } : {}),
         ...child,
-        responseSchema: {
-          type: "string",
-          title: params.title,
-          enum: [...options.keys()],
-        },
+        responseSchema: { type: "string", title: params.title },
+        options: params.options.map(({ optionId, name, kind }) => ({
+          id: optionId,
+          name,
+          kind,
+        })),
       },
       answer(reply) {
-        const optionId =
-          reply.status === ReplyStatus.Resolved &&
-          typeof reply.payload === "string"
-            ? options.get(reply.payload)
+        const chosen =
+          reply.status === ReplyStatus.Resolved
+            ? params.options.find(({ optionId }) => optionId === reply.payload)
             : undefined
-        return optionId
-          ? { outcome: { outcome: "selected", optionId } }
+        return chosen
+          ? { outcome: { outcome: "selected", optionId: chosen.optionId } }
           : dismissed(ask)
       },
       dismissed: () => dismissed(ask),

@@ -12,8 +12,8 @@ import type {
   AgentSchedules,
   NewAgent,
   Schedule,
+  HomeFile,
   SessionMarks,
-  StartingFile,
 } from "./agents"
 import { MARKS_DELAY_MS } from "./marks"
 import type { SessionOpening } from "./schedules"
@@ -37,7 +37,7 @@ function creatingRuntime(agent: ReturnType<typeof fakeAgent>) {
   ]
   const listeners = new Set<() => void>()
   const made: NewAgent[] = []
-  const written: { host: string; files: readonly StartingFile[] }[] = []
+  const written: { host: string; files: readonly HomeFile[] }[] = []
   const stored = new Map<string, readonly Schedule[]>()
   const opened: { agentId: string; opening: SessionOpening }[] = []
   const directory: AgentDirectory = {
@@ -80,7 +80,8 @@ function creatingRuntime(agent: ReturnType<typeof fakeAgent>) {
   }
   const runtime = runtimeOn(agent, {
     directory,
-    creation: { maker, files },
+    files,
+    creation: { maker },
     schedules,
     open: async (agentId, opening) => {
       opened.push({ agentId, opening })
@@ -229,7 +230,7 @@ describe("ACP runtime", () => {
             {
               requestId: event.requests[0]!.requestId,
               status: "resolved",
-              payload: "once",
+              payload: "yes",
             },
           ],
         })
@@ -252,6 +253,44 @@ describe("ACP runtime", () => {
       })
       expect(await runtime.turns.discover(scope, "none")).toBeUndefined()
       expect(heard).toBe(2)
+      await agent.finish()
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it("steers the running turn with a prompt, queued while a tool call holds it up", async () => {
+    const agent = fakeAgent()
+    const runtime = runtimeOn(agent)
+    try {
+      const { session } = await runtime.createSession(FAKE_AGENT_ID)
+      const scope = scopeOf(session.id)
+      const { steer } = await runtime.turns.start(scope, {
+        turnId: "turn-1",
+        messageId: "user-1",
+        prompt: "Hello.",
+      })
+      expect(await steer!({ requestId: "s1", text: "Shorter." })).toBe(
+        "steered"
+      )
+      agent.busy()
+      expect(await steer!({ requestId: "s2", text: "In French." })).toBe(
+        "queued"
+      )
+      const prompts = async () =>
+        (await runtime.history(scope.agentId, session.id, 50, 0)).messages
+          .filter(({ role }) => role === "user")
+          .map(({ content, ...message }) => [
+            (content as { text: string }[])[0]!.text,
+            "correction" in message,
+          ])
+      const steered = [
+        ["Hello.", false],
+        ["Shorter.", true],
+      ]
+      expect(await prompts()).toEqual(steered)
+      agent.take()
+      await expect.poll(prompts).toEqual([...steered, ["In French.", true]])
       await agent.finish()
     } finally {
       await runtime.close()
@@ -462,7 +501,11 @@ describe("ACP runtime", () => {
       await runtime.turns.start(scope, {
         turnId: "turn-1",
         replies: [
-          { requestId: second.requestId, status: "resolved", payload: "once" },
+          {
+            requestId: second.requestId,
+            status: "resolved",
+            payload: "approve",
+          },
         ],
       })
       expect(answerOf(await approved)).toEqual({
