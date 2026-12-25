@@ -96,6 +96,9 @@ export class OpenSession {
   /** The conversation of each child Session its turns spawned. */
   readonly children = new Map<string, Transcript>()
 
+  /** Messages sent into the running turn that the agent has not taken yet. */
+  steers = 0
+
   constructor(readonly sessionId: string) {}
 
   /** The child Session's conversation, held from its first update. */
@@ -666,6 +669,10 @@ export class AgentConnection {
       return
     }
     if (!collecting) session.transcript.apply(update, at)
+    if (update.sessionUpdate === "user_message" && session.steers > 0) {
+      session.steers -= 1
+      session.transcript.corrected(update.messageId)
+    }
     // A rewind is newer than the pinned SDK's update kinds.
     if ((received.sessionUpdate as string) === "session_rewound")
       session.transcript.rewound(

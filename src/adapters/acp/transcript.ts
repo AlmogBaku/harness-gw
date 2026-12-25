@@ -216,6 +216,12 @@ export class Transcript {
       this.#rewinds.set(anchor.messageId, cursor.cursorId)
   }
 
+  /** Marks the user message as one the running turn took in. */
+  corrected(messageId: string) {
+    const message = this.#byId.get(messageId)
+    if (message) message.correction = true
+  }
+
   /** The cursor that rewinds to just before the user message `messageId`. */
   rewindCursor(messageId: string): string | undefined {
     return this.#byId.get(messageId)?.role === "user"

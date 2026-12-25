@@ -146,6 +146,8 @@ export function fakeAgent({
   const openOn = new Map<string, AgentConnection>()
   const connections = new Set<{ connection: AgentConnection; end(): void }>()
   let failing = false
+  let busy = false
+  let taken: (() => void) | undefined
   let refused: CallerError | undefined
   let down = false
   let calls = 0
@@ -374,6 +376,10 @@ export function fakeAgent({
         const connection = openOn.get(session.sessionId)
         if (!connection || connection !== self.connection)
           throw RequestError.invalidRequest({ reason: "session not open" })
+        await new Promise<void>((resolve) => {
+          if (busy) taken = resolve
+          else resolve()
+        })
         const messageId = id("user")
         await record(session.sessionId, {
           sessionUpdate: "user_message",
@@ -625,6 +631,14 @@ export function fakeAgent({
     deleteSession(sessionId: string) {
       sessions.delete(sessionId)
       openOn.delete(sessionId)
+    },
+    /** Holds the next prompts as a long tool call does, until `take`. */
+    busy() {
+      busy = true
+    },
+    take() {
+      busy = false
+      taken?.()
     },
     /** Resolves at the next `session/cancel` the agent receives. */
     cancelled: () => new Promise<void>((resolve) => cancels.push(resolve)),

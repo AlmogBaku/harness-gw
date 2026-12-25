@@ -16,6 +16,8 @@ import type { SessionNotice } from "../../core/member"
 import {
   ServerRequestStaleError,
   ServerTurnConflictError,
+  ServerTurnSteerUncertainError,
+  ServerTurnSteerUnavailableError,
   ServerTurnStopNotDispatchedError,
   ServerTurnUncertainError,
   type RecoveryRequest,
@@ -32,6 +34,9 @@ import { askedCall, dismissed, mapAsk, type MappedAsk } from "./requests"
 
 /** How long a Session stays open on its agent after its last turn ended. */
 export const SESSION_IDLE_MS = 15 * 60_000
+
+/** How long a steer waits for the agent to take it; Stop waits behind it. */
+const STEER_ANSWER_MS = 1_000
 
 /** ACP's rewind, newer than the pinned SDK's method list. */
 const REWIND = "session/rewind"
@@ -336,6 +341,7 @@ export class AcpTurns implements ServerTurnEngine {
       events: turn.queue,
       settled: turn.settled,
       stop: () => this.#stop(turn),
+      steer: ({ text }) => this.#steer(turn, text),
       stopChild: (childSessionId) =>
         connection.notify(methods.agent.session.cancel, {
           sessionId: childSessionId,
@@ -463,6 +469,40 @@ export class AcpTurns implements ServerTurnEngine {
     this.#present(turn)
     this.#endIfAnswered(turn)
     return this.#handle(turn)
+  }
+
+  /**
+   * A prompt sent while the turn runs joins it. The agent answers once it
+   * took the prompt in, which a long tool call holds up.
+   */
+  async #steer(turn: Turn, text: string): Promise<"steered" | "queued"> {
+    const { clock, logger } = this.#options
+    const { sessionId } = turn.session
+    let timer: unknown
+    const waited = new Promise<"queued">((resolve) => {
+      timer = clock.setTimeout(() => resolve("queued"), STEER_ANSWER_MS)
+    })
+    turn.session.steers += 1
+    const taken = turn.connection
+      .request(methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text }],
+      })
+      .then(
+        () => "steered" as const,
+        (err: unknown) => {
+          turn.session.steers -= 1
+          logger.warn({ err, sessionId }, "acp.turn.steer_failed")
+          throw err instanceof RequestError
+            ? new ServerTurnSteerUnavailableError()
+            : new ServerTurnSteerUncertainError()
+        }
+      )
+    try {
+      return await Promise.race([taken, waited])
+    } finally {
+      clock.clearTimeout(timer)
+    }
   }
 
   async #stop(turn: Turn): Promise<"stopping" | "idle"> {
