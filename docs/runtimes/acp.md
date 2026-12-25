@@ -240,11 +240,18 @@ again. The Session itself is stored, so nothing but the running turn is lost.
   stays stored.
 - A compaction shows in history. Its id after the Session is opened again
   differs from the id it had live.
-- A subagent's work shows as a child Session. Its history is held only while
-  its parent Session is open.
-- The gateway follows no work past its turn. A subagent or a process the agent
-  keeps running after the turn ends is not listed as the Session's background
-  work. Such work keeps the Session open on the agent.
+- A subagent's work shows as a child Session. Its conversation is read from the
+  agent with its parent's, open or closed, so it outlasts a gateway restart.
+- The Session's `background` list follows the agent's: a subagent once the agent
+  lists it, and a command from its call's return until it exits. Each reports
+  under the turn that started it, whichever turn runs, and keeps the Session
+  open on the agent, watched or not. Closing the Session stops each one: a
+  subagent through `session/cancel`, which a client may also send for it alone,
+  and a command through `terminal/cancel`. A lost connection ends them with the
+  agent program: a subagent as failed, a command with no exit code.
+- Work the agent lists as a tool call, such as a workflow, is not listed; it
+  still keeps the Session open. With `CLAUDE_AGENT_ACP_BACKGROUND=1`,
+  claude-agent-acp lists no commands, only subagents.
 
 ## Attachments
 

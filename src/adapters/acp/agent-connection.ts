@@ -3,6 +3,7 @@ import {
   McpOverAcpProvider,
   methods,
   type AvailableCommand,
+  type BackgroundWork,
   type ClientConnection,
   type CreateElicitationRequest,
   type CreateElicitationResponse,
@@ -25,7 +26,13 @@ import type { AgentDialer, AgentProcess } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
 import { dismissed } from "./requests"
 import { TOOL_SERVER_NAME } from "./tools"
-import { toolNameOf, Transcript, type KnownUpdate } from "./transcript"
+import {
+  backgroundOf,
+  toolNameOf,
+  Transcript,
+  workId,
+  type KnownUpdate,
+} from "./transcript"
 
 /**
  * How long a closed Session's last read answers its later history pages.
@@ -74,32 +81,17 @@ export type SessionListener = Readonly<{
   dropped(cause: unknown): void
 }>
 
-/** One Session open on the agent connection, as the replay left it. */
-export class OpenSession {
+/** One child or terminal still at work after the turn that started it ended. */
+export type OutlivedWork = Pick<SessionListener, "update" | "dropped"> &
+  Readonly<{
+    /** Reports how it stands now, whole. */
+    restate(): void
+  }>
+
+/** A Session's conversation, with that of each child its turns spawned. */
+class Conversation {
   readonly transcript = new Transcript()
-  configOptions: SessionConfigOption[] = []
-  commands: AvailableCommand[] = []
-  usage:
-    | {
-        used: number
-        size: number
-        cost?: { amount: number; currency: string }
-      }
-    | undefined
-  /** The Session's foreground state, as the agent last reported it. */
-  state = "idle"
-  /** Work the Session runs past its foreground turn, when the agent lists it. */
-  background = false
-  /** Until when, on the clock, a timer set inside may start a turn. */
-  timersUntil = 0
-  listener: SessionListener | undefined
-  /** The conversation of each child Session its turns spawned. */
   readonly children = new Map<string, Transcript>()
-
-  /** Messages sent into the running turn that the agent has not taken yet. */
-  steers = 0
-
-  constructor(readonly sessionId: string) {}
 
   /** The child Session's conversation, held from its first update. */
   child(childSessionId: string): Transcript {
@@ -112,12 +104,51 @@ export class OpenSession {
   }
 }
 
+/** One Session open on the agent connection, as the replay left it. */
+export class OpenSession extends Conversation {
+  configOptions: SessionConfigOption[] = []
+  commands: AvailableCommand[] = []
+  usage:
+    | {
+        used: number
+        size: number
+        cost?: { amount: number; currency: string }
+      }
+    | undefined
+  /** The Session's foreground state, as the agent last reported it. */
+  state = "idle"
+  /** The work no foreground turn waits on, as the agent last listed it. */
+  background: readonly BackgroundWork[] = []
+  /** What of that work outlived its turn, by its child or terminal id. */
+  readonly outlived = new Map<string, OutlivedWork>()
+  /** Until when, on the clock, a timer set inside may start a turn. */
+  timersUntil = 0
+  listener: SessionListener | undefined
+  /** Messages sent into the running turn that the agent has not taken yet. */
+  steers = 0
+
+  constructor(readonly sessionId: string) {
+    super()
+  }
+
+  /** Who hears `update`: the work it is about, or the turn running now. */
+  hears(update: SessionUpdate, childSessionId?: string) {
+    const about = update as { sessionId?: string; terminalId?: string }
+    const id = childSessionId ?? about.sessionId ?? about.terminalId
+    return (id && this.outlived.get(id)) || this.listener
+  }
+
+  /** The agent runs nothing of the Session any more. */
+  dropped(cause: unknown) {
+    this.listener?.dropped(cause)
+    for (const work of this.outlived.values()) work.dropped(cause)
+    this.outlived.clear()
+  }
+}
+
 /** Whether a Session in `state` is in a turn. */
 const works = (state: string) =>
   state === "running" || state === "requires_action"
-
-/** A stored Session read through `_session/read`, while no turn holds it. */
-type Read = { transcript: Transcript }
 
 export type AgentConnectionOptions = Readonly<{
   agentId: string
@@ -171,9 +202,9 @@ export class AgentConnection {
   readonly #options: AgentConnectionOptions
   readonly #open = new Map<string, OpenSession>()
   readonly #opening = new Map<string, Promise<OpenSession>>()
-  readonly #reading = new Map<string, Promise<Transcript>>()
+  readonly #reading = new Map<string, Promise<Conversation>>()
   /** Sessions whose updates a replay or a read is collecting now. */
-  readonly #collecting = new Map<string, OpenSession | Read>()
+  readonly #collecting = new Map<string, Conversation>()
   /** Each child Session's parent, as the parent's `subagent_update` named it. */
   readonly #parents = new Map<string, string>()
   #live: Live | undefined
@@ -347,7 +378,7 @@ export class AgentConnection {
   forget(sessionId: string) {
     const session = this.#open.get(sessionId)
     this.#open.delete(sessionId)
-    session?.listener?.dropped(new AcpRuntimeError("gone"))
+    session?.dropped(new AcpRuntimeError("gone"))
     this.#reading.delete(sessionId)
     this.#unserve(sessionId)
   }
@@ -413,14 +444,15 @@ export class AgentConnection {
   }
 
   /**
-   * The stored conversation of a Session no turn holds open, read whole
-   * through the agent's `_session/read`, which opens nothing. Readers share
+   * The stored conversation of a Session no turn holds open, read whole, its
+   * children's too, through the agent's `_session/read`, which opens nothing.
+   * Readers share
    * one read, kept for `READ_KEPT_MS`, and one that comes while the Session
    * opens reads what the open Session holds, so no two replays share a copy.
    */
-  read(sessionId: string, signal?: AbortSignal): Promise<Transcript> {
+  read(sessionId: string, signal?: AbortSignal): Promise<Conversation> {
     const opening = this.#opening.get(sessionId)
-    if (opening) return opening.then(({ transcript }) => transcript)
+    if (opening) return opening
     let reading = this.#reading.get(sessionId)
     if (!reading) {
       const read = this.#read(sessionId, signal)
@@ -436,7 +468,7 @@ export class AgentConnection {
   }
 
   async #read(sessionId: string, signal?: AbortSignal) {
-    const read: Read = { transcript: new Transcript() }
+    const read = new Conversation()
     this.#collecting.set(sessionId, read)
     try {
       await this.request(
@@ -444,7 +476,7 @@ export class AgentConnection {
         { sessionId, replayFrom: { type: "start" } },
         signal
       )
-      return read.transcript
+      return read
     } finally {
       if (this.#collecting.get(sessionId) === read)
         this.#collecting.delete(sessionId)
@@ -597,7 +629,7 @@ export class AgentConnection {
     const open = [...this.#open.values()]
     this.#open.clear()
     this.#parents.clear()
-    for (const session of open) session.listener?.dropped(cause)
+    for (const session of open) session.dropped(cause)
   }
 
   #app(mcp: McpOverAcpProvider) {
@@ -658,11 +690,14 @@ export class AgentConnection {
       (collecting instanceof OpenSession ? collecting : undefined)
     if (parent) {
       // A child's own conversation, held beside its parent's.
-      session?.child(sessionId).apply(update, at)
-      if (!collecting) session?.listener?.update(update, sessionId)
+      ;(session ?? collecting)?.child(sessionId).apply(update, at)
+      if (!collecting)
+        session?.hears(update, sessionId)?.update(update, sessionId)
       return
     }
     if (collecting) collecting.transcript.apply(update, at)
+    if (update.sessionUpdate === "subagent_update")
+      this.#parents.set((update as { sessionId: string }).sessionId, sessionId)
     if (!session) {
       if (!collecting && update.sessionUpdate === "session_info_update")
         this.#options.catalogChanged()
@@ -679,17 +714,13 @@ export class AgentConnection {
         (received as unknown as { cursorId: string }).cursorId
       )
     switch (update.sessionUpdate) {
-      case "subagent_update":
-        this.#parents.set(
-          (update as { sessionId: string }).sessionId,
-          sessionId
-        )
-        break
       case "state_update":
         session.state = update.state
-        session.background = Boolean(
-          (update as { background?: unknown[] | null }).background?.length
-        )
+        session.background = backgroundOf(update)
+        // The agent reports work over before it drops it from the list.
+        for (const id of session.outlived.keys())
+          if (!session.background.some((item) => workId(item) === id))
+            session.outlived.delete(id)
         if (!collecting && !session.listener && works(update.state))
           this.#options.selfStarted(session)
         break
@@ -726,7 +757,7 @@ export class AgentConnection {
         this.#options.catalogChanged()
         break
     }
-    if (!collecting) session.listener?.update(update)
+    if (!collecting) session.hears(update)?.update(update)
   }
 
   async #ask(
