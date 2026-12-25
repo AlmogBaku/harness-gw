@@ -234,6 +234,12 @@ again. The Session itself is stored, so nothing but the running turn is lost.
   Claude Code's own, when the agent advertises `systemPrompt` at
   `initialize`. claude-agent-acp advertises both. Two Sessions with one
   invitation's title answer unavailable.
+- An archive goes through `session/archive` and `session/unarchive`, and is
+  refused when the agent does not advertise `archive` at `initialize`.
+  Claude Code unarchives a Session at a prompt. The gateway keeps a Session it
+  archived listed as archived, as aos-ui's `/btw` needs, and archives it again
+  when it closes the Session. A gateway restart before that close leaves the
+  Session unarchived.
 - A fork goes through `session/fork`. The gateway then closes the fork, which
   stays stored.
 - A compaction shows in history. Its id after the Session is opened again
@@ -286,7 +292,7 @@ agent, a tool with a page shows as an ordinary tool call.
 
 - Prompts carry text only. Attachments, Artifacts, file reads, voice and
   steering are unavailable.
-- Session pins, archive and read state are unavailable.
+- Session pins and read state are unavailable.
 - A turn ends with its connection; see
   [The connection to an Agent](#the-connection-to-an-agent).
 - An Agent whose Sandbox is not `Ready` is still listed, and its Sessions

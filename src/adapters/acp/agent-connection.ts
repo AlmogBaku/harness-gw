@@ -166,6 +166,8 @@ export class AgentConnection {
   readonly #open = new Map<string, OpenSession>()
   readonly #opening = new Map<string, Promise<OpenSession>>()
   readonly #reading = new Map<string, Promise<Transcript>>()
+  /** Sessions archived here, which stay archived through a later turn. */
+  readonly #archived = new Set<string>()
   /** Sessions whose updates a replay or a read is collecting now. */
   readonly #collecting = new Map<string, OpenSession | Read>()
   /** Each child Session's parent, as the parent's `subagent_update` named it. */
@@ -329,11 +331,37 @@ export class AgentConnection {
     return forked
   }
 
-  /** Closes the Session on the agent and forgets its held copy. */
+  /** Whether the Session was archived here and not unarchived since. */
+  archived(sessionId: string) {
+    return this.#archived.has(sessionId)
+  }
+
+  /** Archives the Session, which closes it on the agent, or unarchives it. */
+  async archive(sessionId: string, archived: boolean) {
+    const { archive, unarchive } = methods.agent.session
+    const { capabilities } = await this.initialized()
+    if (!capabilities?.session?.archive)
+      throw new AcpRuntimeError("unsupported")
+    await this.request(archived ? archive : unarchive, { sessionId })
+    if (archived) {
+      this.#archived.add(sessionId)
+      this.forget(sessionId)
+    } else this.#archived.delete(sessionId)
+  }
+
+  /**
+   * Closes the Session on the agent and forgets its held copy. Claude Code
+   * unarchives a Session at a prompt, so an archived one is archived again.
+   */
   async close(sessionId: string, signal?: AbortSignal) {
     if (!this.#open.has(sessionId)) return
     this.#open.delete(sessionId)
-    await this.request(methods.agent.session.close, { sessionId }, signal)
+    const { archive, close } = methods.agent.session
+    await this.request(
+      this.#archived.has(sessionId) ? archive : close,
+      { sessionId },
+      signal
+    )
     this.#unserve(sessionId)
   }
 
