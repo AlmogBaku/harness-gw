@@ -261,6 +261,7 @@ A prompt takes images, PDFs and other files: at most 16, and 25 MiB together.
   nothing new, with `HGW_REWIND_CONFLICT`: the agent does not return every
   stored file, so the gateway cannot send them again.
 - A guest's attachments are not supported.
+- A message sent into a running turn carries text only.
 
 ## Session options
 
@@ -272,8 +273,9 @@ gateway reads them with `session/options`. A custom agent is a file in
 `.claude/agents/` in the Agent's home; a Session opened after the file is
 there offers it as the `agent` setting.
 
-Claude Code's approvals offer once, always and deny; the gateway's own approval
-of a new Agent offers once and deny. Claude Code's own permission mode, set
+Claude Code's approvals offer every choice it names, such as each mode a plan
+may continue in, and show the plan, the diff or the arguments they are about;
+the gateway's own approval of a new Agent offers once and deny. Claude Code's own permission mode, set
 in its settings in the Agent's home or picked as the mode setting, decides
 which tools ask. A question the agent asks with a form shows as a question; a
 question that asks the person to open a URL is cancelled.
@@ -302,8 +304,10 @@ agent, a tool with a page shows as an ordinary tool call.
 
 ## Capability limits
 
-- Artifacts the agent publishes, file reads, voice and steering are unavailable.
-  The only Artifacts are the images a prompt attached.
+- Artifacts the agent publishes, file reads and voice are unavailable. The only
+  Artifacts are the images a prompt attached.
+- A steer is a prompt sent while the turn runs. Claude reads it after the tool
+  call it is in, and the gateway reports `queued` when that takes over a second.
 - Session pins, archive and read state are unavailable.
 - A turn ends with its connection; see
   [The connection to an Agent](#the-connection-to-an-agent).

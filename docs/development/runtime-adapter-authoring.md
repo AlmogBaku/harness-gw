@@ -247,6 +247,12 @@ session" scope; the translation lives in
 ACP property schema (`requests.ts`) so the SDK accepts the elicitation,
 while the response schema does not constrain values to the enum.
 
+A runtime that names its own approval choices lists them in the request's
+`options`, and is answered with the chosen `id`; one that does not lists the
+gateway's choices in `responseSchema.enum`. Finish the guarded call's input
+before the request, with the `diffs` it would make, so the operator sees what
+they approve.
+
 Steps for the adapter:
 
 1. Validate the complete native interaction batch.

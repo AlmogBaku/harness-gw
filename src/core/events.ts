@@ -96,11 +96,20 @@ export const PendingQuestionSchema = z.strictObject({
   /** The question's own words. */
   text: z.string().min(1).optional(),
   choices: z.array(z.string().min(1)),
+  /** What each choice means, in the order of `choices`; empty for none. */
+  descriptions: z.array(z.string()).optional(),
   multiple: z.boolean(),
   /** An answer may be free text that is none of the choices. */
   custom: z.boolean(),
 })
 export type PendingQuestion = z.infer<typeof PendingQuestionSchema>
+
+/** One choice of a permission, as the runtime names it; `kind` is ACP's. */
+export const PendingOptionSchema = z.strictObject({
+  id: z.string().min(1),
+  name: z.string(),
+  kind: z.string(),
+})
 
 /** A question or approval the provider is waiting on; it ends a turn segment. */
 export const PendingRequestSchema = z.strictObject({
@@ -113,8 +122,13 @@ export const PendingRequestSchema = z.strictObject({
    * request is the child's, and its answer still settles this turn's wait.
    */
   childSessionId: z.string().min(1).optional(),
-  /** JSON Schema of a permission's answer: its `enum` of choices. */
+  /**
+   * JSON Schema of a permission's answer: its `title` names the operation,
+   * and its `enum` lists the gateway's own choices when `options` is absent.
+   */
   responseSchema: z.record(z.string(), z.unknown()).optional(),
+  /** A permission's choices in the runtime's own words; the reply is an `id`. */
+  options: z.array(PendingOptionSchema).min(1).optional(),
   /** An elicitation's questions, in the order its reply answers them. */
   questions: z.array(PendingQuestionSchema).min(1).optional(),
   expiresAt: z.string().optional(),
@@ -327,7 +341,11 @@ export const OwnTurnEventSchema = z.discriminatedUnion("kind", [
     toolCallId: z.string(),
     delta: z.string(),
   }),
-  turnEvent(TurnEventKind.ToolCallInputEnded, { toolCallId: z.string() }),
+  turnEvent(TurnEventKind.ToolCallInputEnded, {
+    toolCallId: z.string(),
+    /** The changes the call would make, known before it runs. */
+    diffs: z.array(ToolDiffSchema).optional(),
+  }),
   /** Streamed output a later `ToolCallFinished` replaces with the whole. */
   turnEvent(TurnEventKind.ToolCallOutputChunk, {
     toolCallId: z.string(),

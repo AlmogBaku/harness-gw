@@ -39,6 +39,7 @@ import {
   ServerSessionNotFoundError,
   type ServerAttachmentStage,
   type ServerRuntime,
+  type ServerRuntimeTranslation,
   type SessionPatch,
 } from "../../core/runtime"
 import { MAX_ARTIFACT_BYTES } from "../../core/artifact-path"
@@ -150,6 +151,8 @@ function slashCommandsOf(commands: readonly AvailableCommand[]) {
  */
 export class AcpRuntime implements ServerRuntime {
   readonly turns: AcpTurns
+  /** The agent stores a message its running turn took in as a user turn. */
+  readonly translation: ServerRuntimeTranslation = { steerAck: "in-history" }
   readonly mcpApps: AcpMcpApps
   /** The directory and each agent connection report their own outages. */
   readonly link: ServerLink = READY_LINK
@@ -318,10 +321,7 @@ export class AcpRuntime implements ServerRuntime {
         sessionDeletion: up,
         sessionTurn: up,
         sessionStop: up,
-        sessionSteer: {
-          status: "unavailable",
-          reason: "native-steering-unproven",
-        },
+        sessionSteer: up,
         sessionReadState: {
           status: "unavailable",
           reason: "native-session-read-state-unavailable",
@@ -590,8 +590,11 @@ export class AcpRuntime implements ServerRuntime {
       },
       interactions: {
         steering: {
-          status: "unavailable",
-          reason: "native-steering-unproven",
+          status: "available",
+          scope: "active-turn",
+          semantics: "visible-user-message",
+          input: "text",
+          fallback: "provider-queue",
         },
         // A message the agent reported no rewind for refuses its Edit.
         rewind: { status: "available", scope: "user-turn" },
@@ -773,6 +776,8 @@ export class AcpRuntime implements ServerRuntime {
         catalogChanged: () => this.#catalogChanged(),
         selfStarted: (session, asking) =>
           this.turns.selfStarted(this.#connection(agentId), session, asking),
+        noticed: (sessionId, notice) =>
+          this.turns.notice(agentId, sessionId, notice),
         logger: this.#options.logger,
         clock: this.#options.clock,
         budget: this.#budget,
