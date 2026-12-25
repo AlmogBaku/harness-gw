@@ -18,6 +18,7 @@ import {
   ServerTurnStopNotDispatchedError,
   ServerTurnUncertainError,
   type RecoveryRequest,
+  type ServerAttachmentStage,
   type ServerTurnEngine,
   type ServerTurnHandle,
   type ServerTurnListener,
@@ -25,6 +26,7 @@ import {
 } from "../../core/runtime"
 import { storageReceipt } from "../../core/storage-receipt"
 import type { AgentAsk, AgentConnection, OpenSession } from "./agent-connection"
+import { AcpAttachmentStage } from "./attachments"
 import { AcpRuntimeError } from "./failures"
 import { LiveTurn } from "./live"
 import { dismissed, mapAsk, type MappedAsk } from "./requests"
@@ -136,13 +138,17 @@ export class AcpTurns implements ServerTurnEngine {
   async start(
     scope: SessionScope,
     input: TurnInput,
-    _attachments?: unknown,
+    stage?: ServerAttachmentStage,
     signal?: AbortSignal
   ): Promise<ServerTurnHandle> {
     const key = turnKey(scope)
     if (isRepliesTurn(input))
       return this.#answer(key, input.turnId, input.replies)
     if (this.#turns.has(key)) throw new ServerTurnConflictError()
+    if (stage && !(stage instanceof AcpAttachmentStage))
+      throw new Error("The attachment stage is not the acp runtime's")
+    // Its files are written first, so one that fails leaves the Session as is.
+    const attached = (await stage?.blocks(signal)) ?? []
     const connection = this.#options.connection(scope.agentId)
     const session = await connection.open(scope.providerSessionId, signal)
     // The agent may run work of its own in the Session, as after a schedule.
@@ -156,13 +162,16 @@ export class AcpTurns implements ServerTurnEngine {
 
     if (input.rewindSourceId !== undefined) {
       const cursorId = session.transcript.rewindCursor(input.rewindSourceId)
-      if (!cursorId) {
+      // The agent replays no stored PDF, so no attachment is sent again.
+      const drops = !stage && session.transcript.attached(input.rewindSourceId)
+      if (!cursorId || drops) {
         const receipt = storageReceipt()
         const failed: TurnEvent = {
           kind: TurnEventKind.TurnFailed,
           code: "HGW_REWIND_CONFLICT",
-          message:
-            "This message cannot be edited or retried: the Session no longer holds it, or the agent offers no point to rewind to before it.",
+          message: drops
+            ? "This message cannot be edited or retried: its attachments cannot be sent again. Send a new message with them."
+            : "This message cannot be edited or retried: the Session no longer holds it, or the agent offers no point to rewind to before it.",
         }
         this.#end(turn, failed)
         receipt.end(failed, { unstored: true })
@@ -176,13 +185,17 @@ export class AcpTurns implements ServerTurnEngine {
       }
     }
 
+    // A prompt of attachments alone has no text, and Claude takes no empty one.
+    const text = input.prompt.trim()
+      ? [{ type: "text", text: input.prompt }]
+      : []
     const receipt = storageReceipt()
     turn.prompted = true
     let answer: { messageId: string }
     try {
       answer = await connection.request<{ messageId: string }>(
         methods.agent.session.prompt,
-        { sessionId, prompt: [{ type: "text", text: input.prompt }] },
+        { sessionId, prompt: [...text, ...attached] },
         signal
       )
     } catch (error) {

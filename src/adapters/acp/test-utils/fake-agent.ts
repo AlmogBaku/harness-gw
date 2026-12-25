@@ -12,6 +12,8 @@ import {
   methods,
   RequestError,
   type AgentConnection,
+  type ContentBlock,
+  type PromptCapabilities,
   type SessionUpdate,
 } from "@agentclientprotocol/sdk/experimental/v2/unstable"
 
@@ -126,12 +128,41 @@ export function isFakeNative(error: unknown) {
   return error instanceof Error && error.message === NATIVE
 }
 
+/**
+ * A prompt's blocks as claude-agent-acp replays them: Claude Code stores a
+ * resource as its URI, with a text's content after the prompt, and the replay
+ * leaves a PDF out.
+ */
+function replayed(prompt: readonly ContentBlock[]): ContentBlock[] {
+  const context: ContentBlock[] = []
+  const blocks = prompt.map((block): ContentBlock => {
+    if (block.type === "resource_link") {
+      const { uri } = block as { uri: string }
+      return { type: "text", text: `[@${uri.split("/").pop()}](${uri})` }
+    }
+    if (block.type !== "resource") return block
+    const { uri, text } = (
+      block as { resource: { uri: string; text?: string } }
+    ).resource
+    if (text !== undefined)
+      context.push({
+        type: "text",
+        text: `\n<context ref="${uri}">\n${text}\n</context>`,
+      })
+    return { type: "text", text: uri }
+  })
+  return [...blocks, ...context]
+}
+
 /** `sessionRead: false` is an agent that cannot read a stored Session. */
 export function fakeAgent({
   sessionRead = true,
   callOnNew,
   mcpServers,
+  prompt = { image: {}, embeddedContext: {} },
 }: {
+  /** The prompt content the agent advertises. */
+  prompt?: PromptCapabilities
   sessionRead?: boolean
   /** A tool the agent calls while `session/new` runs, before it answers. */
   callOnNew?: Readonly<{ name: string; args: unknown }>
@@ -154,6 +185,7 @@ export function fakeAgent({
   let reads = 0
   let closes = 0
   let running: Running | undefined
+  const prompts: ContentBlock[][] = []
   const cancels: (() => void)[] = []
   const early: unknown[] = []
 
@@ -259,6 +291,7 @@ export function fakeAgent({
               options: {},
               systemPrompt: {},
               mcp: { acp: {} },
+              prompt,
             },
             ...(mcpServers && { _meta: { mcpApps: { version: 1 } } }),
           },
@@ -375,9 +408,14 @@ export function fakeAgent({
         if (!connection || connection !== self.connection)
           throw RequestError.invalidRequest({ reason: "session not open" })
         const messageId = id("user")
-        await record(session.sessionId, {
-          sessionUpdate: "user_message",
-          messageId,
+        const message = { sessionUpdate: "user_message", messageId }
+        prompts.push(params.prompt)
+        session.updates.push({
+          ...message,
+          content: replayed(params.prompt),
+        } as never)
+        await send(connection, session.sessionId, {
+          ...message,
           content: params.prompt,
         })
         await record(session.sessionId, {
@@ -583,6 +621,8 @@ export function fakeAgent({
     },
     sessions,
     calls: () => calls,
+    /** Each prompt the agent took, in order. */
+    prompts: () => prompts,
     rewinds: () => rewinds,
     /**
      * Calls a tool of the gateway's tool server the Session declared, as the
@@ -734,6 +774,7 @@ export function runtimeOn(
     directory: agent.directory,
     dialer: agent.dialer,
     folder: FAKE_FOLDER,
+    files: { write: async () => {} },
     logger: captureLogs().logger,
     clock: defaultClock,
     ...options,

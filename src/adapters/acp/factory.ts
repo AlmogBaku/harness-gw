@@ -1,5 +1,6 @@
 import { defaultClock } from "../../../lifecycle"
 import type { RuntimeConfig, RuntimeLimits } from "../../config"
+import { withHistoryImageArtifacts } from "../../core/history-image-artifacts"
 import type { RuntimeInstance } from "../../core/runtime"
 import { withMcpApps } from "../../mcp-apps/annotate"
 import { readSecretFile } from "../../secrets"
@@ -48,6 +49,7 @@ export async function createAcpRuntime(
       command: config.command,
       cwd: config.folder,
     }),
+    files: createSandboxdFiles({ port: config.sandboxd.filesPort, token }),
     folder: config.folder,
     logger,
     clock: defaultClock,
@@ -59,10 +61,6 @@ export async function createAcpRuntime(
             maker: createKubernetesMaker({
               namespace: config.namespace,
               template: config.template,
-            }),
-            files: createSandboxdFiles({
-              port: config.sandboxd.filesPort,
-              token,
             }),
           },
         }
@@ -77,7 +75,7 @@ export async function createAcpRuntime(
   const instance = coordinatedRuntime(
     config.id,
     {
-      runtime: withMcpApps(runtime),
+      runtime: withMcpApps(withHistoryImageArtifacts(runtime)),
       close: () => {
         runner.close()
         return runtime.close()

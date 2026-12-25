@@ -12,7 +12,7 @@ import type {
   AgentSchedules,
   NewAgent,
   Schedule,
-  StartingFile,
+  HomeFile,
 } from "./agents"
 import type { SessionOpening } from "./schedules"
 import { SESSION_IDLE_MS } from "./turns"
@@ -35,7 +35,7 @@ function creatingRuntime(agent: ReturnType<typeof fakeAgent>) {
   ]
   const listeners = new Set<() => void>()
   const made: NewAgent[] = []
-  const written: { host: string; files: readonly StartingFile[] }[] = []
+  const written: { host: string; files: readonly HomeFile[] }[] = []
   const stored = new Map<string, readonly Schedule[]>()
   const opened: { agentId: string; opening: SessionOpening }[] = []
   const directory: AgentDirectory = {
@@ -78,7 +78,8 @@ function creatingRuntime(agent: ReturnType<typeof fakeAgent>) {
   }
   const runtime = runtimeOn(agent, {
     directory,
-    creation: { maker, files },
+    files,
+    creation: { maker },
     schedules,
     open: async (agentId, opening) => {
       opened.push({ agentId, opening })
