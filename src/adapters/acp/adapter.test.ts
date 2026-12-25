@@ -444,6 +444,37 @@ describe("ACP runtime", () => {
     }
   })
 
+  it("answers a child's conversation from storage after its Session closed", async () => {
+    const agent = fakeAgent()
+    const sessionId = agent.session()
+    const live = runtimeOn(agent)
+    const scope = scopeOf(sessionId)
+    await live.turns.start(scope, {
+      turnId: "t1",
+      messageId: "m1",
+      prompt: "Delegate it",
+    })
+    await agent.spawnChild("child-1")
+    await agent.finish()
+    await live.close()
+
+    // Another gateway, which never held the Session open.
+    const runtime = runtimeOn(agent)
+    try {
+      const page = await runtime.childHistory(
+        FAKE_AGENT_ID,
+        sessionId,
+        "child-1"
+      )
+      expect(page.messages).toMatchObject([
+        { content: [{ type: "text", text: "Child at work." }] },
+      ])
+      expect(agent.reads()).toBe(1)
+    } finally {
+      await runtime.close()
+    }
+  })
+
   it("answers a closed Session's later history pages from its last read until it expires", async () => {
     const agent = fakeAgent()
     const sessionId = agent.session()

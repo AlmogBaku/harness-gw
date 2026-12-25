@@ -74,9 +74,24 @@ export type SessionListener = Readonly<{
   dropped(cause: unknown): void
 }>
 
-/** One Session open on the agent connection, as the replay left it. */
-export class OpenSession {
+/** A Session's conversation, with that of each child its turns spawned. */
+class Conversation {
   readonly transcript = new Transcript()
+  readonly children = new Map<string, Transcript>()
+
+  /** The child Session's conversation, held from its first update. */
+  child(childSessionId: string): Transcript {
+    let transcript = this.children.get(childSessionId)
+    if (!transcript) {
+      transcript = new Transcript()
+      this.children.set(childSessionId, transcript)
+    }
+    return transcript
+  }
+}
+
+/** One Session open on the agent connection, as the replay left it. */
+export class OpenSession extends Conversation {
   configOptions: SessionConfigOption[] = []
   commands: AvailableCommand[] = []
   usage:
@@ -93,31 +108,17 @@ export class OpenSession {
   /** Until when, on the clock, a timer set inside may start a turn. */
   timersUntil = 0
   listener: SessionListener | undefined
-  /** The conversation of each child Session its turns spawned. */
-  readonly children = new Map<string, Transcript>()
-
   /** Messages sent into the running turn that the agent has not taken yet. */
   steers = 0
 
-  constructor(readonly sessionId: string) {}
-
-  /** The child Session's conversation, held from its first update. */
-  child(childSessionId: string): Transcript {
-    let transcript = this.children.get(childSessionId)
-    if (!transcript) {
-      transcript = new Transcript()
-      this.children.set(childSessionId, transcript)
-    }
-    return transcript
+  constructor(readonly sessionId: string) {
+    super()
   }
 }
 
 /** Whether a Session in `state` is in a turn. */
 const works = (state: string) =>
   state === "running" || state === "requires_action"
-
-/** A stored Session read through `_session/read`, while no turn holds it. */
-type Read = { transcript: Transcript }
 
 export type AgentConnectionOptions = Readonly<{
   agentId: string
@@ -171,9 +172,9 @@ export class AgentConnection {
   readonly #options: AgentConnectionOptions
   readonly #open = new Map<string, OpenSession>()
   readonly #opening = new Map<string, Promise<OpenSession>>()
-  readonly #reading = new Map<string, Promise<Transcript>>()
+  readonly #reading = new Map<string, Promise<Conversation>>()
   /** Sessions whose updates a replay or a read is collecting now. */
-  readonly #collecting = new Map<string, OpenSession | Read>()
+  readonly #collecting = new Map<string, Conversation>()
   /** Each child Session's parent, as the parent's `subagent_update` named it. */
   readonly #parents = new Map<string, string>()
   #live: Live | undefined
@@ -413,14 +414,15 @@ export class AgentConnection {
   }
 
   /**
-   * The stored conversation of a Session no turn holds open, read whole
-   * through the agent's `_session/read`, which opens nothing. Readers share
+   * The stored conversation of a Session no turn holds open, read whole, its
+   * children's too, through the agent's `_session/read`, which opens nothing.
+   * Readers share
    * one read, kept for `READ_KEPT_MS`, and one that comes while the Session
    * opens reads what the open Session holds, so no two replays share a copy.
    */
-  read(sessionId: string, signal?: AbortSignal): Promise<Transcript> {
+  read(sessionId: string, signal?: AbortSignal): Promise<Conversation> {
     const opening = this.#opening.get(sessionId)
-    if (opening) return opening.then(({ transcript }) => transcript)
+    if (opening) return opening
     let reading = this.#reading.get(sessionId)
     if (!reading) {
       const read = this.#read(sessionId, signal)
@@ -436,7 +438,7 @@ export class AgentConnection {
   }
 
   async #read(sessionId: string, signal?: AbortSignal) {
-    const read: Read = { transcript: new Transcript() }
+    const read = new Conversation()
     this.#collecting.set(sessionId, read)
     try {
       await this.request(
@@ -444,7 +446,7 @@ export class AgentConnection {
         { sessionId, replayFrom: { type: "start" } },
         signal
       )
-      return read.transcript
+      return read
     } finally {
       if (this.#collecting.get(sessionId) === read)
         this.#collecting.delete(sessionId)
@@ -658,11 +660,13 @@ export class AgentConnection {
       (collecting instanceof OpenSession ? collecting : undefined)
     if (parent) {
       // A child's own conversation, held beside its parent's.
-      session?.child(sessionId).apply(update, at)
+      ;(session ?? collecting)?.child(sessionId).apply(update, at)
       if (!collecting) session?.listener?.update(update, sessionId)
       return
     }
     if (collecting) collecting.transcript.apply(update, at)
+    if (update.sessionUpdate === "subagent_update")
+      this.#parents.set((update as { sessionId: string }).sessionId, sessionId)
     if (!session) {
       if (!collecting && update.sessionUpdate === "session_info_update")
         this.#options.catalogChanged()
@@ -679,12 +683,6 @@ export class AgentConnection {
         (received as unknown as { cursorId: string }).cursorId
       )
     switch (update.sessionUpdate) {
-      case "subagent_update":
-        this.#parents.set(
-          (update as { sessionId: string }).sessionId,
-          sessionId
-        )
-        break
       case "state_update":
         session.state = update.state
         session.background = Boolean(

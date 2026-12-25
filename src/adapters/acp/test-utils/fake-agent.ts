@@ -40,6 +40,8 @@ type StoredSession = {
   tools?: readonly string[]
   updatedAt: string
   updates: SessionUpdate[]
+  /** The updates of each child Session its turns spawned. */
+  childUpdates: { childId: string; update: Record<string, unknown> }[]
   model: string
   effort: string
   mode: string
@@ -200,6 +202,7 @@ export function fakeAgent({
       sessionId: id(prefix),
       updatedAt: now(),
       updates: [],
+      childUpdates: [],
       model: "default",
       effort: "low",
       mode: "default",
@@ -270,6 +273,8 @@ export function fakeAgent({
     for (const update of session.updates)
       if (!(update as { _meta?: { mcpApp?: unknown } })._meta?.mcpApp)
         await send(connection, session.sessionId, update)
+    for (const { childId, update } of session.childUpdates)
+      await send(connection, childId, update)
   }
 
   function running_() {
@@ -707,7 +712,9 @@ export function fakeAgent({
     },
     /** Sends an update of another Session, as a child the turn spawned. */
     async childUpdate(childId: string, update: Record<string, unknown>) {
-      await send(running_().connection, childId, update)
+      const { sessionId, connection } = running_()
+      stored(sessionId).childUpdates.push({ childId, update })
+      await send(connection, childId, update)
     },
     /** Spawns a child Session in the running turn, which says one thing. */
     async spawnChild(childId: string) {

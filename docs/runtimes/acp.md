@@ -240,8 +240,8 @@ again. The Session itself is stored, so nothing but the running turn is lost.
   stays stored.
 - A compaction shows in history. Its id after the Session is opened again
   differs from the id it had live.
-- A subagent's work shows as a child Session. Its history is held only while
-  its parent Session is open.
+- A subagent's work shows as a child Session. Its conversation is read from the
+  agent with its parent's, open or closed, so it outlasts a gateway restart.
 - The gateway follows no work past its turn. A subagent or a process the agent
   keeps running after the turn ends is not listed as the Session's background
   work. Such work keeps the Session open on the agent.
