@@ -236,6 +236,12 @@ again. The Session itself is stored, so nothing but the running turn is lost.
   Claude Code's own, when the agent advertises `systemPrompt` at
   `initialize`. claude-agent-acp advertises both. Two Sessions with one
   invitation's title answer unavailable.
+- An archive goes through `session/archive` and `session/unarchive`, and is
+  refused when the agent does not advertise `archive` at `initialize`.
+  Claude Code unarchives a Session at a prompt. The gateway keeps a Session it
+  archived listed as archived, as aos-ui's `/btw` needs, and archives it again
+  when it closes the Session. A gateway restart before that close leaves the
+  Session unarchived.
 - A fork goes through `session/fork`. The gateway then closes the fork, which
   stays stored.
 - A compaction shows in history. Its id after the Session is opened again
@@ -310,7 +316,6 @@ agent, a tool with a page shows as an ordinary tool call.
   Artifacts are the images a prompt attached.
 - A steer is a prompt sent while the turn runs. Claude reads it after the tool
   call it is in, and the gateway reports `queued` when that takes over a second.
-- Session archive is unavailable.
 - Session pins and read state are the gateway's own, shared by everyone who
   uses the Agent. Claude Code's own apps neither show nor change them. A turn's
   end marks its Session unread and viewing it marks it read. The gateway stores

@@ -39,6 +39,7 @@ type StoredSession = {
   /** The tools that server listed when the Session was set up. */
   tools?: readonly string[]
   updatedAt: string
+  archived?: boolean
   updates: SessionUpdate[]
   model: string
   effort: string
@@ -287,6 +288,7 @@ export function fakeAgent({
           info: { name: "fake-agent", version: "1.0.0" },
           capabilities: {
             session: {
+              archive: {},
               delete: {},
               fork: {},
               title: {},
@@ -325,17 +327,21 @@ export function fakeAgent({
           availableCommands: COMMANDS,
         } as never
       })
-      .onRequest(methods.agent.session.list, () => {
+      .onRequest(methods.agent.session.list, ({ params }) => {
         check()
         return {
           // A Session is stored, and listed, from its first message on.
           sessions: [...sessions.values()]
             .filter((session) => session.updates.length > 0)
+            .filter(
+              ({ archived }) => params.archived === "include" || !archived
+            )
             .map((session) => ({
               sessionId: session.sessionId,
               cwd: FAKE_FOLDER,
               ...(session.title ? { title: session.title } : {}),
               updatedAt: session.updatedAt,
+              archived: session.archived === true,
             })),
         }
       })
@@ -360,6 +366,17 @@ export function fakeAgent({
         check()
         openOn.delete(params.sessionId)
         closes += 1
+        return {}
+      })
+      .onRequest(methods.agent.session.archive, ({ params }) => {
+        check()
+        stored(params.sessionId).archived = true
+        openOn.delete(params.sessionId)
+        return {}
+      })
+      .onRequest(methods.agent.session.unarchive, ({ params }) => {
+        check()
+        stored(params.sessionId).archived = false
         return {}
       })
       .onRequest(methods.agent.session.delete, ({ params }) => {
@@ -409,6 +426,8 @@ export function fakeAgent({
         const connection = openOn.get(session.sessionId)
         if (!connection || connection !== self.connection)
           throw RequestError.invalidRequest({ reason: "session not open" })
+        // As Claude Code does.
+        session.archived = false
         await new Promise<void>((resolve) => {
           if (busy) taken = resolve
           else resolve()
@@ -649,6 +668,7 @@ export function fakeAgent({
     /** How many `_session/read` calls the agent answered. */
     reads: () => reads,
     closes: () => closes,
+    archived: (sessionId: string) => stored(sessionId).archived === true,
     /** The title and system prompt a stored Session holds. */
     stored: (sessionId: string) => {
       const { title, systemPrompt } = stored(sessionId)
