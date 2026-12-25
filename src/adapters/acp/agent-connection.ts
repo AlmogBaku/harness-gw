@@ -17,7 +17,6 @@ import {
 } from "@agentclientprotocol/sdk/experimental/v2/unstable"
 
 import { Deadline, type Clock, type Logger } from "../../../lifecycle"
-import { HGW_PERMISSION_NAMES } from "../../../protocol/acp"
 import { createLink, type Link, type RetryBudget } from "../../core/link"
 import { ADAPTER_CALL_MS, LINK_WAIT_MS } from "../../core/limits"
 import type { SessionNotice } from "../../core/member"
@@ -366,16 +365,17 @@ export class AgentConnection {
       params: {
         sessionId,
         ...request,
+        // The gateway's own names, which clients word in the reader's language.
         options: [
           {
             optionId: APPROVE,
             kind: "allow_once",
-            name: HGW_PERMISSION_NAMES.allow_once!,
+            name: "Allow once",
           },
           {
             optionId: "deny",
             kind: "reject_once",
-            name: HGW_PERMISSION_NAMES.reject_once!,
+            name: "Deny",
           },
         ],
       },
