@@ -423,6 +423,36 @@ describe("translateTurnEvent tool calls", () => {
     expect(owners).toEqual(["m1", "m1", "m2", "m1"])
   })
 
+  it("shows the change a call would make as its content before it runs", () => {
+    const changes = [{ operation: "modify" as const, path: "/app.ts" }]
+    const { outbound } = translate([
+      ...lifecycle.slice(0, -1),
+      {
+        kind: TurnEventKind.TerminalOutput,
+        terminalId: "t1",
+        toolCallId: "c1",
+        command: "patch",
+      },
+      {
+        kind: TurnEventKind.ToolCallInputEnded,
+        toolCallId: "c1",
+        diffs: [{ changes, patch: "the patch" }],
+      },
+    ])
+
+    expect(updatesOf(outbound).at(-1)).toMatchObject({
+      rawInput: { p: "a" },
+      content: [
+        {
+          type: "diff",
+          changes,
+          patch: { format: "git_patch", text: "the patch" },
+        },
+        { type: "terminal", terminalId: "t1" },
+      ],
+    })
+  })
+
   it("keeps unparseable streamed arguments as text", () => {
     const { outbound } = translate([
       {

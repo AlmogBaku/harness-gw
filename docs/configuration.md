@@ -115,7 +115,7 @@ gateway runs in the same cluster. See [docs/runtimes/acp.md](runtimes/acp.md).
 | `command`            | string array | `["claude-agent-acp"]` | The ACP agent program sandboxd starts in a sandbox, with its arguments. 1–64 items.                               |
 | `template`           | string       | —                      | The SandboxTemplate in `namespace` that the create-Agent tool copies. Without it, Sessions get no `create_agent`. |
 | `sandboxd.port`      | integer      | `9090`                 | The port of sandboxd's process service in every sandbox. 1–65535.                                                 |
-| `sandboxd.filesPort` | integer      | `8080`                 | The port of sandboxd's file service, which writes a made Agent's starting files. 1–65535.                         |
+| `sandboxd.filesPort` | integer      | `8080`                 | The port of sandboxd's file service, which writes starting files and attachments. 1–65535.                        |
 | `sandboxd.tokenFile` | path         | —                      | Absolute path to a file containing the bearer token every sandboxd accepts. It is read again on every connection. |
 
 ### Limits

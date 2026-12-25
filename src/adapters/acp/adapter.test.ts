@@ -12,8 +12,10 @@ import type {
   AgentSchedules,
   NewAgent,
   Schedule,
-  StartingFile,
+  HomeFile,
+  SessionMarks,
 } from "./agents"
+import { MARKS_DELAY_MS } from "./marks"
 import type { SessionOpening } from "./schedules"
 import { SESSION_IDLE_MS } from "./turns"
 import {
@@ -35,7 +37,7 @@ function creatingRuntime(agent: ReturnType<typeof fakeAgent>) {
   ]
   const listeners = new Set<() => void>()
   const made: NewAgent[] = []
-  const written: { host: string; files: readonly StartingFile[] }[] = []
+  const written: { host: string; files: readonly HomeFile[] }[] = []
   const stored = new Map<string, readonly Schedule[]>()
   const opened: { agentId: string; opening: SessionOpening }[] = []
   const directory: AgentDirectory = {
@@ -78,7 +80,8 @@ function creatingRuntime(agent: ReturnType<typeof fakeAgent>) {
   }
   const runtime = runtimeOn(agent, {
     directory,
-    creation: { maker, files },
+    files,
+    creation: { maker },
     schedules,
     open: async (agentId, opening) => {
       opened.push({ agentId, opening })
@@ -227,7 +230,7 @@ describe("ACP runtime", () => {
             {
               requestId: event.requests[0]!.requestId,
               status: "resolved",
-              payload: "once",
+              payload: "yes",
             },
           ],
         })
@@ -250,6 +253,44 @@ describe("ACP runtime", () => {
       })
       expect(await runtime.turns.discover(scope, "none")).toBeUndefined()
       expect(heard).toBe(2)
+      await agent.finish()
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it("steers the running turn with a prompt, queued while a tool call holds it up", async () => {
+    const agent = fakeAgent()
+    const runtime = runtimeOn(agent)
+    try {
+      const { session } = await runtime.createSession(FAKE_AGENT_ID)
+      const scope = scopeOf(session.id)
+      const { steer } = await runtime.turns.start(scope, {
+        turnId: "turn-1",
+        messageId: "user-1",
+        prompt: "Hello.",
+      })
+      expect(await steer!({ requestId: "s1", text: "Shorter." })).toBe(
+        "steered"
+      )
+      agent.busy()
+      expect(await steer!({ requestId: "s2", text: "In French." })).toBe(
+        "queued"
+      )
+      const prompts = async () =>
+        (await runtime.history(scope.agentId, session.id, 50, 0)).messages
+          .filter(({ role }) => role === "user")
+          .map(({ content, ...message }) => [
+            (content as { text: string }[])[0]!.text,
+            "correction" in message,
+          ])
+      const steered = [
+        ["Hello.", false],
+        ["Shorter.", true],
+      ]
+      expect(await prompts()).toEqual(steered)
+      agent.take()
+      await expect.poll(prompts).toEqual([...steered, ["In French.", true]])
       await agent.finish()
     } finally {
       await runtime.close()
@@ -333,6 +374,82 @@ describe("ACP runtime", () => {
 
       await runtime.updateSession(FAKE_AGENT_ID, sessionId, { archived: false })
       expect(await listed()).toBe(false)
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it("keeps pins and read state on the Agent, across a gateway restart", async () => {
+    const agent = fakeAgent()
+    const sessionId = agent.session()
+    const writes: SessionMarks[] = []
+    const later: (() => void)[] = []
+    let failing = false
+    const open = () =>
+      runtimeOn(agent, {
+        directory: {
+          ...agent.directory,
+          list: async () =>
+            (await agent.directory.list()).map((entry) => ({
+              ...entry,
+              marks: writes.at(-1),
+            })),
+        },
+        marks: {
+          async write(_, marks) {
+            if (failing) throw new Error("down")
+            writes.push(marks)
+          },
+        },
+        clock: {
+          ...defaultClock,
+          setTimeout: (callback, ms) =>
+            ms === MARKS_DELAY_MS
+              ? later.push(callback)
+              : defaultClock.setTimeout(callback, ms),
+        },
+      })
+    const patch = (patch: { pinned: boolean } | { unread: boolean }) =>
+      runtime.updateSession(FAKE_AGENT_ID, sessionId, patch)
+    const listed = async () =>
+      (await runtime.listSessions(FAKE_AGENT_ID, 10, 0)).sessions[0]
+    const turn = async () => {
+      const handle = await runtime.turns.start(scopeOf(sessionId), {
+        turnId: "turn-1",
+        messageId: "user-1",
+        prompt: "Go.",
+      })
+      await agent.finish()
+      await handle.settled
+    }
+    let runtime = open()
+    try {
+      expect(await listed()).toMatchObject({ pinned: false, unread: false })
+
+      // A turn that is read before the delay passes writes nothing.
+      await turn()
+      expect(await listed()).toMatchObject({ unread: true })
+      await patch({ unread: false })
+      for (const save of later.splice(0)) save()
+      expect(await listed()).toMatchObject({ unread: false })
+      expect(writes).toEqual([])
+
+      failing = true
+      await expect(patch({ pinned: true })).rejects.toThrow("unavailable")
+      expect(await listed()).toMatchObject({ pinned: false })
+      failing = false
+      await patch({ pinned: true })
+      expect(writes).toEqual([{ pinned: [sessionId], unread: [] }])
+
+      // Closing stores what still waits.
+      await turn()
+      await runtime.close()
+      runtime = open()
+      expect(await listed()).toMatchObject({ pinned: true, unread: true })
+
+      await runtime.deleteSession(FAKE_AGENT_ID, sessionId)
+      await runtime.close()
+      expect(writes.at(-1)).toEqual({ pinned: [], unread: [] })
     } finally {
       await runtime.close()
     }
@@ -427,7 +544,11 @@ describe("ACP runtime", () => {
       await runtime.turns.start(scope, {
         turnId: "turn-1",
         replies: [
-          { requestId: second.requestId, status: "resolved", payload: "once" },
+          {
+            requestId: second.requestId,
+            status: "resolved",
+            payload: "approve",
+          },
         ],
       })
       expect(answerOf(await approved)).toEqual({

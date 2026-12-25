@@ -48,6 +48,11 @@ type ProcessClient = grpc.Client & {
 
 /** The proto's own field names, as `process_id`, on both sides of the wire. */
 const LOAD_OPTIONS = { keepCase: true }
+/**
+ * The most stdin one call carries: sandboxd's gRPC server refuses a message
+ * past 4 MiB, and one ACP message holds a prompt's images and PDFs whole.
+ */
+const STDIN_CHUNK_BYTES = 1024 * 1024
 /** How long `close()` waits for sandboxd to take the signal. */
 const SIGNAL_TIMEOUT_MS = 5_000
 
@@ -142,14 +147,14 @@ export function createSandboxdDialer(
     }
 
     const output = new WritableStream<Uint8Array>({
-      write: (chunk) =>
-        unary((done) =>
-          client.WriteStdin(
-            { process_id: processId, input: chunk },
-            metadata,
-            done
+      async write(chunk) {
+        for (let at = 0; at < chunk.length; at += STDIN_CHUNK_BYTES) {
+          const input = chunk.subarray(at, at + STDIN_CHUNK_BYTES)
+          await unary((done) =>
+            client.WriteStdin({ process_id: processId, input }, metadata, done)
           )
-        ),
+        }
+      },
     })
 
     let closing: Promise<void> | undefined

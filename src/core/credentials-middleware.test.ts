@@ -152,18 +152,24 @@ describe("credentials middleware: tool data, for every runtime and both listener
       ...open,
       locations: [{ path: "/srv/app/a.ts" }, { path: leaked }],
     })
+    const diffs = [
+      {
+        changes: [{ operation: DiffOperation.Modify, path: "/srv/app/a.ts" }],
+        patch: `--- a/a.ts\n+${assigned("const token")}`,
+      },
+      { changes: [{ operation: DiffOperation.Add, path: leaked }] },
+    ]
+    const proposed = shownTurn({
+      kind: TurnEventKind.ToolCallInputEnded,
+      toolCallId: "c1",
+      diffs,
+    })
     const finished = shownTurn({
       kind: TurnEventKind.ToolCallFinished,
       toolCallId: "c1",
       output: "ok",
       failed: false,
-      diffs: [
-        {
-          changes: [{ operation: DiffOperation.Modify, path: "/srv/app/a.ts" }],
-          patch: `--- a/a.ts\n+${assigned("const token")}`,
-        },
-        { changes: [{ operation: DiffOperation.Add, path: leaked }] },
-      ],
+      diffs,
     })
     const terminal = shownTurn({
       kind: TurnEventKind.TerminalOutput,
@@ -182,7 +188,10 @@ describe("credentials middleware: tool data, for every runtime and both listener
         },
       ],
     })
-    expect(JSON.stringify([started, finished, terminal])).not.toContain(SECRET)
+    expect(proposed).toMatchObject({ diffs: [{ changes: diffs[0]!.changes }] })
+    expect(
+      JSON.stringify([started, proposed, finished, terminal])
+    ).not.toContain(SECRET)
   })
 
   // A child Session's report and its own events reach a member as the

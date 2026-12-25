@@ -13,7 +13,7 @@ aos-ui ──ACP v2──► harness-gw ──sandboxd (gRPC): start, stdin, std
                        │                                                 └► claude-agent-acp
                        │                                                    └► Claude Code
                        ├──Kubernetes API: list, watch and create Sandboxes
-                       └──sandboxd (REST): write a new Agent's starting files
+                       └──sandboxd (REST): write starting files and attachments
 ```
 
 The gateway stores nothing of its own. Sessions, their history and Claude
@@ -102,6 +102,8 @@ What the reference deployment holds:
   annotation.
 - The Agent's schedules are the `harness-gw.dev/schedules` annotation, which
   the schedule tools write.
+- The Agent's pinned and unread Sessions are the
+  `harness-gw.dev/session-marks` annotation, which only the gateway writes.
 - To add an Agent, apply another Sandbox like the one in `agents.yaml`. The
   gateway watches the namespace, and the Agent appears without a restart.
 - Agents are read-only in the catalog: a rename, icon, order or archive is
@@ -250,6 +252,25 @@ again. The Session itself is stored, so nothing but the running turn is lost.
   keeps running after the turn ends is not listed as the Session's background
   work. Such work keeps the Session open on the agent.
 
+## Attachments
+
+A prompt takes images, PDFs and other files: at most 16, and 25 MiB together.
+
+- An image (PNG, JPEG, GIF or WebP), a PDF, and a text file of up to 100 KiB go
+  inside the prompt, up to 20 MiB of them.
+- Any other file is written to `.harness-gw/attachments/` in the Agent's home,
+  and the prompt links to it for Claude to open. So is one of a kind the agent
+  does not advertise in its prompt capabilities at `initialize`. This needs
+  `runtime.folder` to be sandboxd's `--root-dir`, as in the reference image.
+  The gateway never deletes these files.
+- History shows an image as an Artifact and any other attachment by its name.
+  Claude Code stores no name for an image, so history calls it `image.png`.
+- A message with attachments refuses its Retry, and an Edit that attaches
+  nothing new, with `HGW_REWIND_CONFLICT`: the agent does not return every
+  stored file, so the gateway cannot send them again.
+- A guest's attachments are not supported.
+- A message sent into a running turn carries text only.
+
 ## Session options
 
 The agent's config options are the Session's settings. The `model` option is
@@ -260,8 +281,9 @@ gateway reads them with `session/options`. A custom agent is a file in
 `.claude/agents/` in the Agent's home; a Session opened after the file is
 there offers it as the `agent` setting.
 
-Claude Code's approvals offer once, always and deny; the gateway's own approval
-of a new Agent offers once and deny. Claude Code's own permission mode, set
+Claude Code's approvals offer every choice it names, such as each mode a plan
+may continue in, and show the plan, the diff or the arguments they are about;
+the gateway's own approval of a new Agent offers once and deny. Claude Code's own permission mode, set
 in its settings in the Agent's home or picked as the mode setting, decides
 which tools ask. A question the agent asks with a form shows as a question; a
 question that asks the person to open a URL is cancelled.
@@ -290,9 +312,14 @@ agent, a tool with a page shows as an ordinary tool call.
 
 ## Capability limits
 
-- Prompts carry text only. Attachments, Artifacts, file reads, voice and
-  steering are unavailable.
-- Session pins and read state are unavailable.
+- Artifacts the agent publishes, file reads and voice are unavailable. The only
+  Artifacts are the images a prompt attached.
+- A steer is a prompt sent while the turn runs. Claude reads it after the tool
+  call it is in, and the gateway reports `queued` when that takes over a second.
+- Session pins and read state are the gateway's own, shared by everyone who
+  uses the Agent. Claude Code's own apps neither show nor change them. A turn's
+  end marks its Session unread and viewing it marks it read. The gateway stores
+  a change of read state five seconds later, so a crash can lose the last ones.
 - A turn ends with its connection; see
   [The connection to an Agent](#the-connection-to-an-agent).
 - An Agent whose Sandbox is not `Ready` is still listed, and its Sessions

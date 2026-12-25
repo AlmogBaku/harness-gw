@@ -17,6 +17,19 @@ export type AgentEntry = Readonly<{
   creatorSessionId?: string
   /** The times the gateway opens a Session on the Agent. */
   schedules?: readonly Schedule[]
+  /** The marks last stored on the Agent, when it has any. */
+  marks?: SessionMarks
+}>
+
+/** The Agent's Sessions the operator pinned and has not read, by id. */
+export type SessionMarks = Readonly<{
+  pinned: readonly string[]
+  unread: readonly string[]
+}>
+
+/** Keeps each Agent's marks where its directory reads them. */
+export type AgentMarks = Readonly<{
+  write(agentId: string, marks: SessionMarks): Promise<void>
 }>
 
 /** A time, by a cron expression, at which the gateway opens a Session. */
@@ -59,15 +72,18 @@ export type AgentMaker = Readonly<{
   create(agent: NewAgent): Promise<string>
 }>
 
-/** One starting file of a new Agent, at a path inside its home. */
-export type StartingFile = Readonly<{ path: string; content: string }>
+/** One file for an Agent, at a path inside its home. */
+export type HomeFile = Readonly<{
+  path: string
+  content: string | Uint8Array<ArrayBuffer>
+}>
 
-/** Writes starting files into an Agent's sandbox. */
+/** Writes files into an Agent's sandbox. */
 export type AgentFiles = Readonly<{
   /** Writes each file new, and fails on a path that exists already. */
   write(
     host: string,
-    files: readonly StartingFile[],
+    files: readonly HomeFile[],
     signal?: AbortSignal
   ): Promise<void>
 }>

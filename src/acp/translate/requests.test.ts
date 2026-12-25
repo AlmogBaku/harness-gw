@@ -74,6 +74,7 @@ const questions: PendingRequest = {
     {
       text: "Which environment?",
       choices: ["staging", "production"],
+      descriptions: ["Synthetic data", ""],
       multiple: false,
       custom: true,
     },
@@ -99,6 +100,17 @@ describe("pendingRequestToOutbound approvals", () => {
       { optionId: "always", name: "Allow always", kind: "allow_always" },
       { optionId: "deny", name: "Deny", kind: "reject_once" },
     ])
+  })
+
+  it("offers a runtime's named options whole, two of one kind included", () => {
+    const options = [
+      { id: "auto", name: "Yes, and use auto mode", kind: "allow_always" },
+      { id: "bypass", name: "Yes, and bypass", kind: "allow_always" },
+      { id: "no", name: "No, keep planning", kind: "reject_once" },
+    ]
+    expect(permissionOf({ ...approval, options }).request.options).toEqual(
+      options.map(({ id, ...option }) => ({ optionId: id, ...option }))
+    )
   })
 
   it("names the pending tool call as the permission subject", () => {
@@ -238,7 +250,10 @@ describe("pendingRequestToOutbound questions", () => {
       questions: [
         {
           prompt: "Which environment?",
-          options: [{ label: "staging" }, { label: "production" }],
+          options: [
+            { label: "staging", description: "Synthetic data" },
+            { label: "production" },
+          ],
           multiple: false,
           custom: true,
         },
