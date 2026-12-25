@@ -792,6 +792,7 @@ export function runtimeOn(
     logger: captureLogs().logger,
     clock: defaultClock,
     ...options,
+    marks: options.marks ?? { write: async () => {} },
   })
 }
 

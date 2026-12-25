@@ -17,6 +17,19 @@ export type AgentEntry = Readonly<{
   creatorSessionId?: string
   /** The times the gateway opens a Session on the Agent. */
   schedules?: readonly Schedule[]
+  /** The marks last stored on the Agent, when it has any. */
+  marks?: SessionMarks
+}>
+
+/** The Agent's Sessions the operator pinned and has not read, by id. */
+export type SessionMarks = Readonly<{
+  pinned: readonly string[]
+  unread: readonly string[]
+}>
+
+/** Keeps each Agent's marks where its directory reads them. */
+export type AgentMarks = Readonly<{
+  write(agentId: string, marks: SessionMarks): Promise<void>
 }>
 
 /** A time, by a cron expression, at which the gateway opens a Session. */

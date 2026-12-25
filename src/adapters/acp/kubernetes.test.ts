@@ -5,11 +5,13 @@ import {
   AGENT_LABEL,
   createKubernetesDirectory,
   createKubernetesMaker,
+  createKubernetesMarks,
   createKubernetesSchedules,
   CREATOR_SESSION_ANNOTATION,
   DESCRIPTION_ANNOTATION,
   NAME_ANNOTATION,
   ROLE_ANNOTATION,
+  MARKS_ANNOTATION,
   SCHEDULES_ANNOTATION,
 } from "./kubernetes"
 import {
@@ -288,5 +290,29 @@ describe("createKubernetesSchedules", () => {
     await expect.poll(schedulesListed).toEqual([undefined])
     const { metadata } = kubernetes.change("agent-one", () => {})
     expect(metadata.annotations).not.toHaveProperty(SCHEDULES_ANNOTATION)
+  })
+})
+
+describe("createKubernetesMarks", () => {
+  it("keeps an Agent's marks in an annotation, beside its others", async () => {
+    kubernetes.add(
+      sandbox("agent-one", { annotations: { [NAME_ANNOTATION]: "One" } })
+    )
+    const store = createKubernetesMarks({
+      namespace: NAMESPACE,
+      kubeConfig: kubernetes.kubeConfig,
+    })
+    const listed = open()
+    const marksListed = async () =>
+      (await listed.list()).map(({ name, marks }) => ({ name, marks }))
+    const marks = { pinned: ["session-1"], unread: ["session-2"] }
+
+    await store.write("agent-one", marks)
+    await expect.poll(marksListed).toEqual([{ name: "One", marks }])
+
+    await store.write("agent-one", { pinned: [], unread: [] })
+    await expect.poll(marksListed).toEqual([{ name: "One", marks: undefined }])
+    const { metadata } = kubernetes.change("agent-one", () => {})
+    expect(metadata.annotations).not.toHaveProperty(MARKS_ANNOTATION)
   })
 })

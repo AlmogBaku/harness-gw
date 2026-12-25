@@ -13,7 +13,9 @@ import type {
   NewAgent,
   Schedule,
   HomeFile,
+  SessionMarks,
 } from "./agents"
+import { MARKS_DELAY_MS } from "./marks"
 import type { SessionOpening } from "./schedules"
 import { SESSION_IDLE_MS } from "./turns"
 import {
@@ -329,6 +331,82 @@ describe("ACP runtime", () => {
       expect(idle).toHaveLength(1)
       await run(agent.session(), "Read")
       await expect.poll(() => agent.closes()).toBe(1)
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it("keeps pins and read state on the Agent, across a gateway restart", async () => {
+    const agent = fakeAgent()
+    const sessionId = agent.session()
+    const writes: SessionMarks[] = []
+    const later: (() => void)[] = []
+    let failing = false
+    const open = () =>
+      runtimeOn(agent, {
+        directory: {
+          ...agent.directory,
+          list: async () =>
+            (await agent.directory.list()).map((entry) => ({
+              ...entry,
+              marks: writes.at(-1),
+            })),
+        },
+        marks: {
+          async write(_, marks) {
+            if (failing) throw new Error("down")
+            writes.push(marks)
+          },
+        },
+        clock: {
+          ...defaultClock,
+          setTimeout: (callback, ms) =>
+            ms === MARKS_DELAY_MS
+              ? later.push(callback)
+              : defaultClock.setTimeout(callback, ms),
+        },
+      })
+    const patch = (patch: { pinned: boolean } | { unread: boolean }) =>
+      runtime.updateSession(FAKE_AGENT_ID, sessionId, patch)
+    const listed = async () =>
+      (await runtime.listSessions(FAKE_AGENT_ID, 10, 0)).sessions[0]
+    const turn = async () => {
+      const handle = await runtime.turns.start(scopeOf(sessionId), {
+        turnId: "turn-1",
+        messageId: "user-1",
+        prompt: "Go.",
+      })
+      await agent.finish()
+      await handle.settled
+    }
+    let runtime = open()
+    try {
+      expect(await listed()).toMatchObject({ pinned: false, unread: false })
+
+      // A turn that is read before the delay passes writes nothing.
+      await turn()
+      expect(await listed()).toMatchObject({ unread: true })
+      await patch({ unread: false })
+      for (const save of later.splice(0)) save()
+      expect(await listed()).toMatchObject({ unread: false })
+      expect(writes).toEqual([])
+
+      failing = true
+      await expect(patch({ pinned: true })).rejects.toThrow("unavailable")
+      expect(await listed()).toMatchObject({ pinned: false })
+      failing = false
+      await patch({ pinned: true })
+      expect(writes).toEqual([{ pinned: [sessionId], unread: [] }])
+
+      // Closing stores what still waits.
+      await turn()
+      await runtime.close()
+      runtime = open()
+      expect(await listed()).toMatchObject({ pinned: true, unread: true })
+
+      await runtime.deleteSession(FAKE_AGENT_ID, sessionId)
+      await runtime.close()
+      expect(writes.at(-1)).toEqual({ pinned: [], unread: [] })
     } finally {
       await runtime.close()
     }
