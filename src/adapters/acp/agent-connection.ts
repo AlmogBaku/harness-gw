@@ -17,8 +17,10 @@ import {
 } from "@agentclientprotocol/sdk/experimental/v2/unstable"
 
 import { Deadline, type Clock, type Logger } from "../../../lifecycle"
+import { HGW_PERMISSION_NAMES } from "../../../protocol/acp"
 import { createLink, type Link, type RetryBudget } from "../../core/link"
 import { ADAPTER_CALL_MS, LINK_WAIT_MS } from "../../core/limits"
+import type { SessionNotice } from "../../core/member"
 import type { AgentDirectory } from "./agents"
 import type { AgentDialer, AgentProcess } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
@@ -130,6 +132,8 @@ export type AgentConnectionOptions = Readonly<{
    * call of an MCP App's page.
    */
   selfStarted(session: OpenSession, asking?: boolean): void
+  /** Hears a notice about a Session, or about a child of it. */
+  noticed(sessionId: string, notice: SessionNotice): void
   logger: Logger
   clock: Clock
   budget: RetryBudget
@@ -363,8 +367,16 @@ export class AgentConnection {
         sessionId,
         ...request,
         options: [
-          { optionId: APPROVE, kind: "allow_once", name: "Approve" },
-          { optionId: "deny", kind: "reject_once", name: "Deny" },
+          {
+            optionId: APPROVE,
+            kind: "allow_once",
+            name: HGW_PERMISSION_NAMES.allow_once!,
+          },
+          {
+            optionId: "deny",
+            kind: "reject_once",
+            name: HGW_PERMISSION_NAMES.reject_once!,
+          },
         ],
       },
       signal,
@@ -625,6 +637,18 @@ export class AgentConnection {
     const at = new Date().toISOString()
     const parent = this.#parents.get(sessionId)
     const collecting = this.#collecting.get(parent ?? sessionId)
+    if (update.sessionUpdate === "notice") {
+      if (!collecting)
+        this.#options.noticed(parent ?? sessionId, {
+          severity:
+            update.severity === "warning" || update.severity === "error"
+              ? update.severity
+              : "info",
+          title: update.title,
+          ...(update.description ? { description: update.description } : {}),
+        })
+      return
+    }
     // A Session's own replay also reports its settings and its state.
     const session =
       this.#open.get(parent ?? sessionId) ??

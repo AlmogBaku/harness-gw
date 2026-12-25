@@ -12,6 +12,7 @@ import {
   type TurnEvent,
   type TurnInput,
 } from "../../core/events"
+import type { SessionNotice } from "../../core/member"
 import {
   ServerRequestStaleError,
   ServerTurnConflictError,
@@ -27,7 +28,7 @@ import { storageReceipt } from "../../core/storage-receipt"
 import type { AgentAsk, AgentConnection, OpenSession } from "./agent-connection"
 import { AcpRuntimeError } from "./failures"
 import { LiveTurn } from "./live"
-import { dismissed, mapAsk, type MappedAsk } from "./requests"
+import { askedCall, dismissed, mapAsk, type MappedAsk } from "./requests"
 
 /** How long a Session stays open on its agent after its last turn ended. */
 export const SESSION_IDLE_MS = 15 * 60_000
@@ -269,6 +270,12 @@ export class AcpTurns implements ServerTurnEngine {
     }
   }
 
+  /** Shows a notice of the agent's to whoever has the Session open. */
+  notice(agentId: string, providerSessionId: string, notice: SessionNotice) {
+    const watchers = this.#watchers.get(turnKey({ agentId, providerSessionId }))
+    for (const watcher of [...(watchers ?? [])]) watcher.onNotice?.(notice)
+  }
+
   /** Ends every turn and every idle close; the runtime's close calls it. */
   dispose() {
     for (const turn of [...this.#turns.values()])
@@ -386,6 +393,10 @@ export class AcpTurns implements ServerTurnEngine {
       this.#endIfAnswered(turn)
       return Promise.resolve(dismissed(ask))
     }
+    const call = askedCall(ask)
+    if (call)
+      for (const event of turn.live.asked(call, ask.childSessionId))
+        turn.queue.push(event)
     return new Promise((resolve) => {
       turn.asks.set(requestId, { ask, mapped, resolve })
       ask.signal.addEventListener(

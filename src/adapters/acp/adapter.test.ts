@@ -227,7 +227,7 @@ describe("ACP runtime", () => {
             {
               requestId: event.requests[0]!.requestId,
               status: "resolved",
-              payload: "once",
+              payload: "yes",
             },
           ],
         })
@@ -384,7 +384,11 @@ describe("ACP runtime", () => {
       await runtime.turns.start(scope, {
         turnId: "turn-1",
         replies: [
-          { requestId: second.requestId, status: "resolved", payload: "once" },
+          {
+            requestId: second.requestId,
+            status: "resolved",
+            payload: "approve",
+          },
         ],
       })
       expect(answerOf(await approved)).toEqual({

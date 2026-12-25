@@ -1,6 +1,7 @@
 import type {
   ContentBlock,
   SessionUpdate,
+  ToolCallUpdate,
 } from "@agentclientprotocol/sdk/experimental/v2/unstable"
 
 import {
@@ -10,7 +11,9 @@ import {
   type OwnTurnEvent,
   type TerminalTurnEvent,
   type TokenUsage,
+  type ToolDiff,
   type TurnEvent,
+  type TurnEventOf,
 } from "../../core/events"
 import { projectTodos, TODO_STATUS_ALIASES } from "../todos"
 import { modelSelectOf } from "./options"
@@ -35,12 +38,24 @@ const STOP_REASONS: Readonly<Record<string, StopReason>> = {
   cancelled: StopReason.Cancelled,
 }
 
+/** What the updates of one call said so far: each names only what changed. */
+type Call = {
+  args?: string
+  /** The arguments its readers were last sent. */
+  sent?: string
+  diffs?: ToolDiff[]
+  locations?: ReturnType<typeof locationsOf>
+  finished?: TurnEventOf<typeof TurnEventKind.ToolCallFinished>
+}
+
 /** What one live turn has seen so far, for the events still to come. */
 export class LiveTurn {
   /** Tool calls already started, by id. */
-  readonly #calls = new Set<string>()
+  readonly #calls = new Map<string, Call>()
   /** Terminal steps that arrived before the call that runs them. */
   readonly #early = new Map<string, TerminalTurnEvent[]>()
+  /** Each terminal's bytes read as one text, across its chunks. */
+  readonly #decoders = new Map<string, TextDecoder>()
   /** Child Sessions already announced. */
   readonly #children = new Set<string>()
   #cost: Cost | undefined
@@ -98,14 +113,19 @@ export class LiveTurn {
           status: childStatus(update as StateUpdate),
         },
       ]
-    return [
-      ...announce,
-      ...this.#events(update).map((event): TurnEvent => ({
-        kind: TurnEventKind.ChildSessionEvent,
-        childSessionId,
-        event: event as OwnTurnEvent,
-      })),
-    ]
+    return [...announce, ...ofChild(childSessionId, this.#events(update))]
+  }
+
+  /**
+   * An approval's tool call, applied as an update of it before the approval
+   * shows, with its arguments and changes complete.
+   */
+  asked(call: ToolCallUpdate, childSessionId?: string): TurnEvent[] {
+    const events = this.#tool(
+      { ...call, sessionUpdate: "tool_call_update" },
+      true
+    )
+    return childSessionId ? ofChild(childSessionId, events) : events
   }
 
   #state(update: StateUpdate): { events: TurnEvent[]; ended?: TurnEvent } {
@@ -158,6 +178,13 @@ export class LiveTurn {
         return this.#tool(update)
       case "terminal_update":
         return this.#terminal(update)
+      case "terminal_output_chunk":
+        return this.#terminalStep({
+          kind: TurnEventKind.TerminalOutput,
+          terminalId: update.terminalId,
+          toolCallId: update.terminalId,
+          data: this.#decoded(update.terminalId, update.data),
+        })
       case "plan_update": {
         const plan = update.plan as { type?: string; entries?: unknown }
         const todos =
@@ -206,11 +233,13 @@ export class LiveTurn {
     }
   }
 
-  #tool(update: ToolUpdate): TurnEvent[] {
+  #tool(update: ToolUpdate, asking = false): TurnEvent[] {
     const events: TurnEvent[] = []
+    const { toolCallId } = update
     const name = toolNameOf(update)
-    if (!this.#calls.has(update.toolCallId)) {
-      this.#calls.add(update.toolCallId)
+    const call = this.#calls.get(toolCallId) ?? {}
+    if (!this.#calls.has(toolCallId)) {
+      this.#calls.set(toolCallId, call)
       events.push({
         kind: TurnEventKind.ToolCallStarted,
         toolCallId: update.toolCallId,
@@ -230,35 +259,45 @@ export class LiveTurn {
       events.push(...(this.#early.get(update.toolCallId) ?? []))
       this.#early.delete(update.toolCallId)
     }
-    if (update.status === "completed" || update.status === "failed") {
-      const args =
-        typeof update.rawInput === "object" && update.rawInput !== null
-          ? JSON.stringify(update.rawInput)
-          : undefined
-      if (args)
-        events.push(
-          {
-            kind: TurnEventKind.ToolCallInputChunk,
-            toolCallId: update.toolCallId,
-            delta: args,
-          },
-          {
-            kind: TurnEventKind.ToolCallInputEnded,
-            toolCallId: update.toolCallId,
-          }
-        )
-      const diffs = toolDiffsOf(update)
-      events.push({
+    if (typeof update.rawInput === "object" && update.rawInput !== null)
+      call.args = JSON.stringify(update.rawInput)
+    const diffs = toolDiffsOf(update)
+    if (diffs.length) call.diffs = diffs
+    if (update.locations?.length) call.locations = locationsOf(update)
+    const settled = update.status === "completed" || update.status === "failed"
+    // Arguments stream in as they are written, so they are complete, and
+    // sent, only once the agent asks about the call or ends it.
+    if (call.args && (asking || (settled && call.args !== call.sent))) {
+      call.sent = call.args
+      events.push(
+        {
+          kind: TurnEventKind.ToolCallInputChunk,
+          toolCallId,
+          delta: call.args,
+        },
+        {
+          kind: TurnEventKind.ToolCallInputEnded,
+          toolCallId,
+          ...(call.diffs ? { diffs: call.diffs } : {}),
+        }
+      )
+    }
+    if (settled)
+      call.finished = {
         kind: TurnEventKind.ToolCallFinished,
-        toolCallId: update.toolCallId,
+        toolCallId,
         output: toolOutputOf(update) ?? "",
         failed: update.status === "failed",
-        ...(diffs.length ? { diffs } : {}),
-        ...(update.locations?.length ? { locations: locationsOf(update) } : {}),
         completedAt: new Date().toISOString(),
         ...(name ? { name } : {}),
+      }
+    // A hook may report the final change after the call ended.
+    if (call.finished && (settled || diffs.length || update.locations?.length))
+      events.push({
+        ...call.finished,
+        ...(call.diffs ? { diffs: call.diffs } : {}),
+        ...(call.locations ? { locations: call.locations } : {}),
       })
-    }
     return events
   }
 
@@ -270,18 +309,19 @@ export class LiveTurn {
       output?: { data?: string | null } | null
       exitStatus?: { exitCode?: number | null; signal?: string | null } | null
     }
-    const data = terminal.output?.data
-      ? Buffer.from(terminal.output.data, "base64").toString("utf8")
+    if (terminal.output) this.#decoders.delete(terminal.terminalId)
+    const output = terminal.output?.data
+      ? this.#decoded(terminal.terminalId, terminal.output.data)
       : undefined
     const exit = terminal.exitStatus
     // claude-agent-acp names a terminal after the call that runs it.
-    const step: TerminalTurnEvent = {
+    return this.#terminalStep({
       kind: TurnEventKind.TerminalOutput,
       terminalId: terminal.terminalId,
       toolCallId: terminal.terminalId,
       ...(terminal.command ? { command: terminal.command } : {}),
       ...(terminal.cwd ? { cwd: terminal.cwd } : {}),
-      ...(data ? { data } : {}),
+      ...(output ? { output } : {}),
       ...(exit
         ? {
             exit: {
@@ -292,11 +332,22 @@ export class LiveTurn {
             },
           }
         : {}),
-    }
-    if (this.#calls.has(terminal.terminalId)) return [step]
-    const early = this.#early.get(terminal.terminalId) ?? []
+    })
+  }
+
+  /** Terminal bytes as text, a character split across two chunks kept whole. */
+  #decoded(terminalId: string, data: string) {
+    const decoder = this.#decoders.get(terminalId) ?? new TextDecoder()
+    this.#decoders.set(terminalId, decoder)
+    return decoder.decode(Buffer.from(data, "base64"), { stream: true })
+  }
+
+  /** Shows a terminal's step, or holds it for the call that runs it. */
+  #terminalStep(step: TerminalTurnEvent): TurnEvent[] {
+    if (this.#calls.has(step.toolCallId)) return [step]
+    const early = this.#early.get(step.toolCallId) ?? []
     early.push(step)
-    this.#early.set(terminal.terminalId, early)
+    this.#early.set(step.toolCallId, early)
     return []
   }
 }
@@ -308,6 +359,17 @@ const COMPACTION_STATUS: Readonly<
   completed: "completed",
   failed: "failed",
   cancelled: "cancelled",
+}
+
+function ofChild(
+  childSessionId: string,
+  events: readonly TurnEvent[]
+): TurnEvent[] {
+  return events.map((event) => ({
+    kind: TurnEventKind.ChildSessionEvent,
+    childSessionId,
+    event: event as OwnTurnEvent,
+  }))
 }
 
 function text(
