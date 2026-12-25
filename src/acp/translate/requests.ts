@@ -9,6 +9,7 @@ import type {
 import {
   HGW_META_KEY,
   HGW_PERMISSION_KIND_SESSION,
+  HGW_PERMISSION_NAMES,
   type HgwQuestion,
 } from "../../../protocol/acp"
 import {
@@ -32,13 +33,10 @@ import { update } from "./updates"
 
 /** The approval choices the adapters normalize to, as ACP option kinds. */
 const PERMISSION_KINDS = new Map([
-  ["once", { kind: "allow_once", name: "Allow once" }],
-  ["always", { kind: "allow_always", name: "Allow always" }],
-  [
-    "session",
-    { kind: HGW_PERMISSION_KIND_SESSION, name: "Allow for this session" },
-  ],
-  ["deny", { kind: "reject_once", name: "Deny" }],
+  ["once", "allow_once"],
+  ["always", "allow_always"],
+  ["session", HGW_PERMISSION_KIND_SESSION],
+  ["deny", "reject_once"],
 ])
 
 /**
@@ -71,10 +69,16 @@ function enumValues(schema: Record<string, unknown> | undefined): string[] {
 }
 
 function permissionOptions(request: PendingRequest): PermissionOption[] {
+  if (request.options)
+    return request.options.map(({ id, name, kind }) => ({
+      optionId: id,
+      name: askText(name),
+      kind,
+    }))
   return enumValues(record(request.responseSchema)).flatMap((choice) => {
-    const known = PERMISSION_KINDS.get(choice)
-    return known
-      ? [{ optionId: choice, name: known.name, kind: known.kind }]
+    const kind = PERMISSION_KINDS.get(choice)
+    return kind
+      ? [{ optionId: choice, name: HGW_PERMISSION_NAMES[kind]!, kind }]
       : []
   })
 }
@@ -148,7 +152,15 @@ function questionsOf(request: PendingRequest): HgwQuestion[] {
     prompt: askText(
       question.text ?? question.label ?? request.message ?? "Question"
     ),
-    options: shownChoices(question).map((label) => ({ label })),
+    options: shownChoices(question).map((label, index) => {
+      const description = question.descriptions?.[index]
+      return {
+        label,
+        ...(description
+          ? { description: askText(description).slice(0, 4_096) }
+          : {}),
+      }
+    }),
     multiple: question.multiple,
     custom: question.custom,
   }))

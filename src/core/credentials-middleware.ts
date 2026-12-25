@@ -154,6 +154,8 @@ function maskedTurnEvent(event: TurnEvent): TurnEvent | undefined {
       }
     case TurnEventKind.ToolCallInputChunk:
       return { ...event, delta: maskedToolValue(event.delta) }
+    case TurnEventKind.ToolCallInputEnded:
+      return event.diffs ? { ...event, diffs: publicDiffs(event.diffs) } : event
     case TurnEventKind.ToolCallOutputChunk:
       return { ...event, text: maskCredentials(event.text) }
     case TurnEventKind.ToolCallFinished:
@@ -191,7 +193,6 @@ function maskedTurnEvent(event: TurnEvent): TurnEvent | undefined {
     case TurnEventKind.TurnRequiresAction:
     case TurnEventKind.MessageChunk:
     case TurnEventKind.ThoughtChunk:
-    case TurnEventKind.ToolCallInputEnded:
     case TurnEventKind.CompactionUpdated:
     case TurnEventKind.ModelChanged:
     case TurnEventKind.PlanUpdated:
@@ -264,12 +265,15 @@ function maskedHistoryMessage(
 
 /** A question as a guest is shown it: its words masked, its choices still telling which. */
 function guestQuestion(question: PendingQuestion): PendingQuestion {
-  const { label, text } = question
+  const { label, text, descriptions } = question
   return {
     ...question,
     ...(label === undefined ? {} : { label: maskCredentials(askText(label)) }),
     ...(text === undefined ? {} : { text: maskCredentials(askText(text)) }),
     choices: shownToGuest(question),
+    ...(descriptions
+      ? { descriptions: descriptions.map(maskCredentials) }
+      : {}),
   }
 }
 

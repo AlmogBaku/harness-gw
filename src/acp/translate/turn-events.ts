@@ -314,6 +314,17 @@ function toolInputChunk(
   }
 }
 
+/**
+ * The terminals a call announced: content sent whole replaces everything
+ * streamed into the call, so it restates them.
+ */
+function callTerminals(state: TranslateState, toolCallId: string) {
+  return Object.entries(state.terminals).flatMap(
+    ([terminalId, owner]): Built<ToolCallContent>[] =>
+      owner === toolCallId ? [{ type: "terminal", terminalId }] : []
+  )
+}
+
 function toolInputEnded(
   state: TranslateState,
   context: TranslateContext,
@@ -324,6 +335,14 @@ function toolInputEnded(
   const call = {
     toolCallId: event.toolCallId,
     rawInput: jsonOr(argsText, { text: argsText }),
+    ...(event.diffs?.length
+      ? {
+          content: [
+            ...event.diffs.map(diffContent),
+            ...callTerminals(state, event.toolCallId),
+          ],
+        }
+      : {}),
   }
   return {
     state: { ...state, toolArgsText },
@@ -343,12 +362,6 @@ function toolFinished(
   context: TranslateContext,
   event: TurnEventOf<typeof TurnEventKind.ToolCallFinished>
 ): Step {
-  // The settled content replaces everything streamed into the call, so it
-  // restates the terminals the call announced.
-  const terminals = Object.entries(state.terminals).flatMap(
-    ([terminalId, toolCallId]): Built<ToolCallContent>[] =>
-      toolCallId === event.toolCallId ? [{ type: "terminal", terminalId }] : []
-  )
   const output = jsonOr(event.output, event.output)
   const call = {
     toolCallId: event.toolCallId,
@@ -358,7 +371,7 @@ function toolFinished(
     content: [
       outputContent(output),
       ...(event.diffs ?? []).map(diffContent),
-      ...terminals,
+      ...callTerminals(state, event.toolCallId),
     ],
     ...(event.locations ? { locations: event.locations } : {}),
   }
