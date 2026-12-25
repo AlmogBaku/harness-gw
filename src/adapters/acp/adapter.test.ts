@@ -256,6 +256,44 @@ describe("ACP runtime", () => {
     }
   })
 
+  it("steers the running turn with a prompt, queued while a tool call holds it up", async () => {
+    const agent = fakeAgent()
+    const runtime = runtimeOn(agent)
+    try {
+      const { session } = await runtime.createSession(FAKE_AGENT_ID)
+      const scope = scopeOf(session.id)
+      const { steer } = await runtime.turns.start(scope, {
+        turnId: "turn-1",
+        messageId: "user-1",
+        prompt: "Hello.",
+      })
+      expect(await steer!({ requestId: "s1", text: "Shorter." })).toBe(
+        "steered"
+      )
+      agent.busy()
+      expect(await steer!({ requestId: "s2", text: "In French." })).toBe(
+        "queued"
+      )
+      const prompts = async () =>
+        (await runtime.history(scope.agentId, session.id, 50, 0)).messages
+          .filter(({ role }) => role === "user")
+          .map(({ content, ...message }) => [
+            (content as { text: string }[])[0]!.text,
+            "correction" in message,
+          ])
+      const steered = [
+        ["Hello.", false],
+        ["Shorter.", true],
+      ]
+      expect(await prompts()).toEqual(steered)
+      agent.take()
+      await expect.poll(prompts).toEqual([...steered, ["In French.", true]])
+      await agent.finish()
+    } finally {
+      await runtime.close()
+    }
+  })
+
   it("closes an idle Session, but not one a timer set inside may still wake", async () => {
     const agent = fakeAgent()
     const idle: (() => void)[] = []

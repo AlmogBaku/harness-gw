@@ -38,6 +38,7 @@ import {
   ServerSessionNotFoundError,
   type ServerAttachmentStage,
   type ServerRuntime,
+  type ServerRuntimeTranslation,
   type SessionPatch,
 } from "../../core/runtime"
 import { AgentConnection } from "./agent-connection"
@@ -140,6 +141,8 @@ function slashCommandsOf(commands: readonly AvailableCommand[]) {
  */
 export class AcpRuntime implements ServerRuntime {
   readonly turns: AcpTurns
+  /** The agent stores a message its running turn took in as a user turn. */
+  readonly translation: ServerRuntimeTranslation = { steerAck: "in-history" }
   readonly mcpApps: AcpMcpApps
   /** The directory and each agent connection report their own outages. */
   readonly link: ServerLink = READY_LINK
@@ -308,10 +311,7 @@ export class AcpRuntime implements ServerRuntime {
         sessionDeletion: up,
         sessionTurn: up,
         sessionStop: up,
-        sessionSteer: {
-          status: "unavailable",
-          reason: "native-steering-unproven",
-        },
+        sessionSteer: up,
         sessionReadState: {
           status: "unavailable",
           reason: "native-session-read-state-unavailable",
@@ -580,8 +580,11 @@ export class AcpRuntime implements ServerRuntime {
       },
       interactions: {
         steering: {
-          status: "unavailable",
-          reason: "native-steering-unproven",
+          status: "available",
+          scope: "active-turn",
+          semantics: "visible-user-message",
+          input: "text",
+          fallback: "provider-queue",
         },
         // A message the agent reported no rewind for refuses its Edit.
         rewind: { status: "available", scope: "user-turn" },

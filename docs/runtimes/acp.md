@@ -284,8 +284,10 @@ agent, a tool with a page shows as an ordinary tool call.
 
 ## Capability limits
 
-- Prompts carry text only. Attachments, Artifacts, file reads, voice and
-  steering are unavailable.
+- Prompts carry text only. Attachments, Artifacts, file reads and voice are
+  unavailable.
+- A steer is a prompt sent while the turn runs. Claude reads it after the tool
+  call it is in, and the gateway reports `queued` when that takes over a second.
 - Session pins, archive and read state are unavailable.
 - A turn ends with its connection; see
   [The connection to an Agent](#the-connection-to-an-agent).
