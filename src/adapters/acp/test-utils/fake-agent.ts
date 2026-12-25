@@ -47,6 +47,8 @@ type StoredSession = {
   /** The custom agent the Session runs as. */
   agent: string
   systemPrompt?: unknown
+  /** The chat channels its last setup had it listen to. */
+  listening?: string
 }
 
 type Running = {
@@ -224,6 +226,14 @@ export function fakeAgent({
     return server?.serverId
   }
 
+  const listening = (meta: unknown) =>
+    (
+      meta as
+        | { claudeCode?: { options?: { env?: { CLAUDE_CHANNELS?: string } } } }
+        | null
+        | undefined
+    )?.claudeCode?.options?.env?.CLAUDE_CHANNELS
+
   /**
    * Lists the tools of the server a setup declared, before the setup answers,
    * as claude-agent-acp's Claude Code does. A server that fails to list has no
@@ -306,6 +316,7 @@ export function fakeAgent({
         check()
         const session = store()
         session.systemPrompt = params.systemPrompt ?? undefined
+        session.listening = listening(params._meta)
         session.serverId = declared(params.mcpServers)
         // A new Session is open on the connection that created it.
         openOn.set(session.sessionId, self.connection!)
@@ -342,6 +353,7 @@ export function fakeAgent({
       .onRequest(methods.agent.session.resume, async ({ params }) => {
         check()
         const session = stored(params.sessionId)
+        session.listening = listening(params._meta)
         session.serverId = declared(params.mcpServers)
         const connection = self.connection!
         session.tools = await listTools(connection, session.serverId)
@@ -649,6 +661,11 @@ export function fakeAgent({
     /** How many `_session/read` calls the agent answered. */
     reads: () => reads,
     closes: () => closes,
+    /** The channels each Session open now listens to, by Session. */
+    listening: () =>
+      Object.fromEntries(
+        [...openOn.keys()].map((id) => [id, sessions.get(id)?.listening])
+      ),
     /** The title and system prompt a stored Session holds. */
     stored: (sessionId: string) => {
       const { title, systemPrompt } = stored(sessionId)

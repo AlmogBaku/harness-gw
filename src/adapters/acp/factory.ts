@@ -8,6 +8,7 @@ import { coordinatedRuntime } from "../create-coordinator"
 import type { RuntimeServices } from "../create-runtime"
 import { AcpRuntime } from "./adapter"
 import {
+  createKubernetesChats,
   createKubernetesDirectory,
   createKubernetesMaker,
   createKubernetesMarks,
@@ -55,6 +56,7 @@ export async function createAcpRuntime(
     logger,
     clock: defaultClock,
     schedules: createKubernetesSchedules({ namespace: config.namespace }),
+    chats: createKubernetesChats({ namespace: config.namespace }),
     marks: createKubernetesMarks({ namespace: config.namespace }),
     open,
     ...(config.template

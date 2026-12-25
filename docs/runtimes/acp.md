@@ -152,6 +152,40 @@ time, such as `Nightly steward · 2026-03-02 23:00`, and sends the prompt.
 - The tools need no approval: a schedule only opens Sessions of the Agent
   that made it.
 
+## Chat channels
+
+A [Claude Code channel](https://code.claude.com/docs/en/channels) is a plugin
+that brings messages of a chat service, such as Telegram, into a Session and
+lets Claude answer there. The gateway keeps one Session of an Agent open for
+its channels, so messages arrive whether or not anybody has aos-ui open:
+
+```bash
+kubectl -n agents annotate sandbox my-agent \
+  harness-gw.dev/chat-channels="plugin:telegram@claude-plugins-official"
+```
+
+- The value lists channels as Claude Code's `--channels` does, separated by
+  spaces.
+- Install each channel's plugin in the Agent's home, with the
+  [channels mod](https://github.com/AlmogBaku/claude-public-channels), version
+  0.3.2 or later, which delivers the messages. Set up a plugin that is not from
+  a marketplace with the mod's `wrap.mjs`.
+- The Session is titled `Chats`, and is listed from its first message on. The
+  gateway records it in the `harness-gw.dev/chat-session` annotation and opens
+  it again after a restart of the gateway or the pod. Delete it, and the
+  gateway makes a new one.
+- Everybody who writes shares that Session. Limit who may write in the
+  channel's own settings.
+- The Agent's other Sessions do not start its channels, so they do not have
+  the channels' tools.
+- While the gateway or the pod is down, no message arrives. Whether the chat
+  service delivers it later is up to the channel.
+- After Stop, messages wait until somebody writes in the Session.
+- aos-ui shows a message that arrives only once the Session is loaded again,
+  and with the text Claude Code puts around it.
+- A changed list applies within 30 seconds of the Session's turn ending. Without
+  the annotation, the gateway closes the Session and keeps it stored.
+
 ## Create an Agent
 
 With `runtime.template` set, the tool `create_agent` creates an Agent from a
@@ -216,7 +250,8 @@ again. The Session itself is stored, so nothing but the running turn is lost.
   with no such read reports history unavailable for a closed Session.
 - The gateway closes an open Session on its agent 15 minutes after the gateway
   last used it, unless someone has it open, a turn or other work of the agent's
-  runs in it then, or a timer set inside it may still start a turn. The gateway
+  runs in it then, it listens to [chat channels](#chat-channels), or a timer
+  set inside it may still start a turn. The gateway
   knows Claude Code's timers by their tools: it keeps a Session for 7 days
   after `CronCreate`, and for 2 hours after `ScheduleWakeup`.
 - A turn the agent starts by itself in an open Session, as such a timer does,
