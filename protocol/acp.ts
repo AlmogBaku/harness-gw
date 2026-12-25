@@ -629,6 +629,17 @@ export const HgwAvailableCommandsMetaSchema = readObject({
 // pending requests `_meta.hgw`
 // ---------------------------------------------------------------------------
 
+/**
+ * The names the gateway gives its own permission choices, by option kind. A
+ * client words these in the reader's language and shows any other name as is.
+ */
+export const HGW_PERMISSION_NAMES: Readonly<Record<string, string>> = {
+  allow_once: "Allow once",
+  allow_always: "Allow always",
+  [HGW_PERMISSION_KIND_SESSION]: "Allow for this session",
+  reject_once: "Deny",
+}
+
 /** `RequestPermissionRequest._meta.hgw` */
 export const HgwPermissionMetaSchema = readObject({
   requestId: IdentifierSchema,

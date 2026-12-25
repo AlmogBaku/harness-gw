@@ -740,6 +740,8 @@ export class AcpRuntime implements ServerRuntime {
         catalogChanged: () => this.#catalogChanged(),
         selfStarted: (session, asking) =>
           this.turns.selfStarted(this.#connection(agentId), session, asking),
+        noticed: (sessionId, notice) =>
+          this.turns.notice(agentId, sessionId, notice),
         logger: this.#options.logger,
         clock: this.#options.clock,
         budget: this.#budget,

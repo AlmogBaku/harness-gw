@@ -55,10 +55,10 @@ function permission({
       { optionId: "once", name: "Allow once", kind: "allow_once" },
       {
         optionId: "session",
-        name: "Allow for this Session",
+        name: "Allow for this session",
         kind: HGW_PERMISSION_KIND_SESSION,
       },
-      { optionId: "always", name: "Always allow", kind: "allow_always" },
+      { optionId: "always", name: "Allow always", kind: "allow_always" },
       { optionId: "deny", name: "Deny", kind: "reject_once" },
       { optionId: "never", name: "Never", kind: "reject_always" },
     ],
@@ -119,13 +119,13 @@ describe("ACP permission approvals", () => {
         toolCallId: "call-1",
         action: "Run the deploy script",
         description: "The script writes to production",
-        // Standard kinds carry no label, so the card localizes them.
+        // The gateway's own choices carry no label, so the card localizes them.
         options: [
           { id: "once", kind: "allow-once" },
           { id: "session", kind: HGW_PERMISSION_KIND_SESSION },
           { id: "always", kind: "allow-always" },
           { id: "deny", kind: "reject-once" },
-          { id: "never", kind: "reject-always" },
+          { id: "never", kind: "reject-always", label: "Never" },
         ],
       },
     ])
@@ -154,16 +154,18 @@ describe("ACP permission approvals", () => {
     expect(approvals.list("session-3")[0]?.description).toBeUndefined()
   })
 
-  it("keeps the provider's name for an option kind it does not know", () => {
+  it("keeps the provider's name for a choice the gateway did not name", () => {
     const { approvals, emit } = harness()
     const { pending } = permission()
     pending.request.options = [
       { optionId: "sandbox", name: "Run in a sandbox", kind: "_sandbox" },
+      { optionId: "auto", name: "Yes, use auto mode", kind: "allow_always" },
     ]
     emit(pending)
 
     expect(approvals.list("session-1")[0]?.options).toEqual([
       { id: "sandbox", kind: "_sandbox", label: "Run in a sandbox" },
+      { id: "auto", kind: "allow-always", label: "Yes, use auto mode" },
     ])
   })
 

@@ -889,15 +889,29 @@ describe("a membership's declines", () => {
     expect(test.log).toContain("asked:question-1")
   })
 
-  it("denies a permission its stack declines once the member was offered it", async () => {
-    const test = joined({ decline: declining })
+  it.each([
+    ["the gateway's own choices", APPROVAL, "deny"],
+    [
+      "the runtime's named options",
+      {
+        requestId: "approval-1",
+        kind: PendingRequestKind.Permission,
+        options: [
+          { id: "ok", name: "Yes", kind: "allow_once" },
+          { id: "keep", name: "No, keep planning", kind: "reject_once" },
+        ],
+      },
+      "keep",
+    ],
+  ])("denies a declined permission among %s", async (_, request, refusal) => {
+    const test = joined({ requests: [request], decline: declining })
 
     test.membership.reissuePending()
     await settle()
 
     expect(test.log).toEqual([
       "asked:approval-1",
-      "answered:approval-1:resolved:deny",
+      `answered:approval-1:resolved:${refusal}`,
     ])
   })
 

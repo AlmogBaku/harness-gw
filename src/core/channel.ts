@@ -336,11 +336,16 @@ function runs(report: ChildReport) {
  */
 function declineReply(request: PendingRequest): RequestReply {
   const choices = request.responseSchema?.enum
-  return Array.isArray(choices) && choices.includes("deny")
+  const refusal = request.options
+    ? request.options.find(({ kind }) => kind === "reject_once")?.id
+    : Array.isArray(choices) && choices.includes("deny")
+      ? "deny"
+      : undefined
+  return refusal !== undefined
     ? {
         requestId: request.requestId,
         status: ReplyStatus.Resolved,
-        payload: "deny",
+        payload: refusal,
       }
     : { requestId: request.requestId, status: ReplyStatus.Cancelled }
 }
