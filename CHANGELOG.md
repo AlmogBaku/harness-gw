@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.3.0](https://github.com/AlmogBaku/harness-gw/compare/v1.2.2...v1.3.0) (2026-12-25)
+
+
+### Features
+
+* **acp:** offer a runtime's own Session settings as config options ([739bfb8](https://github.com/AlmogBaku/harness-gw/commit/739bfb897f5ef7b45e42cad24b12959682054200))
+* **protocol:** carry a runtime's own permission choices and what a call would change ([f5ca5cc](https://github.com/AlmogBaku/harness-gw/commit/f5ca5cc06edc7b22dd31675611a298ffe64ca87b))
+* **protocol:** show what a Claude Code approval is about, with its own choices (ALM-120) ([cc30677](https://github.com/AlmogBaku/harness-gw/commit/cc306772e7bc0f74bae373bc7f1520332ba56f47))
+* **runtime:** attach images, PDFs and files to an ACP Agent's prompt ([bb32488](https://github.com/AlmogBaku/harness-gw/commit/bb324888d05d956cf926ed076ecc33f3f6e56e5b))
+* **runtime:** attach images, PDFs and files to an ACP Agent's prompt ([f6bc7ef](https://github.com/AlmogBaku/harness-gw/commit/f6bc7ef9eaa232d79947257c9d91c8321ee95fca))
+* **runtime:** let an ACP Agent create Agents through a gateway tool (ALM-120) ([c25377a](https://github.com/AlmogBaku/harness-gw/commit/c25377a10c0b52140ff559ebe38cd88ffbb91378))
+* **runtime:** let an ACP Agent create Agents through a gateway tool (ALM-120) ([8758177](https://github.com/AlmogBaku/harness-gw/commit/8758177aaa7d371f57ef936f3736f0089fe0e9b5))
+* **runtime:** let an ACP Agent schedule and open its own Sessions (ALM-120) ([09de371](https://github.com/AlmogBaku/harness-gw/commit/09de3719aaf60a61b6846811edff8a4af42be1f0))
+* **runtime:** let an ACP Agent schedule and open its own Sessions (ALM-120) ([7da4326](https://github.com/AlmogBaku/harness-gw/commit/7da4326ff0633073226b694204fbc3da9e226a09))
+* **runtime:** open an ACP Agent's MCP App pages (ALM-120) ([13c594a](https://github.com/AlmogBaku/harness-gw/commit/13c594afed02761491c595974c0b0601e810ee79))
+* **runtime:** open an ACP Agent's MCP App pages (ALM-120) ([a063889](https://github.com/AlmogBaku/harness-gw/commit/a0638891f787de1cf0590618f6efb6ba0bff1f5c))
+* **runtime:** pin Claude Code Sessions and show which are unread ([cb587f0](https://github.com/AlmogBaku/harness-gw/commit/cb587f02ec7bbbdb78cace73029c0c31c8534461))
+* **runtime:** pin Claude Code Sessions and show which are unread ([3e3fd6b](https://github.com/AlmogBaku/harness-gw/commit/3e3fd6b64e3b38d498f29b913bce3e230bcbe8c6))
+* **runtime:** serve ACP agents on Kubernetes through agent-sandbox (ALM-120) ([cb3eaf5](https://github.com/AlmogBaku/harness-gw/commit/cb3eaf5ec84840810d8df6ced8d7cf6bb3b6c845))
+* **runtime:** serve ACP agents on Kubernetes through agent-sandbox (ALM-120) ([d855ff6](https://github.com/AlmogBaku/harness-gw/commit/d855ff6d7378bd71e1ae991e5f311b09e3ef7f16))
+* **runtime:** show the turns an ACP Agent starts by itself (ALM-120) ([cb2a829](https://github.com/AlmogBaku/harness-gw/commit/cb2a8297fd63273ee164282b23b8e44cd40b2e35))
+* **runtime:** show the turns an ACP Agent starts by itself (ALM-120) ([c1f34d8](https://github.com/AlmogBaku/harness-gw/commit/c1f34d836c4258759b3b86b41e73ffa4c1cb36ad))
+* **runtime:** steer a running ACP turn ([f9ec17a](https://github.com/AlmogBaku/harness-gw/commit/f9ec17a9bdfebfc32fff3819384e36810f2f6c71))
+* **runtime:** steer a running ACP turn (ALM-120) ([6135df2](https://github.com/AlmogBaku/harness-gw/commit/6135df25006154a0592577b792a49756c8703623))
+* **runtime:** use the shared MCP Apps contract, and ask before a page's call ([e8a2181](https://github.com/AlmogBaku/harness-gw/commit/e8a2181ab5440e9ce84646797c7952335117a40c))
+* **runtime:** use the shared MCP Apps contract, and ask before a page's call ([ec9daff](https://github.com/AlmogBaku/harness-gw/commit/ec9daffef8ade5981f82cf854beb968430f63c76))
+
+
+### Bug Fixes
+
+* **runtime:** keep a page's question past its turn, and find a slow server's pages ([9eb4428](https://github.com/AlmogBaku/harness-gw/commit/9eb44286f3c2ca4f9ad367b481cca5b62a7190e3))
+* **runtime:** keep the served wire out of the acp adapter ([c953455](https://github.com/AlmogBaku/harness-gw/commit/c953455a36652b2dbf260f432bbd802afad4563d))
+* **runtime:** show what a Claude Code approval is about, with every choice it offers ([45f5d2f](https://github.com/AlmogBaku/harness-gw/commit/45f5d2fe63fd39e978121f3325dc35652bec7581))
+
 ## [1.2.2](https://github.com/AlmogBaku/harness-gw/compare/v1.2.1...v1.2.2) (2026-12-21)
 
 
