@@ -444,6 +444,85 @@ describe("ACP runtime", () => {
     }
   })
 
+  it("reports work that outlived its turn under that turn, stops it, and ends it with the connection", async () => {
+    const agent = fakeAgent()
+    const sessionId = agent.session()
+    const runtime = runtimeOn(agent)
+    const scope = scopeOf(sessionId)
+    const heard: [string, TurnEvent][] = []
+    const watch = () =>
+      runtime.turns.subscribeTurns(scope, {
+        onTurn() {},
+        onError() {},
+        onChild: (turnId, event) => heard.push([turnId, event]),
+        onTerminal: (turnId, event) => heard.push([turnId, event]),
+      })
+    const until = (part: object) =>
+      expect
+        .poll(() => heard)
+        .toContainEqual(["t1", expect.objectContaining(part)])
+    const child = { childSessionId: "child-1" }
+    const terminal = { terminalId: "bash-1" }
+    try {
+      const unwatch = watch()
+      await runtime.turns.start(scope, {
+        turnId: "t1",
+        messageId: "m1",
+        prompt: "Start the server and delegate",
+      })
+      await agent.spawnChild("child-1")
+      await agent.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "bash-1",
+        name: "Bash",
+        status: "completed",
+      })
+      await agent.update({
+        sessionUpdate: "terminal_update",
+        terminalId: "bash-1",
+        command: "npm run dev",
+      })
+      await agent.list(sessionId, [
+        { type: "subagent", sessionId: "child-1" },
+        { type: "terminal", terminalId: "bash-1" },
+      ])
+      await agent.finish()
+      await until({ ...child, status: "running", cancellable: true })
+      await until({ ...terminal, command: "npm run dev" })
+
+      // A later turn runs, and the work still reports under its own.
+      await runtime.turns.start(scope, {
+        turnId: "t2",
+        messageId: "m2",
+        prompt: "Something else",
+      })
+      await agent.late(sessionId, {
+        sessionUpdate: "terminal_output_chunk",
+        terminalId: "bash-1",
+        data: Buffer.from("ready\n").toString("base64"),
+      })
+      await until({ ...terminal, data: "ready\n" })
+      await agent.finish()
+
+      unwatch()
+      heard.length = 0
+      watch()
+      await runtime.turns.readTerminals(scope)
+      await until({ ...child, title: "Child" })
+      await until({ ...terminal, output: "ready\n" })
+
+      await runtime.turns.stopChild(scope, "child-1")
+      await runtime.turns.stopTerminal(scope, "bash-1")
+      await expect.poll(() => agent.stops()).toEqual(["child-1", "bash-1"])
+
+      agent.dropLink()
+      await until({ ...child, status: "failed" })
+      await until({ ...terminal, exit: {} })
+    } finally {
+      await runtime.close()
+    }
+  })
+
   it("answers a child's conversation from storage after its Session closed", async () => {
     const agent = fakeAgent()
     const sessionId = agent.session()

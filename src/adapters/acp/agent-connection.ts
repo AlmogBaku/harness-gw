@@ -3,6 +3,7 @@ import {
   McpOverAcpProvider,
   methods,
   type AvailableCommand,
+  type BackgroundWork,
   type ClientConnection,
   type CreateElicitationRequest,
   type CreateElicitationResponse,
@@ -25,7 +26,13 @@ import type { AgentDialer, AgentProcess } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
 import { dismissed } from "./requests"
 import { TOOL_SERVER_NAME } from "./tools"
-import { toolNameOf, Transcript, type KnownUpdate } from "./transcript"
+import {
+  backgroundOf,
+  toolNameOf,
+  Transcript,
+  workId,
+  type KnownUpdate,
+} from "./transcript"
 
 /**
  * How long a closed Session's last read answers its later history pages.
@@ -74,6 +81,13 @@ export type SessionListener = Readonly<{
   dropped(cause: unknown): void
 }>
 
+/** One child or terminal still at work after the turn that started it ended. */
+export type OutlivedWork = Pick<SessionListener, "update" | "dropped"> &
+  Readonly<{
+    /** Reports how it stands now, whole. */
+    restate(): void
+  }>
+
 /** A Session's conversation, with that of each child its turns spawned. */
 class Conversation {
   readonly transcript = new Transcript()
@@ -103,8 +117,10 @@ export class OpenSession extends Conversation {
     | undefined
   /** The Session's foreground state, as the agent last reported it. */
   state = "idle"
-  /** Work the Session runs past its foreground turn, when the agent lists it. */
-  background = false
+  /** The work no foreground turn waits on, as the agent last listed it. */
+  background: readonly BackgroundWork[] = []
+  /** What of that work outlived its turn, by its child or terminal id. */
+  readonly outlived = new Map<string, OutlivedWork>()
   /** Until when, on the clock, a timer set inside may start a turn. */
   timersUntil = 0
   listener: SessionListener | undefined
@@ -113,6 +129,20 @@ export class OpenSession extends Conversation {
 
   constructor(readonly sessionId: string) {
     super()
+  }
+
+  /** Who hears `update`: the work it is about, or the turn running now. */
+  hears(update: SessionUpdate, childSessionId?: string) {
+    const about = update as { sessionId?: string; terminalId?: string }
+    const id = childSessionId ?? about.sessionId ?? about.terminalId
+    return (id && this.outlived.get(id)) || this.listener
+  }
+
+  /** The agent runs nothing of the Session any more. */
+  dropped(cause: unknown) {
+    this.listener?.dropped(cause)
+    for (const work of this.outlived.values()) work.dropped(cause)
+    this.outlived.clear()
   }
 }
 
@@ -348,7 +378,7 @@ export class AgentConnection {
   forget(sessionId: string) {
     const session = this.#open.get(sessionId)
     this.#open.delete(sessionId)
-    session?.listener?.dropped(new AcpRuntimeError("gone"))
+    session?.dropped(new AcpRuntimeError("gone"))
     this.#reading.delete(sessionId)
     this.#unserve(sessionId)
   }
@@ -599,7 +629,7 @@ export class AgentConnection {
     const open = [...this.#open.values()]
     this.#open.clear()
     this.#parents.clear()
-    for (const session of open) session.listener?.dropped(cause)
+    for (const session of open) session.dropped(cause)
   }
 
   #app(mcp: McpOverAcpProvider) {
@@ -661,7 +691,8 @@ export class AgentConnection {
     if (parent) {
       // A child's own conversation, held beside its parent's.
       ;(session ?? collecting)?.child(sessionId).apply(update, at)
-      if (!collecting) session?.listener?.update(update, sessionId)
+      if (!collecting)
+        session?.hears(update, sessionId)?.update(update, sessionId)
       return
     }
     if (collecting) collecting.transcript.apply(update, at)
@@ -685,9 +716,11 @@ export class AgentConnection {
     switch (update.sessionUpdate) {
       case "state_update":
         session.state = update.state
-        session.background = Boolean(
-          (update as { background?: unknown[] | null }).background?.length
-        )
+        session.background = backgroundOf(update)
+        // The agent reports work over before it drops it from the list.
+        for (const id of session.outlived.keys())
+          if (!session.background.some((item) => workId(item) === id))
+            session.outlived.delete(id)
         if (!collecting && !session.listener && works(update.state))
           this.#options.selfStarted(session)
         break
@@ -724,7 +757,7 @@ export class AgentConnection {
         this.#options.catalogChanged()
         break
     }
-    if (!collecting) session.listener?.update(update)
+    if (!collecting) session.hears(update)?.update(update)
   }
 
   async #ask(

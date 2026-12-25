@@ -1,4 +1,5 @@
 import type {
+  BackgroundWork,
   ContentBlock,
   SessionUpdate,
   ToolCallContent,
@@ -56,6 +57,20 @@ export function childStatus(state: ChildState): ChildSessionStatus {
   if (stopReason === "cancelled") return ChildSessionStatus.Cancelled
   if (stopReason === "error") return ChildSessionStatus.Failed
   return ChildSessionStatus.Idle
+}
+
+/** The work a state lists as running with no foreground turn waiting on it. */
+export function backgroundOf(state: object): readonly BackgroundWork[] {
+  return (state as { background?: BackgroundWork[] | null }).background ?? []
+}
+
+/** The id a list of background work names a child or a terminal by. */
+export function workId(item: BackgroundWork) {
+  const { sessionId, terminalId } = item as {
+    sessionId?: string
+    terminalId?: string
+  }
+  return sessionId ?? terminalId ?? ""
 }
 
 /** The text of a content block, or nothing for one that holds none. */

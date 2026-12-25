@@ -1,4 +1,5 @@
 import type {
+  BackgroundWork,
   ContentBlock,
   SessionUpdate,
   ToolCallUpdate,
@@ -7,6 +8,7 @@ import type {
 import {
   StopReason,
   TurnEventKind,
+  withoutOutput,
   type Cost,
   type OwnTurnEvent,
   type TerminalTurnEvent,
@@ -15,9 +17,11 @@ import {
   type TurnEvent,
   type TurnEventOf,
 } from "../../core/events"
+import { foldedOutput } from "../../core/terminal-output"
 import { projectTodos, TODO_STATUS_ALIASES } from "../todos"
 import { modelSelectOf } from "./options"
 import {
+  backgroundOf,
   blockText,
   childStatus,
   thoughtMessageId,
@@ -25,9 +29,11 @@ import {
   toolDiffsOf,
   toolNameOf,
   toolOutputOf,
+  workId,
 } from "./transcript"
 
 type ToolUpdate = Extract<KnownUpdate, { sessionUpdate: "tool_call_update" }>
+type ChildReport = TurnEventOf<typeof TurnEventKind.ChildSessionUpdated>
 type StateUpdate = Extract<KnownUpdate, { sessionUpdate: "state_update" }>
 
 const STOP_REASONS: Readonly<Record<string, StopReason>> = {
@@ -56,8 +62,10 @@ export class LiveTurn {
   readonly #early = new Map<string, TerminalTurnEvent[]>()
   /** Each terminal's bytes read as one text, across its chunks. */
   readonly #decoders = new Map<string, TextDecoder>()
-  /** Child Sessions already announced. */
-  readonly #children = new Set<string>()
+  /** Each child Session announced, as its reports so far leave it. */
+  readonly #children = new Map<string, ChildReport>()
+  /** Each terminal, its steps so far as one, its latest output included. */
+  readonly #terminals = new Map<string, TerminalTurnEvent>()
   #cost: Cost | undefined
 
   /**
@@ -73,18 +81,19 @@ export class LiveTurn {
         capabilities?: { cancel?: unknown } | null
         state?: StateUpdate | null
       }
-      this.#children.add(child.sessionId)
       const status = child.state ? childStatus(child.state) : undefined
       return {
         events: [
-          {
+          this.#report({
             kind: TurnEventKind.ChildSessionUpdated,
             childSessionId: child.sessionId,
             ...(child.title ? { title: child.title } : {}),
             ...(child.description ? { description: child.description } : {}),
             ...(status ? { status } : {}),
-            cancellable: Boolean(child.capabilities?.cancel),
-          },
+            ...(child.capabilities === undefined
+              ? {}
+              : { cancellable: Boolean(child.capabilities?.cancel) }),
+          }),
         ],
       }
     }
@@ -98,20 +107,52 @@ export class LiveTurn {
     return { events: this.#events(update) }
   }
 
+  /** How the child or terminal `id` of this turn stands, all it said as one. */
+  standing(id: string): ChildReport | TerminalTurnEvent | undefined {
+    return this.#children.get(id) ?? this.#terminals.get(id)
+  }
+
+  /** Keeps what a report of a child adds to the ones before. */
+  #report(report: ChildReport): ChildReport {
+    const { childSessionId } = report
+    this.#children.set(childSessionId, {
+      ...this.#children.get(childSessionId),
+      ...report,
+    })
+    return report
+  }
+
+  /**
+   * The children the agent's list newly names: it shows no call that spawned
+   * one, whose return would say the turn waits on it no longer.
+   */
+  #detached(background: readonly BackgroundWork[]): ChildReport[] {
+    return background.flatMap((item) => {
+      const child = this.#children.get(workId(item))
+      return child && !child.detached
+        ? [this.#report({ ...child, detached: true })]
+        : []
+    })
+  }
+
   /** The events one update of a child Session the turn spawned means. */
   child(childSessionId: string, update: SessionUpdate): TurnEvent[] {
     const announce: TurnEvent[] = this.#children.has(childSessionId)
       ? []
-      : [{ kind: TurnEventKind.ChildSessionUpdated, childSessionId }]
-    this.#children.add(childSessionId)
+      : [
+          this.#report({
+            kind: TurnEventKind.ChildSessionUpdated,
+            childSessionId,
+          }),
+        ]
     if (update.sessionUpdate === "state_update")
       return [
         ...announce,
-        {
+        this.#report({
           kind: TurnEventKind.ChildSessionUpdated,
           childSessionId,
           status: childStatus(update as StateUpdate),
-        },
+        }),
       ]
     return [...announce, ...ofChild(childSessionId, this.#events(update))]
   }
@@ -129,7 +170,8 @@ export class LiveTurn {
   }
 
   #state(update: StateUpdate): { events: TurnEvent[]; ended?: TurnEvent } {
-    if (update.state !== "idle") return { events: [] }
+    const events = this.#detached(backgroundOf(update))
+    if (update.state !== "idle") return { events }
     const idle = update as StateUpdate & {
       stopReason?: string | null
       usage?: Record<string, number | undefined> | null
@@ -138,7 +180,7 @@ export class LiveTurn {
     if (idle.stopReason === "error") {
       const message = idle.error?.message
       return {
-        events: [],
+        events,
         ended: {
           kind: TurnEventKind.TurnFailed,
           ...(message ? { message } : {}),
@@ -153,7 +195,7 @@ export class LiveTurn {
       ? STOP_REASONS[idle.stopReason]
       : undefined
     return {
-      events: [],
+      events,
       ended: {
         kind: TurnEventKind.TurnEnded,
         ...(stopReason ? { stopReason } : {}),
@@ -344,6 +386,13 @@ export class LiveTurn {
 
   /** Shows a terminal's step, or holds it for the call that runs it. */
   #terminalStep(step: TerminalTurnEvent): TurnEvent[] {
+    const known = this.#terminals.get(step.terminalId)
+    const output = foldedOutput(known?.output, step)
+    this.#terminals.set(step.terminalId, {
+      ...known,
+      ...withoutOutput(step),
+      ...(output === undefined ? {} : { output }),
+    })
     if (this.#calls.has(step.toolCallId)) return [step]
     const early = this.#early.get(step.toolCallId) ?? []
     early.push(step)
