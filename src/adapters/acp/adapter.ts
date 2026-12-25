@@ -38,6 +38,7 @@ import {
   ServerSessionNotFoundError,
   type ServerAttachmentStage,
   type ServerRuntime,
+  type ServerRuntimeTranslation,
   type SessionPatch,
 } from "../../core/runtime"
 import { AgentConnection } from "./agent-connection"
@@ -46,11 +47,13 @@ import type {
   AgentEntry,
   AgentFiles,
   AgentMaker,
+  AgentMarks,
   AgentSchedules,
   Schedule,
 } from "./agents"
 import type { AgentDialer } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
+import { Marks } from "./marks"
 import { calledServers, createAcpMcpApps, type AcpMcpApps } from "./mcp-apps"
 import { configWritesOf, modelStateOf } from "./options"
 import { nextRun, type SessionOpener } from "./schedules"
@@ -88,6 +91,8 @@ export type AcpRuntimeOptions = Readonly<{
   creation?: Readonly<{ maker: AgentMaker; files: AgentFiles }>
   /** Where the schedule tools keep schedules; without it, they are not served. */
   schedules?: AgentSchedules
+  /** Where the Sessions' pins and read state are kept. */
+  marks: AgentMarks
   /** How the open-Session tool opens a Session; without it, it is not served. */
   open?: SessionOpener
 }>
@@ -137,8 +142,12 @@ function slashCommandsOf(commands: readonly AvailableCommand[]) {
  * The `acp` runtime: each Agent the directory lists runs one ACP agent
  * program, and the gateway is that program's client. Sessions, history,
  * turns and settings are the agent's own; the gateway stores none of them.
+ * Pins and read state, which the agent does not have, are the gateway's.
  */
 export class AcpRuntime implements ServerRuntime {
+  readonly translation: ServerRuntimeTranslation = {
+    relighting: ["turn-finished", "turn-failed"],
+  }
   readonly turns: AcpTurns
   readonly mcpApps: AcpMcpApps
   /** The directory and each agent connection report their own outages. */
@@ -146,6 +155,7 @@ export class AcpRuntime implements ServerRuntime {
   readonly #options: AcpRuntimeOptions
   readonly #connections = new Map<string, AgentConnection>()
   readonly #catalogListeners = new Set<() => void>()
+  readonly #marks: Marks
   /** Each invited Session made here, by Agent and invitation reference. */
   readonly #invited = new Map<string, Promise<string>>()
   readonly #budget
@@ -155,8 +165,16 @@ export class AcpRuntime implements ServerRuntime {
   constructor(options: AcpRuntimeOptions) {
     this.#options = options
     this.#budget = retryBudget(RETRY_BUDGET, options.clock)
+    this.#marks = new Marks({
+      store: options.marks,
+      clock: options.clock,
+      logger: options.logger,
+    })
     this.turns = new AcpTurns({
       connection: (agentId) => this.#connection(agentId),
+      ended: (agentId, sessionId) => {
+        if (this.#marks.unread(agentId, sessionId, true)) this.#catalogChanged()
+      },
       clock: options.clock,
       logger: options.logger,
     })
@@ -301,10 +319,7 @@ export class AcpRuntime implements ServerRuntime {
           status: "unavailable",
           reason: "native-session-archive-unavailable",
         },
-        sessionPin: {
-          status: "unavailable",
-          reason: "native-session-pin-unavailable",
-        },
+        sessionPin: up,
         sessionDeletion: up,
         sessionTurn: up,
         sessionStop: up,
@@ -312,10 +327,7 @@ export class AcpRuntime implements ServerRuntime {
           status: "unavailable",
           reason: "native-steering-unproven",
         },
-        sessionReadState: {
-          status: "unavailable",
-          reason: "native-session-read-state-unavailable",
-        },
+        sessionReadState: up,
       },
     })
   }
@@ -511,8 +523,21 @@ export class AcpRuntime implements ServerRuntime {
     providerSessionId: string,
     patch: SessionPatch
   ) {
-    if (!("title" in patch)) throw new AcpRuntimeError("unsupported")
     await this.#agent(agentId)
+    if ("pinned" in patch) {
+      try {
+        await this.#marks.pin(agentId, providerSessionId, patch.pinned)
+      } catch (cause) {
+        throw new AcpRuntimeError("unavailable", { cause })
+      }
+      return this.#catalogChanged()
+    }
+    if ("unread" in patch) {
+      if (this.#marks.unread(agentId, providerSessionId, patch.unread))
+        this.#catalogChanged()
+      return
+    }
+    if (!("title" in patch)) throw new AcpRuntimeError("unsupported")
     await this.#connection(agentId).request(methods.agent.session.setTitle, {
       sessionId: providerSessionId,
       title: patch.title,
@@ -527,6 +552,7 @@ export class AcpRuntime implements ServerRuntime {
       sessionId: providerSessionId,
     })
     connection.forget(providerSessionId)
+    this.#marks.drop(agentId, providerSessionId)
     this.#catalogChanged()
   }
 
@@ -699,9 +725,10 @@ export class AcpRuntime implements ServerRuntime {
   }
 
   close() {
-    this.#closing ??= Promise.resolve().then(() => {
+    this.#closing ??= Promise.resolve().then(async () => {
       this.#stopWatching()
       this.turns.dispose()
+      await this.#marks.close()
       for (const connection of this.#connections.values()) connection.dispose()
       this.#connections.clear()
       this.#catalogListeners.clear()
@@ -713,7 +740,9 @@ export class AcpRuntime implements ServerRuntime {
   /** Every Agent the directory lists; its failure leaves the read undone. */
   async #agents(): Promise<AgentEntry[]> {
     try {
-      return await this.#options.directory.list()
+      const agents = await this.#options.directory.list()
+      this.#marks.list(agents)
+      return agents
     } catch (error) {
       throw acpFailure(error)
         ? error
@@ -993,6 +1022,7 @@ export class AcpRuntime implements ServerRuntime {
       agentId,
       ...(info.title ? { title: info.title.slice(0, 4096) } : {}),
       archived: info.archived === true,
+      ...this.#marks.of(agentId, info.sessionId),
       ...(updatedAt ? { updatedAt } : {}),
       ...this.#state(agentId, info.sessionId),
     })

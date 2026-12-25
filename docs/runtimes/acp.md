@@ -102,6 +102,8 @@ What the reference deployment holds:
   annotation.
 - The Agent's schedules are the `harness-gw.dev/schedules` annotation, which
   the schedule tools write.
+- The Agent's pinned and unread Sessions are the
+  `harness-gw.dev/session-marks` annotation, which only the gateway writes.
 - To add an Agent, apply another Sandbox like the one in `agents.yaml`. The
   gateway watches the namespace, and the Agent appears without a restart.
 - Agents are read-only in the catalog: a rename, icon, order or archive is
@@ -286,7 +288,11 @@ agent, a tool with a page shows as an ordinary tool call.
 
 - Prompts carry text only. Attachments, Artifacts, file reads, voice and
   steering are unavailable.
-- Session pins, archive and read state are unavailable.
+- Session archive is unavailable.
+- Session pins and read state are the gateway's own, shared by everyone who
+  uses the Agent. Claude Code's own apps neither show nor change them. A turn's
+  end marks its Session unread and viewing it marks it read. The gateway stores
+  a change of read state five seconds later, so a crash can lose the last ones.
 - A turn ends with its connection; see
   [The connection to an Agent](#the-connection-to-an-agent).
 - An Agent whose Sandbox is not `Ready` is still listed, and its Sessions

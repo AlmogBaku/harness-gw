@@ -18,8 +18,10 @@ import type {
   AgentDirectory,
   AgentEntry,
   AgentMaker,
+  AgentMarks,
   AgentSchedules,
   Schedule,
+  SessionMarks,
 } from "./agents"
 
 /** The label that makes a Sandbox one of the gateway's Agents, set to `true`. */
@@ -34,6 +36,8 @@ export const ROLE_ANNOTATION = "harness-gw.dev/role"
 export const CREATOR_SESSION_ANNOTATION = "harness-gw.dev/creator-session"
 /** The annotation holding an Agent's schedules, as a JSON array. */
 export const SCHEDULES_ANNOTATION = "harness-gw.dev/schedules"
+/** The annotation holding its pinned and unread Sessions, as JSON. */
+export const MARKS_ANNOTATION = "harness-gw.dev/session-marks"
 
 const AGENT_SELECTOR = `${AGENT_LABEL}=true`
 
@@ -93,17 +97,23 @@ const scheduleSchema = z.object({
   agent: z.string().min(1).optional(),
 })
 
-/** The schedules an annotation holds; none for one missing or malformed. */
-function schedulesOf(annotations: Record<string, string> = {}): Schedule[] {
-  const stored = annotations[SCHEDULES_ANNOTATION]
-  if (!stored) return []
+const marksSchema = z.object({
+  pinned: z.array(z.string()),
+  unread: z.array(z.string()),
+})
+
+/** What an annotation's JSON holds; nothing for one missing or malformed. */
+function annotated<T>(schema: z.ZodType<T>, stored: string | undefined) {
+  if (!stored) return undefined
   try {
-    const parsed = z.array(scheduleSchema).safeParse(JSON.parse(stored))
-    return parsed.success ? parsed.data : []
+    return schema.safeParse(JSON.parse(stored)).data
   } catch {
-    return []
+    return undefined
   }
 }
+
+const schedulesOf = (annotations: Record<string, string> = {}): Schedule[] =>
+  annotated(z.array(scheduleSchema), annotations[SCHEDULES_ANNOTATION]) ?? []
 
 /** One Sandbox as its entry, or `undefined` for one malformed. */
 function entryOf(object: unknown): AgentEntry | undefined {
@@ -118,6 +128,7 @@ function entryOf(object: unknown): AgentEntry | undefined {
   const host = ready ? status?.podIPs?.[0] : undefined
   const creatorSessionId = annotations[CREATOR_SESSION_ANNOTATION]
   const schedules = schedulesOf(annotations)
+  const marks = annotated(marksSchema, annotations[MARKS_ANNOTATION])
   return {
     agentId: metadata.name,
     name: annotations[NAME_ANNOTATION] || metadata.name,
@@ -127,6 +138,7 @@ function entryOf(object: unknown): AgentEntry | undefined {
     ...(annotations[ROLE_ANNOTATION] === "creator" && { creator: true }),
     ...(creatorSessionId && { creatorSessionId }),
     ...(schedules.length > 0 && { schedules }),
+    ...(marks && { marks }),
   }
 }
 
@@ -413,6 +425,37 @@ export function createKubernetesSchedules({
           throw error
         }
       }
+    },
+  }
+}
+
+/**
+ * Keeps each Agent's marks in an annotation on its Sandbox. The gateway is
+ * their only writer, so a write needs no version.
+ */
+export function createKubernetesMarks({
+  namespace,
+  kubeConfig = defaultKubeConfig(),
+}: KubernetesSchedulesOptions): AgentMarks {
+  const api = kubeConfig.makeApiClient(CustomObjectsApi)
+  return {
+    async write(agentId: string, marks: SessionMarks) {
+      const none = marks.pinned.length + marks.unread.length === 0
+      await api.patchNamespacedCustomObject(
+        {
+          ...SANDBOXES,
+          namespace,
+          name: agentId,
+          body: {
+            metadata: {
+              annotations: {
+                [MARKS_ANNOTATION]: none ? null : JSON.stringify(marks),
+              },
+            },
+          },
+        },
+        setHeaderOptions("Content-Type", PatchStrategy.MergePatch)
+      )
     },
   }
 }

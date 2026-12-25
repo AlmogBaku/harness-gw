@@ -9,6 +9,7 @@ import { AcpRuntime } from "./adapter"
 import {
   createKubernetesDirectory,
   createKubernetesMaker,
+  createKubernetesMarks,
   createKubernetesSchedules,
 } from "./kubernetes"
 import { createSandboxdDialer, createSandboxdFiles } from "./sandboxd"
@@ -52,6 +53,7 @@ export async function createAcpRuntime(
     logger,
     clock: defaultClock,
     schedules: createKubernetesSchedules({ namespace: config.namespace }),
+    marks: createKubernetesMarks({ namespace: config.namespace }),
     open,
     ...(config.template
       ? {

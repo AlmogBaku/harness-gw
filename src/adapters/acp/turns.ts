@@ -98,6 +98,8 @@ type Turn = {
 export type AcpTurnsOptions = Readonly<{
   /** The connection to one Agent's agent program. */
   connection(agentId: string): AgentConnection
+  /** Hears each turn end, answered or failed. */
+  ended(agentId: string, sessionId: string): void
   clock: Clock
   logger: Logger
 }>
@@ -481,6 +483,7 @@ export class AcpTurns implements ServerTurnEngine {
     turn.queue.push(ending)
     turn.queue.close()
     this.#detach(turn)
+    this.#options.ended(turn.connection.agentId, turn.session.sessionId)
     // Whoever waits on an unanswered question reads on to the turn's end.
     const resumed = turn.resumed
     turn.resumed = undefined
