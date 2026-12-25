@@ -45,6 +45,7 @@ import {
 import { MAX_ARTIFACT_BYTES } from "../../core/artifact-path"
 import { AgentConnection } from "./agent-connection"
 import type {
+  AgentChats,
   AgentDirectory,
   AgentEntry,
   AgentFiles,
@@ -60,6 +61,7 @@ import {
   promptAttachments,
 } from "./attachments"
 import type { AgentDialer } from "./connection"
+import { ChatSessions } from "./chat-sessions"
 import { AcpRuntimeError, acpFailure } from "./failures"
 import { Marks } from "./marks"
 import { calledServers, createAcpMcpApps, type AcpMcpApps } from "./mcp-apps"
@@ -80,6 +82,8 @@ export const AGENT_READY_MS = 5 * 60_000
 /** The most schedules one Agent keeps. */
 export const MAX_SCHEDULES = 32
 
+/** The title a new chat Session gets. */
+const CHAT_TITLE = "Chats"
 const RUNTIME = { id: "acp", name: "ACP" }
 const MAX_HISTORY_PAGE = 500
 
@@ -101,6 +105,8 @@ export type AcpRuntimeOptions = Readonly<{
   creation?: Readonly<{ maker: AgentMaker }>
   /** Where the schedule tools keep schedules; without it, they are not served. */
   schedules?: AgentSchedules
+  /** Where each Agent's chat Session is kept; without it, none is opened. */
+  chats?: AgentChats
   /** Where the Sessions' pins and read state are kept. */
   marks: AgentMarks
   /** How the open-Session tool opens a Session; without it, it is not served. */
@@ -172,6 +178,7 @@ export class AcpRuntime implements ServerRuntime {
   readonly #invited = new Map<string, Promise<string>>()
   readonly #budget
   readonly #stopWatching: () => void
+  readonly #chats: ChatSessions | undefined
   #closing: Promise<void> | undefined
 
   constructor(options: AcpRuntimeOptions) {
@@ -203,6 +210,18 @@ export class AcpRuntime implements ServerRuntime {
       )
       this.#catalogChanged()
     })
+    if (options.chats)
+      this.#chats = new ChatSessions({
+        directory: options.directory,
+        chats: options.chats,
+        connection: (agentId) => this.#connection(agentId),
+        stored: async (agentId, sessionId) =>
+          Boolean(await this.#find(agentId, sessionId)),
+        create: (agentId, channels) =>
+          this.#createTitled(agentId, CHAT_TITLE, undefined, channels),
+        clock: options.clock,
+        logger: options.logger,
+      })
   }
 
   publicError(cause: unknown) {
@@ -253,7 +272,7 @@ export class AcpRuntime implements ServerRuntime {
       (await this.#connection(agentId).initialized()).capabilities ?? {}
     // A later visit finds the Session by its title.
     if (!session?.title) return undefined
-    const creating = this.#createInvited(
+    const creating = this.#createTitled(
       agentId,
       title,
       session.systemPrompt ? create.firstTurnInstruction : undefined
@@ -270,13 +289,19 @@ export class AcpRuntime implements ServerRuntime {
     }
   }
 
-  async #createInvited(agentId: string, title: string, instruction?: string) {
+  async #createTitled(
+    agentId: string,
+    title: string,
+    instruction?: string,
+    channels?: readonly string[]
+  ) {
     const connection = this.#connection(agentId)
     const { sessionId } = await connection.create(
       undefined,
       instruction
         ? { mode: "append", content: [{ type: "text", text: instruction }] }
-        : undefined
+        : undefined,
+      channels
     )
     await connection.request(methods.agent.session.setTitle, {
       sessionId,
@@ -762,6 +787,7 @@ export class AcpRuntime implements ServerRuntime {
   close() {
     this.#closing ??= Promise.resolve().then(async () => {
       this.#stopWatching()
+      this.#chats?.close()
       this.turns.dispose()
       await this.#marks.close()
       for (const connection of this.#connections.values()) connection.dispose()

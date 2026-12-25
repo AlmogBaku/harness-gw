@@ -5,6 +5,8 @@ import {
   AGENT_LABEL,
   createKubernetesDirectory,
   createKubernetesMaker,
+  CHAT_CHANNELS_ANNOTATION,
+  createKubernetesChats,
   createKubernetesMarks,
   createKubernetesSchedules,
   CREATOR_SESSION_ANNOTATION,
@@ -238,6 +240,25 @@ describe("createKubernetesMaker", () => {
       { agentId, creator: undefined, creatorSessionId: "session-7" },
     ])
   })
+})
+
+it("reads an Agent's chat channels, and keeps its chat Session beside them", async () => {
+  kubernetes.add(
+    sandbox("agent-one", {
+      annotations: { [CHAT_CHANNELS_ANNOTATION]: " plugin:a@m\n server:b " },
+    })
+  )
+  const listed = open()
+  const chats = createKubernetesChats({
+    namespace: NAMESPACE,
+    kubeConfig: kubernetes.kubeConfig,
+  })
+  await chats.keep("agent-one", "session-1")
+  await expect
+    .poll(listed.list)
+    .toMatchObject([
+      { chatChannels: ["plugin:a@m", "server:b"], chatSessionId: "session-1" },
+    ])
 })
 
 describe("createKubernetesSchedules", () => {

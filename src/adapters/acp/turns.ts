@@ -581,8 +581,10 @@ export class AcpTurns implements ServerTurnEngine {
       this.#idle.delete(key)
       if (this.#turns.has(key) || session.listener) return
       // Work the agent runs, in a turn of its own or in the background, a
-      // timer that may start some, and a watcher keep its Session open.
+      // timer that may start some, a chat channel, and a watcher keep its
+      // Session open.
       if (
+        session.channels.length > 0 ||
         session.background ||
         session.state !== "idle" ||
         session.timersUntil > this.#options.clock.now() ||

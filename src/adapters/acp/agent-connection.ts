@@ -20,7 +20,7 @@ import { Deadline, type Clock, type Logger } from "../../../lifecycle"
 import { createLink, type Link, type RetryBudget } from "../../core/link"
 import { ADAPTER_CALL_MS, LINK_WAIT_MS } from "../../core/limits"
 import type { SessionNotice } from "../../core/member"
-import type { AgentDirectory } from "./agents"
+import type { AgentDirectory, AgentEntry } from "./agents"
 import type { AgentDialer, AgentProcess } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
 import { dismissed } from "./requests"
@@ -92,6 +92,8 @@ export class OpenSession {
   background = false
   /** Until when, on the clock, a timer set inside may start a turn. */
   timersUntil = 0
+  /** The chat channels it listens to; one with any is never closed as idle. */
+  channels: readonly string[] = []
   listener: SessionListener | undefined
   /** The conversation of each child Session its turns spawned. */
   readonly children = new Map<string, Transcript>()
@@ -111,6 +113,25 @@ export class OpenSession {
     return transcript
   }
 }
+
+/**
+ * The setup option that has a Session listen to chat channels, read by the
+ * channels mod in the Agent's home. Every other Session of an Agent with
+ * channels gets `none`: each would start a channel of its own, and a chat
+ * service gives its messages to one connection.
+ */
+const listeningTo = (channels: readonly string[], agent?: AgentEntry) =>
+  agent?.chatChannels?.length
+    ? {
+        _meta: {
+          claudeCode: {
+            options: {
+              env: { CLAUDE_CHANNELS: channels.join(" ") || "none" },
+            },
+          },
+        },
+      }
+    : {}
 
 /** Whether a Session in `state` is in a turn. */
 const works = (state: string) =>
@@ -281,7 +302,8 @@ export class AgentConnection {
   /** Creates a Session on the agent, open on this connection. */
   async create(
     signal?: AbortSignal,
-    systemPrompt?: SystemPrompt
+    systemPrompt?: SystemPrompt,
+    channels: readonly string[] = []
   ): Promise<OpenSession> {
     const live = await this.#connected(signal)
     const caller: { sessionId?: string } = {}
@@ -299,6 +321,7 @@ export class AgentConnection {
           cwd: this.#options.folder,
           mcpServers: server ? [server.declaration] : [],
           ...(systemPrompt ? { systemPrompt } : {}),
+          ...listeningTo(channels, await this.#entry()),
         },
         signal
       )
@@ -309,6 +332,7 @@ export class AgentConnection {
     caller.sessionId = response.sessionId
     if (server) live.servers.set(response.sessionId, server)
     const session = new OpenSession(response.sessionId)
+    session.channels = channels
     session.configOptions = response.configOptions ?? []
     session.commands = response.availableCommands ?? []
     this.#open.set(session.sessionId, session)
@@ -319,7 +343,12 @@ export class AgentConnection {
   async fork(sessionId: string, signal?: AbortSignal): Promise<string> {
     const { sessionId: forked } = await this.request<{ sessionId: string }>(
       methods.agent.session.fork,
-      { sessionId, cwd: this.#options.folder, mcpServers: [] },
+      {
+        sessionId,
+        cwd: this.#options.folder,
+        mcpServers: [],
+        ...listeningTo([], await this.#entry()),
+      },
       signal
     )
     // The fork holds the conversation so far, which only its own replay
@@ -461,6 +490,9 @@ export class AgentConnection {
     this.#collecting.set(sessionId, session)
     try {
       const live = await this.#connected(signal)
+      const entry = await this.#entry()
+      if (entry?.chatSessionId === sessionId)
+        session.channels = entry.chatChannels ?? []
       let server = live.servers.get(sessionId)
       if (!server) {
         server = this.#serve(live, { sessionId })
@@ -477,6 +509,7 @@ export class AgentConnection {
           cwd: this.#options.folder,
           mcpServers: server ? [server.declaration] : [],
           replayFrom: { type: "start" },
+          ...listeningTo(session.channels, entry),
         },
         signal
       )
@@ -488,6 +521,12 @@ export class AgentConnection {
       if (this.#collecting.get(sessionId) === session)
         this.#collecting.delete(sessionId)
     }
+  }
+
+  async #entry() {
+    return (await this.#options.directory.list()).find(
+      ({ agentId }) => agentId === this.agentId
+    )
   }
 
   /** The live connection, waiting up to `LINK_WAIT_MS` for one to come up. */
@@ -534,10 +573,8 @@ export class AgentConnection {
   }
 
   async #connect(signal: AbortSignal, lost: (cause: unknown) => void) {
-    const { directory, agentId, dialer } = this.#options
-    const entry = (await directory.list()).find(
-      (agent) => agent.agentId === agentId
-    )
+    const { agentId, dialer } = this.#options
+    const entry = await this.#entry()
     if (!entry) throw new AcpRuntimeError("gone")
     if (!entry.host) throw new AcpRuntimeError("unavailable")
     const process = await dialer({ agentId, host: entry.host }, signal)

@@ -15,6 +15,7 @@ import { backoffDelay } from "../../../lifecycle"
 import { LINK_BACKOFF } from "../../core/limits"
 import { callEach } from "../../core/listeners"
 import type {
+  AgentChats,
   AgentDirectory,
   AgentEntry,
   AgentMaker,
@@ -38,6 +39,11 @@ export const CREATOR_SESSION_ANNOTATION = "harness-gw.dev/creator-session"
 export const SCHEDULES_ANNOTATION = "harness-gw.dev/schedules"
 /** The annotation holding its pinned and unread Sessions, as JSON. */
 export const MARKS_ANNOTATION = "harness-gw.dev/session-marks"
+
+/** The annotation holding an Agent's chat channels, separated by spaces. */
+export const CHAT_CHANNELS_ANNOTATION = "harness-gw.dev/chat-channels"
+/** The annotation naming the Session that listens to them. */
+export const CHAT_SESSION_ANNOTATION = "harness-gw.dev/chat-session"
 
 const AGENT_SELECTOR = `${AGENT_LABEL}=true`
 
@@ -128,6 +134,10 @@ function entryOf(object: unknown): AgentEntry | undefined {
   const host = ready ? status?.podIPs?.[0] : undefined
   const creatorSessionId = annotations[CREATOR_SESSION_ANNOTATION]
   const schedules = schedulesOf(annotations)
+  const chatChannels = (annotations[CHAT_CHANNELS_ANNOTATION] ?? "")
+    .split(/\s+/u)
+    .filter(Boolean)
+  const chatSessionId = annotations[CHAT_SESSION_ANNOTATION]
   const marks = annotated(marksSchema, annotations[MARKS_ANNOTATION])
   return {
     agentId: metadata.name,
@@ -138,6 +148,8 @@ function entryOf(object: unknown): AgentEntry | undefined {
     ...(annotations[ROLE_ANNOTATION] === "creator" && { creator: true }),
     ...(creatorSessionId && { creatorSessionId }),
     ...(schedules.length > 0 && { schedules }),
+    ...(chatChannels.length > 0 && { chatChannels }),
+    ...(chatSessionId && { chatSessionId }),
     ...(marks && { marks }),
   }
 }
@@ -452,6 +464,29 @@ export function createKubernetesMarks({
                 [MARKS_ANNOTATION]: none ? null : JSON.stringify(marks),
               },
             },
+          },
+        },
+        setHeaderOptions("Content-Type", PatchStrategy.MergePatch)
+      )
+    },
+  }
+}
+
+/** Keeps each Agent's chat Session in an annotation on its Sandbox. */
+export function createKubernetesChats({
+  namespace,
+  kubeConfig = defaultKubeConfig(),
+}: KubernetesSchedulesOptions): AgentChats {
+  const api = kubeConfig.makeApiClient(CustomObjectsApi)
+  return {
+    async keep(agentId, sessionId) {
+      await api.patchNamespacedCustomObject(
+        {
+          ...SANDBOXES,
+          namespace,
+          name: agentId,
+          body: {
+            metadata: { annotations: { [CHAT_SESSION_ANNOTATION]: sessionId } },
           },
         },
         setHeaderOptions("Content-Type", PatchStrategy.MergePatch)

@@ -17,6 +17,13 @@ export type AgentEntry = Readonly<{
   creatorSessionId?: string
   /** The times the gateway opens a Session on the Agent. */
   schedules?: readonly Schedule[]
+  /**
+   * The Claude Code channels the Agent's chat Session listens to, such as
+   * `plugin:telegram@claude-plugins-official`.
+   */
+  chatChannels?: readonly string[]
+  /** The Session that listens to them, once the gateway made one. */
+  chatSessionId?: string
   /** The marks last stored on the Agent, when it has any. */
   marks?: SessionMarks
 }>
@@ -57,6 +64,11 @@ export type AgentSchedules = Readonly<{
     agentId: string,
     change: (schedules: readonly Schedule[]) => readonly Schedule[]
   ): Promise<readonly Schedule[]>
+}>
+
+/** Keeps which Session is each Agent's chat Session. */
+export type AgentChats = Readonly<{
+  keep(agentId: string, sessionId: string): Promise<void>
 }>
 
 /** An Agent the create-Agent tool makes, as the creating Session asked for it. */
