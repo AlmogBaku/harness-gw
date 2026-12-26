@@ -329,10 +329,7 @@ export class AcpRuntime implements ServerRuntime {
         sessionDetail: up,
         sessionCreation: up,
         sessionTitle: up,
-        sessionArchival: {
-          status: "unavailable",
-          reason: "native-session-archive-unavailable",
-        },
+        sessionArchival: up,
         sessionPin: up,
         sessionDeletion: up,
         sessionTurn: up,
@@ -545,11 +542,14 @@ export class AcpRuntime implements ServerRuntime {
         this.#catalogChanged()
       return
     }
-    if (!("title" in patch)) throw new AcpRuntimeError("unsupported")
-    await this.#connection(agentId).request(methods.agent.session.setTitle, {
-      sessionId: providerSessionId,
-      title: patch.title,
-    })
+    const connection = this.#connection(agentId)
+    if ("archived" in patch)
+      await connection.archive(providerSessionId, patch.archived)
+    else
+      await connection.request(methods.agent.session.setTitle, {
+        sessionId: providerSessionId,
+        title: patch.title,
+      })
     this.#catalogChanged()
   }
 
@@ -1058,7 +1058,9 @@ export class AcpRuntime implements ServerRuntime {
       id: info.sessionId,
       agentId,
       ...(info.title ? { title: info.title.slice(0, 4096) } : {}),
-      archived: info.archived === true,
+      archived:
+        info.archived === true ||
+        this.#connection(agentId).archived(info.sessionId),
       ...this.#marks.of(agentId, info.sessionId),
       ...(updatedAt ? { updatedAt } : {}),
       ...this.#state(agentId, info.sessionId),
@@ -1072,6 +1074,7 @@ export class AcpRuntime implements ServerRuntime {
    */
   async #sessions(agentId: string, until?: string): Promise<Session[]> {
     const connection = this.#connection(agentId)
+    const { capabilities } = await connection.initialized()
     const sessions: Session[] = []
     const cursors = new Set<string>()
     let cursor: string | undefined
@@ -1081,6 +1084,7 @@ export class AcpRuntime implements ServerRuntime {
         nextCursor?: string | null
       }>(methods.agent.session.list, {
         cwd: this.#options.folder,
+        ...(capabilities?.session?.archive ? { archived: "include" } : {}),
         ...(cursor ? { cursor } : {}),
       })
       for (const info of page.sessions) {

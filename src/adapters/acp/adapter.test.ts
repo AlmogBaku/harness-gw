@@ -336,6 +336,49 @@ describe("ACP runtime", () => {
     }
   })
 
+  it("keeps an archived Session archived through a prompt, until it is unarchived", async () => {
+    const agent = fakeAgent()
+    const idle: (() => void)[] = []
+    const runtime = runtimeOn(agent, {
+      clock: {
+        ...defaultClock,
+        setTimeout: (callback, ms) =>
+          ms === SESSION_IDLE_MS
+            ? idle.push(callback)
+            : defaultClock.setTimeout(callback, ms),
+      },
+    })
+    const sessionId = agent.session()
+    const listed = async () =>
+      (await runtime.getSession(FAKE_AGENT_ID, sessionId)).archived
+    const run = async () => {
+      const handle = await runtime.turns.start(scopeOf(sessionId), {
+        turnId: "turn-1",
+        messageId: "user-1",
+        prompt: "Go.",
+      })
+      await agent.finish()
+      await handle.settled
+    }
+    try {
+      await run()
+      await runtime.updateSession(FAKE_AGENT_ID, sessionId, { archived: true })
+      expect(agent.archived(sessionId)).toBe(true)
+
+      // The agent unarchives it at the prompt, and its close archives it again.
+      await run()
+      expect(agent.archived(sessionId)).toBe(false)
+      expect(await listed()).toBe(true)
+      for (const close of idle.splice(0)) close()
+      await expect.poll(() => agent.archived(sessionId)).toBe(true)
+
+      await runtime.updateSession(FAKE_AGENT_ID, sessionId, { archived: false })
+      expect(await listed()).toBe(false)
+    } finally {
+      await runtime.close()
+    }
+  })
+
   it("keeps pins and read state on the Agent, across a gateway restart", async () => {
     const agent = fakeAgent()
     const sessionId = agent.session()
