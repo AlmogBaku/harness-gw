@@ -40,6 +40,8 @@ type StoredSession = {
   tools?: readonly string[]
   updatedAt: string
   updates: SessionUpdate[]
+  /** The updates of each child Session its turns spawned. */
+  childUpdates: { childId: string; update: Record<string, unknown> }[]
   model: string
   effort: string
   mode: string
@@ -189,6 +191,10 @@ export function fakeAgent({
   let running: Running | undefined
   const prompts: ContentBlock[][] = []
   const cancels: (() => void)[] = []
+  /** What each Session's states list as its background work. */
+  const background = new Map<string, Record<string, unknown>[]>()
+  /** Each child or terminal the gateway asked to stop. */
+  const stops: string[] = []
   const early: unknown[] = []
 
   const mcp = new McpOverAcpCaller()
@@ -200,6 +206,7 @@ export function fakeAgent({
       sessionId: id(prefix),
       updatedAt: now(),
       updates: [],
+      childUpdates: [],
       model: "default",
       effort: "low",
       mode: "default",
@@ -270,6 +277,8 @@ export function fakeAgent({
     for (const update of session.updates)
       if (!(update as { _meta?: { mcpApp?: unknown } })._meta?.mcpApp)
         await send(connection, session.sessionId, update)
+    for (const { childId, update } of session.childUpdates)
+      await send(connection, childId, update)
   }
 
   function running_() {
@@ -433,11 +442,17 @@ export function fakeAgent({
         await send(connection, session.sessionId, {
           sessionUpdate: "state_update",
           state: "running",
+          background: background.get(session.sessionId) ?? [],
         })
         running = { sessionId: session.sessionId, replies: 0, connection }
         return { messageId }
       })
-      .onNotification(methods.agent.session.cancel, () => {
+      .onRequest(methods.agent.terminal.cancel, ({ params }) => {
+        stops.push(params.terminalId)
+        return {}
+      })
+      .onNotification(methods.agent.session.cancel, ({ params }) => {
+        if (!sessions.has(params.sessionId)) stops.push(params.sessionId)
         for (const wake of cancels.splice(0)) wake()
       })
       .onRequest(
@@ -707,8 +722,28 @@ export function fakeAgent({
     },
     /** Sends an update of another Session, as a child the turn spawned. */
     async childUpdate(childId: string, update: Record<string, unknown>) {
-      await send(running_().connection, childId, update)
+      const { sessionId, connection } = running_()
+      stored(sessionId).childUpdates.push({ childId, update })
+      await send(connection, childId, update)
     },
+    /** Sends one update between turns, of the Session or of `childId`. */
+    async late(
+      sessionId: string,
+      update: Record<string, unknown>,
+      childId = sessionId
+    ) {
+      await send(openOn.get(sessionId)!, childId, update)
+    },
+    /** Lists the Session's background work, in its state said again. */
+    async list(sessionId: string, items: Record<string, unknown>[]) {
+      background.set(sessionId, items)
+      await this.late(sessionId, {
+        sessionUpdate: "state_update",
+        state: running?.sessionId === sessionId ? "running" : "idle",
+        background: items,
+      })
+    },
+    stops: () => [...stops],
     /** Spawns a child Session in the running turn, which says one thing. */
     async spawnChild(childId: string) {
       await this.update({
@@ -770,6 +805,7 @@ export function fakeAgent({
         sessionUpdate: "state_update",
         state: "idle",
         stopReason,
+        background: background.get(turn.sessionId) ?? [],
         usage: { inputTokens: 1_000, outputTokens: 200, totalTokens: 1_200 },
       })
     },

@@ -193,7 +193,9 @@ export class AcpRuntime implements ServerRuntime {
     this.mcpApps = createAcpMcpApps({
       connection: (agentId) => this.#connection(agentId),
       transcript: ({ agentId, providerSessionId }) =>
-        this.#transcript(agentId, providerSessionId),
+        this.#conversation(agentId, providerSessionId).then(
+          ({ transcript }) => transcript
+        ),
       release: (connection, session) => this.turns.release(connection, session),
       logger: options.logger,
     })
@@ -429,7 +431,7 @@ export class AcpRuntime implements ServerRuntime {
       offset < 0
     )
       throw new AcpRuntimeError("invalid_request")
-    const transcript = await this.#transcript(agentId, providerSessionId)
+    const { transcript } = await this.#conversation(agentId, providerSessionId)
     const messages = transcript.messages()
     // Offsets count back from the newest message, and a page that stops
     // short of the start begins at its first user message, so no turn splits.
@@ -469,17 +471,14 @@ export class AcpRuntime implements ServerRuntime {
     })
   }
 
-  /** A child's conversation, held while its parent is open. */
+  /** A child's conversation, as its parent's holds it, open or stored. */
   async childHistory(
     agentId: string,
     providerSessionId: string,
     childSessionId: string
   ): Promise<SessionHistoryResponse> {
-    await this.#agent(agentId)
-    const child = this.#connections
-      .get(agentId)
-      ?.opened(providerSessionId)
-      ?.children.get(childSessionId)
+    const { children } = await this.#conversation(agentId, providerSessionId)
+    const child = children.get(childSessionId)
     if (!child) throw new AcpRuntimeError("unavailable")
     const messages = child.messages().slice(-MAX_HISTORY_PAGE)
     return SessionHistoryResponseSchema.parse({
@@ -1117,11 +1116,11 @@ export class AcpRuntime implements ServerRuntime {
    * The Session's conversation: the copy an open Session holds, else the
    * agent's stored one, read without opening it.
    */
-  async #transcript(agentId: string, sessionId: string) {
+  async #conversation(agentId: string, sessionId: string) {
     await this.#agent(agentId)
     const connection = this.#connection(agentId)
     const open = connection.opened(sessionId)
-    if (open) return open.transcript
+    if (open) return open
     if (!readsStoredSessions(await connection.initialized()))
       throw new AcpRuntimeError("unsupported")
     return connection.read(sessionId)

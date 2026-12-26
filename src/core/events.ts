@@ -432,6 +432,8 @@ export const OwnTurnEventSchema = z.discriminatedUnion("kind", [
     title: z.string().optional(),
     description: z.string().optional(),
     status: z.enum(ChildSessionStatus).optional(),
+    /** No foreground work waits on it, though no call says so by returning. */
+    detached: z.boolean().optional(),
     /** The runtime stops this child's work alone. */
     cancellable: z.boolean().optional(),
     model: z.string().min(1).optional(),
