@@ -6,8 +6,11 @@ import {
 
 import type { Clock, Logger } from "../../../lifecycle"
 import {
+  ChildSessionStatus,
+  isChildTurnEvent,
   isRepliesTurn,
   TurnEventKind,
+  withoutOutput,
   type RequestReply,
   type TurnEvent,
   type TurnInput,
@@ -33,6 +36,7 @@ import { AcpAttachmentStage } from "./attachments"
 import { AcpRuntimeError } from "./failures"
 import { LiveTurn } from "./live"
 import { askedCall, dismissed, mapAsk, type MappedAsk } from "./requests"
+import { workId } from "./transcript"
 
 /** How long a Session stays open on its agent after its last turn ended. */
 export const SESSION_IDLE_MS = 15 * 60_000
@@ -42,6 +46,9 @@ const STEER_ANSWER_MS = 1_000
 
 /** ACP's rewind, newer than the pinned SDK's method list. */
 const REWIND = "session/rewind"
+
+/** JSON-RPC's refusal of a request that names nothing it can act on. */
+const INVALID_PARAMS = -32602
 
 /** One turn's events, read by the coordinator across the turn's waits. */
 class TurnQueue implements AsyncIterable<TurnEvent> {
@@ -290,6 +297,50 @@ export class AcpTurns implements ServerTurnEngine {
     }
   }
 
+  /**
+   * Reports each child and terminal that outlived its turn, with the latest
+   * output of a terminal, to a Session's new watcher.
+   */
+  async readTerminals(scope: SessionScope) {
+    for (const work of this.#opened(scope)?.outlived.values() ?? [])
+      work.restate()
+  }
+
+  async stopChild(scope: SessionScope, childSessionId: string) {
+    if (this.#opened(scope)?.outlived.has(childSessionId))
+      await this.#cancelChild(scope.agentId, childSessionId)
+  }
+
+  async stopTerminal(scope: SessionScope, terminalId: string) {
+    const session = this.#opened(scope)
+    if (!session?.background.some((item) => workId(item) === terminalId)) return
+    try {
+      await this.#options
+        .connection(scope.agentId)
+        .request(methods.agent.terminal.cancel, {
+          sessionId: session.sessionId,
+          terminalId,
+        })
+    } catch (error) {
+      // An ended process stays listed until its last output is out, and the
+      // agent refuses to stop it.
+      if (!(error instanceof RequestError && error.code === INVALID_PARAMS))
+        throw error
+    }
+  }
+
+  #opened(scope: SessionScope) {
+    return this.#options
+      .connection(scope.agentId)
+      .opened(scope.providerSessionId)
+  }
+
+  #cancelChild(agentId: string, childSessionId: string) {
+    return this.#options
+      .connection(agentId)
+      .notify(methods.agent.session.cancel, { sessionId: childSessionId })
+  }
+
   /** Shows a notice of the agent's to whoever has the Session open. */
   notice(agentId: string, providerSessionId: string, notice: SessionNotice) {
     const watchers = this.#watchers.get(turnKey({ agentId, providerSessionId }))
@@ -357,10 +408,11 @@ export class AcpTurns implements ServerTurnEngine {
       settled: turn.settled,
       stop: () => this.#stop(turn),
       steer: ({ text }) => this.#steer(turn, text),
-      stopChild: (childSessionId) =>
-        connection.notify(methods.agent.session.cancel, {
-          sessionId: childSessionId,
-        }),
+      stopChild: async (childSessionId) => {
+        // One of an earlier turn is stopped by the engine's own `stopChild`.
+        if (!turn.session.outlived.has(childSessionId))
+          await this.#cancelChild(connection.agentId, childSessionId)
+      },
       // A lost connection ends the agent program, so no position outlives it.
       recoveryPosition: () => undefined,
       ...(stored ? { stored } : {}),
@@ -548,11 +600,49 @@ export class AcpTurns implements ServerTurnEngine {
     turn.queue.close()
     this.#detach(turn)
     this.#options.ended(turn.connection.agentId, turn.session.sessionId)
+    this.#outlive(turn)
     // Whoever waits on an unanswered question reads on to the turn's end.
     const resumed = turn.resumed
     turn.resumed = undefined
     resumed?.()
     this.release(turn.connection, turn.session)
+  }
+
+  /**
+   * Hands the Session's watchers the work the agent lists as `turn` ends: from
+   * here on it reports to them, under this turn, whichever turn runs.
+   */
+  #outlive(turn: Turn) {
+    const { session, live } = turn
+    const show = (events: readonly TurnEvent[]) => {
+      for (const watcher of [...(this.#watchers.get(turn.key) ?? [])])
+        for (const event of events)
+          if (isChildTurnEvent(event)) watcher.onChild?.(turn.turnId, event)
+          else if (event.kind === TurnEventKind.TerminalOutput)
+            watcher.onTerminal?.(turn.turnId, event)
+    }
+    for (const id of session.background.map(workId)) {
+      const report = live.standing(id)
+      if (!report || session.outlived.has(id)) continue
+      const isChild = report.kind === TurnEventKind.ChildSessionUpdated
+      session.outlived.set(id, {
+        update: (update, childSessionId) =>
+          show(
+            childSessionId
+              ? live.child(childSessionId, update)
+              : live.own(update).events
+          ),
+        restate: () => show([live.standing(id)!]),
+        // It ended with the agent program.
+        dropped: () =>
+          show([
+            isChild
+              ? { ...report, status: ChildSessionStatus.Failed }
+              : { ...withoutOutput(report), exit: {} },
+          ]),
+      })
+      show([isChild ? report : withoutOutput(report)])
+    }
   }
 
   #detach(turn: Turn) {
@@ -583,7 +673,7 @@ export class AcpTurns implements ServerTurnEngine {
       // Work the agent runs, in a turn of its own or in the background, a
       // timer that may start some, and a watcher keep its Session open.
       if (
-        session.background ||
+        session.background.length > 0 ||
         session.state !== "idle" ||
         session.timersUntil > this.#options.clock.now() ||
         this.#watchers.has(key)

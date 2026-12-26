@@ -247,7 +247,7 @@ type WorkStep = {
   turnId: string
   step: ChildReport | TerminalTurnEvent
   toolCallId: string | undefined
-  /** It came between turns, which detaches it. */
+  /** It came between turns, or says it is detached, which detaches it. */
   betweenTurns: boolean
   /** Whether it still runs, where the step says. */
   stillRuns: boolean | undefined
@@ -2178,7 +2178,7 @@ class Membership {
           turnId: shown.stream.turnId,
           step: report,
           toolCallId,
-          betweenTurns: shown.background === true,
+          betweenTurns: shown.background === true || report.detached === true,
           stillRuns: status === undefined ? undefined : runs(report),
           shown: written,
         }

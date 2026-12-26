@@ -13,6 +13,7 @@ runWireContract(
   () => {
     const agent = fakeAgent()
     let replies = 0
+    const childReads: string[] = []
     const reply = () => `wire-reply-${(replies += 1)}`
     return {
       config: {
@@ -24,6 +25,11 @@ runWireContract(
       },
       runtimeFactory: async (config, limits, { logger }) => {
         const runtime = runtimeOn(agent, { logger })
+        const childHistory = runtime.childHistory.bind(runtime)
+        runtime.childHistory = (agentId, sessionId, childId) => {
+          childReads.push(childId)
+          return childHistory(agentId, sessionId, childId)
+        }
         return coordinatedRuntime(
           config.id,
           { runtime, close: () => runtime.close() },
@@ -182,12 +188,74 @@ runWireContract(
           })
           return childId
         },
+        async spawnBackgroundChild() {
+          const sessionId = agent.running()!
+          const childId = await agent.spawnChild(`child-${reply()}`)
+          await agent.list(sessionId, [
+            { type: "subagent", sessionId: childId },
+          ])
+          return {
+            childId,
+            async finish() {
+              const state = { state: "idle", stopReason: "end_turn" }
+              await agent.late(sessionId, {
+                sessionUpdate: "subagent_update",
+                sessionId: childId,
+                state,
+              })
+              await agent.late(
+                sessionId,
+                { sessionUpdate: "state_update", ...state },
+                childId
+              )
+              await agent.list(sessionId, [])
+            },
+          }
+        },
+        async startProcess(command) {
+          const sessionId = agent.running()!
+          const terminalId = `${reply()}-bash`
+          await agent.update({
+            sessionUpdate: "terminal_update",
+            terminalId,
+            command,
+          })
+          await agent.update({
+            sessionUpdate: "tool_call_update",
+            toolCallId: terminalId,
+            name: "Bash",
+            title: command,
+            kind: "execute",
+            status: "completed",
+            content: [{ type: "terminal", terminalId }],
+          })
+          await agent.list(sessionId, [{ type: "terminal", terminalId }])
+          return {
+            terminalId,
+            write: (text) =>
+              agent.late(sessionId, {
+                sessionUpdate: "terminal_output_chunk",
+                terminalId,
+                data: Buffer.from(text).toString("base64"),
+              }),
+            async exit(exitCode) {
+              await agent.late(sessionId, {
+                sessionUpdate: "terminal_update",
+                terminalId,
+                exitStatus: { exitCode },
+              })
+              await agent.list(sessionId, [])
+            },
+          }
+        },
         compact: () => agent.compact(`compaction-${reply()}`),
       },
-      // The agent finds an invited Session by its title.
-      async invite(ref, said) {
+      // The agent finds an invited Session by its title, once it holds a message.
+      async invite(ref, said = ["Welcome."]) {
         return agent.storeSession(inviteSessionKey(ref), said)
       },
+      childReads: (childId) =>
+        childReads.filter((read) => read === childId).length,
       rewinds: () => agent.rewinds(),
       discards: () => agent.closes(),
     }
@@ -197,14 +265,6 @@ runWireContract(
       heldAndLostQuestions:
         "capability: the agent program ends with its connection, so no question outlives a gateway",
       quietStreamPassedThrough: "capability: the agent has no quieter stream",
-      backgroundListedOnEveryState:
-        "pending: children that outlive their turn are not followed yet",
-      terminalListedUntilExit:
-        "pending: processes that outlive their turn are not followed yet",
-      backgroundTerminalMasked:
-        "pending: processes that outlive their turn are not followed yet",
-      childHiddenFromGuest:
-        "pending: children that outlive their turn are not followed yet",
     },
   }
 )
