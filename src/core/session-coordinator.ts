@@ -1454,9 +1454,10 @@ export class SessionCoordinator {
   }
 
   /**
-   * The live turn a cursorless follow replays from its first event, and the
-   * ids of the messages and tool calls that replay carries: a view rebuilt
-   * from history leaves those rows to the replay, so each shows once.
+   * The live turn a cursorless follow replays from its first event, the ids
+   * of the messages and tool calls that replay carries, and the texts of its
+   * accepted steers: a view rebuilt from history leaves those rows to the
+   * replay, and skips the steers it already shows, so each shows once.
    */
   replayStart(scope: Pick<SessionScope, "agentId" | "providerSessionId">) {
     const segment = this.#executions.get(scopeKey(scope))?.segment
@@ -1467,6 +1468,9 @@ export class SessionCoordinator {
       ...(segment.continues ? { continues: segment.continues } : {}),
       ids: new Set(
         segment.journal.entries.flatMap(({ value }) => rowIds(value))
+      ),
+      steers: segment.journal.entries.flatMap(({ value: { event } }) =>
+        event.kind === TurnEventKind.SteerAccepted ? [event.text] : []
       ),
     }
   }

@@ -22,16 +22,33 @@ export function lastPromptIndex(history: SessionHistoryResponse) {
 }
 
 /**
- * How many of the live turn's steer acknowledgements this history already carried
- * as user turns. Only the corrections after the running turn's prompt count: the
- * provider cannot persist another prompt while a turn runs, so every flagged
- * user turn beyond the last plain one belongs to the turn the journal replays.
+ * How many of `steers`, the texts of the acknowledgements the live turn's
+ * replay carries, this history already shows as corrections. They are matched
+ * by text, because the page may also end in an earlier turn's corrections: a
+ * turn the provider started on its own leaves no prompt to tell them apart.
  */
-export function persistedCorrections(history: SessionHistoryResponse) {
-  // No plain prompt in the page leaves every flagged turn to count.
-  return history.messages
+export function persistedCorrections(
+  history: SessionHistoryResponse,
+  steers: readonly string[]
+) {
+  const shown = history.messages
     .slice(lastPromptIndex(history) + 1)
-    .filter((message) => message.role === "user").length
+    .flatMap((message) =>
+      message.role === "user" && isCorrection(message)
+        ? [
+            message.content
+              .flatMap((part) => (part.type === "text" ? [part.text] : []))
+              .join("\n")
+              .trim(),
+          ]
+        : []
+    )
+  return steers.filter((steer) => {
+    const index = shown.indexOf(steer.trim())
+    if (index < 0) return false
+    shown.splice(index, 1)
+    return true
+  }).length
 }
 
 /**

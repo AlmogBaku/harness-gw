@@ -2957,6 +2957,7 @@ class Membership {
       ...replay,
       history: withoutLiveRows(history, shown.ids),
       cut: shown.turnId,
+      steers: shown.steers,
     }
   }
 
@@ -2988,7 +2989,10 @@ class Membership {
     try {
       // Counted on the authoritative page, before a member's stack rebuilds
       // its messages: a guest's projection keeps no user-turn metadata.
-      const corrections = persistedCorrections(replay.history)
+      const corrections = persistedCorrections(
+        replay.history,
+        "steers" in replay ? replay.steers : []
+      )
       await this.#showHistory(replay.history)
       return { ...replay, corrections }
     } catch (cause) {
