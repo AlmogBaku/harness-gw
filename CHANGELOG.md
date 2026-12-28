@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.2](https://github.com/AlmogBaku/harness-gw/compare/v1.3.1...v1.3.2) (2026-12-28)
+
+
+### Bug Fixes
+
+* **acp:** show a steer sent into a turn the provider started itself ([6248690](https://github.com/AlmogBaku/harness-gw/commit/624869052aea4d695d38d98342bbd59e44846386))
+* **acp:** show a steer sent into a turn the provider started itself ([0b9736d](https://github.com/AlmogBaku/harness-gw/commit/0b9736ddffac3b6836ca24ad3eeb993dd56060ac))
+
 ## [1.3.1](https://github.com/AlmogBaku/harness-gw/compare/v1.3.0...v1.3.1) (2026-12-28)
 
 
