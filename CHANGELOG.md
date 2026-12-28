@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.1](https://github.com/AlmogBaku/harness-gw/compare/v1.3.0...v1.3.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **hermes:** never sweep a Session a client is on ([1ab2030](https://github.com/AlmogBaku/harness-gw/commit/1ab2030a6238afe660492fd0505d8f2876c6bb37))
+* **hermes:** never sweep a Session a client is on ([9196a1d](https://github.com/AlmogBaku/harness-gw/commit/9196a1d41725199e51733dff2832e10da9e566d1))
+
 ## [1.3.0](https://github.com/AlmogBaku/harness-gw/compare/v1.2.2...v1.3.0) (2026-12-26)
 
 
