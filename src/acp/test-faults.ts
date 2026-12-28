@@ -37,6 +37,7 @@ const SYNC_OPERATIONS: Record<SyncOperation, true> = {
   resolveProviderSessionId: true,
   publicError: true,
   subscribeTurns: true,
+  watchSessionUse: true,
 }
 
 type GoneSession = Pick<SessionScope, "sessionId" | "providerSessionId">

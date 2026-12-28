@@ -38,6 +38,14 @@ export type SessionScope = {
   sessionId: SessionId
 }
 
+/** What the coordinator knows of a Session that its runtime cannot see. */
+export type SessionUse = {
+  /** Someone is on the Session, or the coordinator frees it itself. */
+  inUse(scope: Pick<SessionScope, "agentId" | "providerSessionId">): boolean
+  /** Tells everyone on the Session it is gone, when `cause` says it is. */
+  endIfGone(scope: SessionScope, cause: unknown): boolean
+}
+
 /** Exactly one Session field a write changes, as the wire request carries it. */
 export type SessionPatch =
   | { title: string }
@@ -487,6 +495,13 @@ export interface ServerRuntime {
     agentId: string,
     providerSessionId: ProviderSessionId
   ): Promise<boolean>
+  /**
+   * Hands the runtime what the coordinator knows of its Sessions, once, before
+   * any request. A runtime that frees leftover Sessions by itself leaves every
+   * one in use, and reports one it freed while someone joined it. Absent where
+   * the runtime frees none by itself.
+   */
+  watchSessionUse?(use: SessionUse): void
   workspaceCapabilities(
     agentId: string,
     publicSessionId: string

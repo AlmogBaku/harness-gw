@@ -34,6 +34,7 @@ export function coordinatedRuntime(
     maxSubscriberBytes: limits.subscriberBytes,
     logger,
   })
+  runtime.watchSessionUse?.(sessions)
   let closing: Promise<void> | undefined
   return {
     id,

@@ -1773,6 +1773,14 @@ export class SessionCoordinator {
   }
 
   /**
+   * Whether a membership is on the Session, or it is this coordinator's own to
+   * discard: a runtime's clean-up leaves it alone.
+   */
+  inUse(scope: Pick<SessionScope, "agentId" | "providerSessionId">) {
+    return this.#holders.has(scopeKey(scope)) || this.unprompted(scope)
+  }
+
+  /**
    * Holds a Session for one membership, of either listener, until the
    * returned release: a held Session is never discarded. The last release
    * of an unprompted one starts its idle window.
