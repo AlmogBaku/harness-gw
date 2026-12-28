@@ -118,6 +118,7 @@ import {
   type ServerRuntime,
   type ServerRuntimeTranslation,
   type SessionPatch,
+  type SessionUse,
 } from "../../core/runtime"
 import { failureOf, publicFailure, TURN_FAILURES } from "../../core/failures"
 import { READY_LINK, type ServerLink } from "../../core/link"
@@ -766,6 +767,8 @@ export class HermesServerAdapter implements ServerRuntime {
   readonly #idleMs: number
   /** When each Agent's leftovers were last swept, on `#clock`. */
   readonly #sweptAt = new Map<string, number>()
+  /** Who is on each Session, which a sweep spares; set by the coordinator. */
+  #sessionUse: SessionUse | undefined
   readonly interactions: HermesInteractions
   /** The typed native turn boundary; `run-native.ts` owns every native outcome. */
   readonly native: HermesNativeRuntime
@@ -3199,6 +3202,22 @@ export class HermesServerAdapter implements ServerRuntime {
     return true
   }
 
+  watchSessionUse(use: SessionUse) {
+    this.#sessionUse = use
+  }
+
+  /**
+   * Whether anything here is on the Session. An attachment alone does not
+   * tell: it is let go of after an idle window, while a browser may keep an
+   * unsent draft open on its Session for hours.
+   */
+  #inUse(scope: HermesAttachmentScope) {
+    return (
+      this.#attachments.holds(scope) ||
+      this.#sessionUse?.inUse(this.#turnScope(scope)) === true
+    )
+  }
+
   /**
    * Starts, once the list read that found them has answered, the eviction of
    * an Agent's leftovers: Sessions this gateway created that nothing used and
@@ -3211,7 +3230,11 @@ export class HermesServerAdapter implements ServerRuntime {
     const now = this.#clock.now()
     const last = this.#sweptAt.get(profile)
     if (last !== undefined && now - last < this.#idleMs) return
-    const due = unused.filter((row) => this.#leftOver(row))
+    const due = unused.filter(
+      (row) =>
+        this.#leftOver(row) &&
+        !this.#inUse(this.#scope(profile, trimmedText(row.id)!))
+    )
     if (due.length === 0) return
     this.#sweptAt.set(profile, now)
     this.#sweep(profile, due.slice(0, SWEEP_LIMIT)).catch((error: unknown) =>
@@ -3249,13 +3272,13 @@ export class HermesServerAdapter implements ServerRuntime {
     for (const row of rows) {
       const scope = this.#scope(profile, trimmedText(row.id)!)
       try {
-        if (this.#attachments.holds(scope)) continue
+        if (this.#inUse(scope)) continue
         const resumed: unknown = await this.transport.request(
           "session.resume",
           { omit_messages: true, ...sessionParams(scope) }
         )
         if (this.#attachments.holds(scope)) continue
-        if (!sweptLeftover(resumed)) {
+        if (this.#inUse(scope) || !sweptLeftover(resumed)) {
           await this.#releaseSwept(scope, resumed)
           continue
         }
@@ -3264,6 +3287,12 @@ export class HermesServerAdapter implements ServerRuntime {
         )
         this.#forgetDeleted(profile, scope.providerSessionId)
         this.turns.forgetSession(scope)
+        // One joined while its delete ran hears it is gone.
+        if (this.#inUse(scope))
+          this.#sessionUse?.endIfGone(
+            this.#turnScope(scope),
+            new HermesSessionNotFoundError()
+          )
         this.#log?.info(
           { profile, sessionId: scope.providerSessionId },
           "hermes.session.swept"

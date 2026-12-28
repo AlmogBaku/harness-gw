@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it, onTestFinished, vi } from "vitest"
 import type { AgentUpdatePatch } from "../../../protocol"
 
 import {
@@ -32,6 +32,7 @@ import {
 } from "./test-utils/fake-hermes"
 import { useFakeClock } from "../../../test/support/fake-clock"
 import { captureLogs } from "../../../test/support/log-capture"
+import { coordinatedRuntime } from "../create-coordinator"
 import { until } from "../../core/runtime-contract"
 import { PendingRequestKind, TurnEventKind } from "../../core/events"
 import { CONCEALED_FRAME } from "./guest-setup"
@@ -2777,6 +2778,60 @@ describe("Hermes server adapter", () => {
       expect(
         router.calls("session.detach").map(({ params }) => params.session_id)
       ).toEqual(["pending", "running", "editor"])
+    })
+
+    it("leaves a Session someone is on, however long unused, and tells whoever joins one mid-delete that it is gone", async () => {
+      const clock = useFakeClock()
+      const old = Date.now() / 1000 - 600
+      const unused = (id: string) =>
+        emptyRow(id, {
+          source: "local",
+          created_source: "acp",
+          started_at: old,
+          last_active: old,
+        })
+      let joinMidDelete = () => {}
+      const { adapter, deleted, resumed, logs } = leftovers(
+        [unused("open"), unused("left")],
+        { open: own("open"), left: own("left") },
+        () => {
+          joinMidDelete()
+          return 200
+        }
+      )
+      const { sessions, close } = coordinatedRuntime(
+        "hermes",
+        { runtime: adapter, close: async () => {} },
+        {
+          activeExecutions: 8,
+          guestActiveExecutions: 8,
+          operatorEventPeers: 8,
+          subscriberEvents: 32,
+          subscriberBytes: 256 * 1024,
+        },
+        logs.logger
+      )
+      onTestFinished(() => close())
+      const openGone = vi.fn()
+      const leftGone = vi.fn()
+      sessions.hold(researcherScope("open"))
+      sessions.subscribeReadings(researcherScope("open"), "member-1", {
+        gone: openGone,
+      })
+      joinMidDelete = () => {
+        sessions.hold(researcherScope("left"))
+        sessions.subscribeReadings(researcherScope("left"), "member-2", {
+          gone: leftGone,
+        })
+      }
+
+      await adapter.listSessions("researcher", 50, 0)
+      await clock.advance(0)
+
+      expect(resumed()).toEqual(["left"])
+      expect(deleted()).toEqual(["/api/sessions/left"])
+      expect(openGone).not.toHaveBeenCalled()
+      expect(leftGone).toHaveBeenCalledTimes(1)
     })
 
     it("sweeps an Agent once per idle window, never holding the list's answer, and tries a refused delete again next window", async () => {
