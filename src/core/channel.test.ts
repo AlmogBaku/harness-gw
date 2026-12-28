@@ -1203,7 +1203,7 @@ function drivenMember(
     state: "running",
     turnId: "turn-1",
     through: 1,
-    replayStart: undefined as { turnId: string; ids: Set<string> } | undefined,
+    replayStart: undefined as ReturnType<SessionCoordinator["replayStart"]>,
   }
   const follows: ReturnType<typeof controlledSubscription>[] = []
   const calls = { recover: 0, history: 0 }
@@ -1543,7 +1543,11 @@ describe("a membership's closing state", () => {
     const unblock = member.slowAt(2)
     first.push(turnEvent(2, chunkAt(2, "One").event))
     await clock.advance(0)
-    member.turn.replayStart = { turnId: "turn-1", ids: new Set() }
+    member.turn.replayStart = {
+      turnId: "turn-1",
+      ids: new Set(),
+      steers: [],
+    }
     const second = member.follow(2)
     second.push(
       turnEvent(1, { kind: TurnEventKind.TurnStarted }),

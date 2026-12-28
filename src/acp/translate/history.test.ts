@@ -635,33 +635,31 @@ const agent = {
 }
 
 describe("persistedCorrections", () => {
-  const of = (messages: SessionHistoryResponse["messages"]) =>
-    persistedCorrections({ ...history, messages })
+  const of = (
+    messages: SessionHistoryResponse["messages"],
+    steers: readonly string[]
+  ) => persistedCorrections({ ...history, messages }, steers)
 
-  it("counts nothing when no turn is flagged", () => {
-    expect(of([user("u1", "Summarize"), agent])).toBe(0)
-  })
-
-  it("counts every correction the running turn's prompt collected", () => {
-    expect(of([user("u1", "Summarize"), user("u2", "Shorter", true)])).toBe(1)
-    expect(
-      of([
-        user("u1", "Summarize"),
-        user("u2", "Shorter", true),
-        user("u3", "And bullet it", true),
-      ])
-    ).toBe(2)
+  it("counts each steer the page shows as a correction once", () => {
+    const messages = [
+      user("u1", "Summarize"),
+      user("u2", "Shorter", true),
+      user("u3", "And bullet it", true),
+    ]
+    expect(of(messages, ["Shorter", "And bullet it"])).toBe(2)
+    expect(of(messages, ["Shorter", "Shorter"])).toBe(1)
+    expect(of([user("u1", "Summarize"), agent], ["Shorter"])).toBe(0)
   })
 
   it("ignores a correction an earlier turn already settled", () => {
-    expect(
-      of([
-        user("u1", "Summarize"),
-        user("u2", "Shorter", true),
-        agent,
-        user("u3", "Now the appendix"),
-      ])
-    ).toBe(0)
+    const settled = [
+      user("u1", "Summarize"),
+      user("u2", "Shorter", true),
+      agent,
+    ]
+    // The next turn's prompt closes it, and a turn with none has other words.
+    expect(of([...settled, user("u3", "The appendix")], ["Shorter"])).toBe(0)
+    expect(of(settled, ["And the totals"])).toBe(0)
   })
 })
 

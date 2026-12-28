@@ -2247,6 +2247,33 @@ describe("operator ACP listener", () => {
     test.close()
   })
 
+  it("announces a steer sent beside a page that ends in an earlier turn's correction", async () => {
+    // A turn Hermes started on its own leaves no prompt in the page.
+    const test = await harness({
+      history: correctedHistory("Use the tables"),
+      translation: { steerAck: "in-history" },
+    })
+    const source = await steeredRun(test, [])
+
+    await test.agent.request(methods.agent.session.resume, {
+      sessionId: SESSION,
+      cwd: "/",
+      replayFrom: { type: "start" },
+      _meta: { [HGW_META_KEY]: { agentId: AGENT } },
+    })
+    await test.coordinator.steer(SCOPE, {
+      requestId: "steer-live",
+      expectedTurnId: "run-live",
+      text: "And the totals",
+    })
+    await drainedReplay(test, source)
+
+    expect(steerAccepted(test.recorder)).toMatchObject([
+      { requestId: "steer-live", text: "And the totals" },
+    ])
+    test.close()
+  })
+
   it("forwards every acknowledgement to a cursor resume, which replays no history", async () => {
     const test = await harness({ history: correctedHistory("Use the tables") })
     const source = await steeredRun(test, ["Use the tables", "And the totals"])
