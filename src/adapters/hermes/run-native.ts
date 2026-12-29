@@ -110,8 +110,6 @@ export type HermesSubmitPrompt = {
    * invitation's setup envelope, which no client shows as a message.
    */
   hidden?: true
-  /** The `submission_id` the send goes out under; a fresh one by default. */
-  submissionId?: string
   /**
    * The prompt waits behind the running turn. A built-in command does not
    * wait: Hermes runs it at once and answers in band, with no turn of its own
@@ -775,10 +773,9 @@ export class HermesNativeRuntime
     // it; its params are re-sent unchanged rather than derived again.
     if (prompt.refused)
       return this.#submitPrompt(scope, prompt.refused.params, signal)
-    const submission =
-      prompt.submissionId === undefined
-        ? {}
-        : { submission_id: prompt.submissionId }
+    // Hermes answers a submission it already took with that same admission, so
+    // a client sending again after a gateway restart queues nothing twice.
+    const submission = { submission_id: prompt.turnId }
     let invocation: Awaited<ReturnType<typeof nativeSlashInvocation>>
     if (prompt.text.startsWith("/")) {
       try {
@@ -1122,7 +1119,7 @@ export class HermesNativeRuntime
   }
 
   /**
-   * The one `prompt.submit` write, under a fresh submission id. A transient
+   * The one `prompt.submit` write, under the turn's submission id. A transient
    * refusal changed nothing, so the same write is repeated until Hermes
    * settles. A refusal reports the params it carried, its submission id
    * included, so the single re-send after a refused binding repeats that
@@ -1134,14 +1131,13 @@ export class HermesNativeRuntime
     params: Readonly<Record<string, unknown>>,
     signal?: AbortSignal
   ): Promise<HermesSubmitOutcome> {
-    const write = { submission_id: randomUUID(), ...params }
     let result: unknown
     try {
       result = await retryTransient(
         () =>
           this.#transport.request(
             "prompt.submit",
-            { ...write, ...sessionParams(scope) },
+            { ...params, ...sessionParams(scope) },
             { signal }
           ),
         this.#retry
@@ -1149,7 +1145,7 @@ export class HermesNativeRuntime
     } catch (error) {
       const outcome = this.#writeOutcome("prompt.submit", scope, error)
       if (outcome.acknowledgement !== "rejected") return outcome
-      return { ...outcome, refused: { params: write } }
+      return { ...outcome, refused: { params } }
     }
     this.#attachments.updateNumbers(scope, result)
     return submittedOutcome(result)

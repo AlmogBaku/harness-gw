@@ -44,7 +44,8 @@ A Session must be resumed or created on the socket before it is written to.
 Every Session-scoped call names the Session and its `profile`. A resume that
 lists a turn Hermes lost when its process died, as an `unknown` admission, is
 followed by `prompt.resolve_unknown` for it, before the Session is used.
-`prompt.submit` carries a fresh `submission_id` and the text (an image rides as
+`prompt.submit` carries the turn's id as its `submission_id`, which Hermes admits
+once however often it is sent, and the text (an image rides as
 `attachments`, staged first with `image.attach_bytes`). Hermes answers
 `status: "queued"` with an `admission_id`; the adapter follows that admission,
 and the frames carrying it, as the turn. A frame naming an admission the run

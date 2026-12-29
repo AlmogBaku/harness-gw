@@ -461,13 +461,13 @@ export class HermesTurnEngine {
       this.#settle(active)
       throw new ServerTurnConflictError()
     }
+    this.queue?.opens(input.turnId)
     await this.#submit(
       active,
       {
         scope,
         text: text!,
         turnId: input.turnId,
-        ...(this.queue ? { submissionId: this.queue.ownSubmission() } : {}),
         ...(rewindSourceId === undefined
           ? {}
           : { rewindSourceId, ...this.#correctionNamed(key, rewindSourceId) }),

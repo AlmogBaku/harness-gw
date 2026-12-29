@@ -722,9 +722,6 @@ const MAX_CHILD_DEPTH = 3
  */
 const RESTORE_SNAPSHOT_FRESH_MS = 3_000
 
-/** The turn id an invitation's setup message is sent under; no run has it. */
-const GUEST_SETUP_TURN = "aos-guest-setup"
-
 export class HermesServerAdapter implements ServerRuntime {
   /** The gateway's socket; a transport that owns none is taken as up. */
   readonly link: ServerLink
@@ -1435,7 +1432,8 @@ export class HermesServerAdapter implements ServerRuntime {
             this.native.submit({
               scope: turn,
               text,
-              turnId: GUEST_SETUP_TURN,
+              // No run has it, and Hermes runs one id once: each setup has its own.
+              turnId: `aos-guest-setup-${randomUUID()}`,
               hidden: true,
             }),
           interrupt: (generation) => this.native.interrupt(turn, generation),

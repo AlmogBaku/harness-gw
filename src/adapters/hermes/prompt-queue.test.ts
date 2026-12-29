@@ -103,13 +103,13 @@ function hermes() {
 describe("Hermes' queue of a Session", () => {
   it("lists what a conversation has waiting, each change once", () => {
     const { queue, list, seen } = hermes()
-    const own = queue.ownSubmission()
+    queue.opens("turn-opening")
     const rows = [
       row("a1"),
       row("a2", { controls: ["replace"] }),
       row("hidden", { display_kind: "hidden" }),
       row("result", { automation: true }),
-      row("opening", { input_id: own }),
+      row("opening", { input_id: "turn-opening" }),
       row("running", { status: "started", execution_generation: 1 }),
     ]
     list(rows)

@@ -242,7 +242,7 @@ const texts = (events: readonly TurnEvent[]) =>
   )
 
 describe("Hermes native submit outcomes", () => {
-  it("sends each prompt under a fresh submission id and reports the admission Hermes queued it as", async () => {
+  it("sends each prompt under its turn's id, which Hermes admits once, and reports the admission it queued it as", async () => {
     const { native, router } = runtime({ "prompt.submit": queued() })
 
     await expect(
@@ -259,10 +259,10 @@ describe("Hermes native submit outcomes", () => {
     expect(first).toEqual({
       session_id: "stored",
       profile: "researcher",
-      submission_id: expect.any(String),
+      submission_id: "run-1",
       text: "Hello",
     })
-    expect(second?.submission_id).not.toBe(first?.submission_id)
+    expect(second?.submission_id).toBe("run-2")
   })
 
   it.each([

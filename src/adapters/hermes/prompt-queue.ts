@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 
 import { isFirstTurnEnvelopeText } from "../../auth/guest-runtime-projection"
@@ -99,13 +98,11 @@ export class HermesPromptQueue implements ServerPromptQueue {
     this.#native = native
   }
 
-  /** Mints the submission id of a send that opens a turn, which never waits. */
-  ownSubmission() {
-    const id = randomUUID()
-    this.#own.add(id)
+  /** Leaves the send that opens the turn `turnId` out of the list. */
+  opens(turnId: string) {
+    this.#own.add(turnId)
     if (this.#own.size > MAX_OWN_SUBMISSIONS)
       this.#own.delete(this.#own.keys().next().value!)
-    return id
   }
 
   async send(
@@ -116,6 +113,8 @@ export class HermesPromptQueue implements ServerPromptQueue {
   ): Promise<HandedPrompt> {
     const text = input.prompt.trim()
     assertTurnSize(text)
+    // One refused as the opening of a turn waits after all.
+    this.#own.delete(input.turnId)
     const prompt: HermesSubmitPrompt = {
       scope,
       text,
