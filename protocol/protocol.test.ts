@@ -1007,6 +1007,8 @@ describe("AOS v1 normalized protocol", () => {
         steer: "_hgw/session/steer",
         focus: "_hgw/session/focus",
         part: "_hgw/session/part",
+        withdraw: "_hgw/session/withdraw",
+        steerWaiting: "_hgw/session/steer_waiting",
       },
       sessions: { search: "_hgw/sessions/search" },
       agents: {
@@ -1016,6 +1018,7 @@ describe("AOS v1 normalized protocol", () => {
       notify: {
         activity: "_hgw/activity",
         composerPrefill: "_hgw/composer_prefill",
+        waiting: "_hgw/session/waiting",
         catalogInvalidated: "_hgw/catalog_invalidated",
         error: "_hgw/error",
       },
