@@ -495,6 +495,32 @@ describe("Hermes native submit outcomes", () => {
     expect(router.calls("prompt.submit")).toHaveLength(1)
   })
 
+  it("queues a skill sent during a turn, and refuses a built-in command as busy", async () => {
+    const { native, router } = runtime({
+      "commands.catalog": async () => ({
+        pairs: [
+          ["/summarize", "Summarize"],
+          ["/status", "Status"],
+        ],
+        commands: { "/status": { slash_exec: true } },
+      }),
+      "slash.exec": async () => ({ type: "send", message: "Summarize this" }),
+      "prompt.submit": queued(),
+    })
+    const send = (text: string) =>
+      native.submit({ scope, text, turnId: "run-1", waits: true })
+
+    await expect(send("/summarize")).resolves.toMatchObject({
+      acknowledgement: "accepted",
+      admissionId: expect.any(String),
+    })
+    await expect(send("/status")).resolves.toEqual({
+      acknowledgement: "rejected",
+      reason: "busy",
+    })
+    expect(router.calls("slash.exec")).toHaveLength(1)
+  })
+
   it("treats a failed pre-submit command catalog read as an outage and never submits", async () => {
     const { native, router } = runtime({
       "commands.catalog": async () => {

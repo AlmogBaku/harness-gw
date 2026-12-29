@@ -55,6 +55,15 @@ that rewrites row ids does not change it. The message id is
 `hermes-row-<id>`. A turn recovered after a restart, and a turn Hermes starts
 itself, name their message the same way history does.
 
+A prompt sent while a turn runs is submitted the same way and waits in Hermes'
+own queue (`prompt-queue.ts`). `session.info` and a resume list it in `pending`.
+Hermes marks a row `started` when it claims it, which it may still take back, so
+only `message.start` makes it part of a turn; the plain rows joined to that turn
+follow as `started` in the same `execution_generation`. The run emits each as
+`PromptInserted` where that happens, or as `SteerAccepted` when the row was
+steered into the running turn (`steering: true`). A prompt that leaves the list
+unseen is settled by its `prompt.receipt`.
+
 Edit and Retry are two writes: `session.mutate` `rewind` to the message, then
 a plain `prompt.submit`. A refused rewind sends nothing. When the edit brings no
 attachments of its own, the replaced message's images are staged again before

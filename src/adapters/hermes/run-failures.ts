@@ -12,10 +12,19 @@ import type { TURN_FAILURES as SHARED_TURN_FAILURES } from "../../core/failures"
 import { redactForLog } from "../../redaction"
 import { trimmedText } from "./native"
 import { stableNativeId } from "./run-frames"
+import type { HermesSubmitRejection } from "./run-native"
 
 const MAX_LOGGED_NATIVE_CHARS = 200
 /** How much of Hermes' own error text a public failure may carry. */
 const MAX_PUBLIC_DETAIL_CHARS = 500
+
+const MAX_USER_TURN_BYTES = 1_048_576
+
+/** Refuses a prompt larger than one user turn may be. */
+export function assertTurnSize(text: string | undefined) {
+  if (text && Buffer.byteLength(text, "utf8") > MAX_USER_TURN_BYTES)
+    throw new Error("The AOS user turn is too large")
+}
 
 /** The public shape of every terminal AOS failure: a code and its message. */
 export type TurnFailure = {
@@ -275,4 +284,21 @@ function turnFailureHeadline(failure: NativeFailure): TurnFailure {
     return TURN_FAILURES.billingFailed
   if (failure.retryable === true) return TURN_FAILURES.retryableFailure
   return TURN_FAILURES.turnFailed
+}
+
+/** The public failure each refused submit reports, with Hermes' own words. */
+export const REFUSAL_FAILURES: Record<
+  Exclude<
+    HermesSubmitRejection,
+    "busy" | "command-with-attachments" | "session-gone"
+  >,
+  TurnFailure
+> = {
+  "command-unsupported": TURN_FAILURES.commandUnsupported,
+  "in-use": TURN_FAILURES.sessionInUse,
+  "session-limit": TURN_FAILURES.sessionLimit,
+  storage: TURN_FAILURES.commandRejected,
+  invalid: TURN_FAILURES.commandRejected,
+  "rewind-conflict": TURN_FAILURES.rewindConflict,
+  unknown: TURN_FAILURES.commandRejected,
 }

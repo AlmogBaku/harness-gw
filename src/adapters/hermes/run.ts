@@ -73,9 +73,11 @@ import { boundedNativeBytes, publicReason, sessionKey } from "./native"
 import { startedTurnQueue } from "./event-queue"
 import { adoptAdmission, attachTurn, scheduleCatchUp } from "./run-attach"
 import {
+  assertTurnSize,
   HermesTurnRewindConflictError,
   nativeFailure,
   providerUnavailable,
+  REFUSAL_FAILURES,
   TURN_FAILED_LOG,
   TURN_FAILURES,
   withDetail,
@@ -123,12 +125,12 @@ import {
 import { sessionModelChoice } from "./session-model"
 import { HermesUnavailableError, type HermesLog } from "./gateway"
 import { interactionReason } from "./interactions"
+import type { HermesPromptQueue } from "./prompt-queue"
 import type {
   HermesCorrectionLocator,
   HermesProcess,
   HermesTurnNative,
   HermesSubmitPrompt,
-  HermesSubmitRejection,
 } from "./run-native"
 
 export {
@@ -142,29 +144,11 @@ export type HermesTurnHandle = ServerTurnHandle
 
 export type HermesReconnectRequest = RecoveryRequest
 
-/** The public failure each refused submit reports, with Hermes' own words. */
-const REFUSAL_FAILURES: Record<
-  Exclude<
-    HermesSubmitRejection,
-    "busy" | "command-with-attachments" | "session-gone"
-  >,
-  TurnFailure
-> = {
-  "command-unsupported": TURN_FAILURES.commandUnsupported,
-  "in-use": TURN_FAILURES.sessionInUse,
-  "session-limit": TURN_FAILURES.sessionLimit,
-  storage: TURN_FAILURES.commandRejected,
-  invalid: TURN_FAILURES.commandRejected,
-  "rewind-conflict": TURN_FAILURES.rewindConflict,
-  unknown: TURN_FAILURES.commandRejected,
-}
-
 /**
  * How long a discovered turn Hermes reports `waiting` has for its open request
  * to be re-delivered before the gateway reports the question lost.
  */
 const LOST_INTERACTION_GRACE_MS = 2_000
-const MAX_USER_TURN_BYTES = 1_048_576
 const MAX_NATIVE_EVENT_BYTES = 4_194_304
 const MAX_REWIND_SOURCE_LENGTH = 256
 /** The steered corrections a rewind can still find, oldest forgotten first. */
@@ -261,6 +245,8 @@ const UNLOGGED: Logger = {
 }
 
 export class HermesTurnEngine {
+  /** Hermes' own queue; absent, a prompt sent during a turn is refused. */
+  readonly queue?: HermesPromptQueue
   readonly #native: HermesTurnNative
   readonly #log: HermesLog
   readonly #watch: HermesWatchOptions
@@ -336,9 +322,11 @@ export class HermesTurnEngine {
        * invited Session's setup. None is, by default.
        */
       conceals?: (scope: HermesTurnScope) => boolean
+      queue?: HermesPromptQueue
     } = {}
   ) {
     this.#native = native
+    if (options.queue) this.queue = options.queue
     this.#conceals = options.conceals ?? (() => false)
     this.#processPollMs = options.processPollMs ?? PROCESS_POLL_MS
     this.#maxFollowedProcesses =
@@ -411,8 +399,7 @@ export class HermesTurnEngine {
         rewindSourceId.length > MAX_REWIND_SOURCE_LENGTH)
     )
       throw new Error("AOS received an invalid rewind source")
-    if (text && new TextEncoder().encode(text).byteLength > MAX_USER_TURN_BYTES)
-      throw new Error("The AOS user turn is too large")
+    assertTurnSize(text)
 
     // Warm the profile's MCP tool names while the turn is admitted, so its
     // first tool call already reads under its canonical name.
@@ -480,6 +467,7 @@ export class HermesTurnEngine {
         scope,
         text: text!,
         turnId: input.turnId,
+        ...(this.queue ? { submissionId: this.queue.ownSubmission() } : {}),
         ...(rewindSourceId === undefined
           ? {}
           : { rewindSourceId, ...this.#correctionNamed(key, rewindSourceId) }),
@@ -553,6 +541,8 @@ export class HermesTurnEngine {
       this.#admissions.delete(key)
     }
     if (fromStart === undefined) return undefined
+    // Joined midway, the turn's start is no frame this run was given.
+    this.#showInserted(active)
     return { handle: this.#handle(active), fromStart }
   }
 
@@ -1024,6 +1014,46 @@ export class HermesTurnEngine {
     if (event.execution_generation !== undefined)
       active.executionGeneration = event.execution_generation
     this.#dispatch(active, event, payloadOf(event))
+    if (event.type === "message.start" || event.type === "session.info")
+      this.#showInserted(active)
+  }
+
+  /**
+   * Shows each waiting prompt Hermes put into this turn, where it did: one it
+   * opened the turn with or joined to that as a prompt, and one it steered
+   * with as the correction history will show.
+   */
+  #showInserted(active: ActiveTurn) {
+    const { scope, executionGeneration, inserted } = active
+    if (
+      active.terminal ||
+      active.awaitingStart ||
+      // Until Hermes names its admission, the turn running may be another's.
+      (active.promptMessageId !== undefined && active.admissionId === undefined)
+    )
+      return
+    for (const prompt of this.queue?.insertedIn(scope, executionGeneration) ??
+      []) {
+      const { id: promptId, text, steered } = prompt
+      if (inserted.has(promptId)) continue
+      inserted.add(promptId)
+      const messageId = hermesAdmissionMessageId(promptId)
+      if (steered) {
+        const correction = { requestId: messageId, text }
+        this.#rememberCorrection(active, correction)
+        this.#emit(active, {
+          kind: TurnEventKind.SteerAccepted,
+          ...correction,
+          delivery: "steered",
+        })
+      } else
+        this.#emit(active, {
+          kind: TurnEventKind.PromptInserted,
+          promptId,
+          messageId,
+          text,
+        })
+    }
   }
 
   /**

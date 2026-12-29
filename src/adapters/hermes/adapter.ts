@@ -51,6 +51,8 @@ import {
 import { publishedArtifact, type HermesMediaOptions } from "./media-artifacts"
 import { HermesPublishedArtifacts } from "./published-artifacts"
 import { childActivity, HermesChildSessions } from "./child-sessions"
+import { HermesPromptQueue } from "./prompt-queue"
+import { nativeEvent } from "./run-frames"
 import {
   HermesTurnEngine,
   HermesTurnPublicError,
@@ -773,6 +775,7 @@ export class HermesServerAdapter implements ServerRuntime {
   /** The typed native turn boundary; `run-native.ts` owns every native outcome. */
   readonly native: HermesNativeRuntime
   readonly turns: HermesTurnEngine
+  readonly #promptQueue: HermesPromptQueue
   /**
    * Hermes keeps unread role- and running-blind and moves its watermark only
    * on a write, so the operator's own turn and a streaming answer both re-light
@@ -1004,6 +1007,7 @@ export class HermesServerAdapter implements ServerRuntime {
         subscribeEvents: (listener) =>
           transport.subscribeEvents?.((event) => {
             this.#retainObservedInfo(event)
+            this.#observeQueue(event)
             this.#observeNumbers(event)
             this.#observeUsage(event)
             listener(this.#concealed.observe(event))
@@ -1079,7 +1083,9 @@ export class HermesServerAdapter implements ServerRuntime {
       conceal: (event) => this.#concealed.shown(event),
       ...(options.log ? { log: options.log } : {}),
     })
+    this.#promptQueue = new HermesPromptQueue(this.native)
     this.turns = new HermesTurnEngine(this.native, {
+      queue: this.#promptQueue,
       ...(options.log ? { log: options.log } : {}),
       ...(this.#mcpToolNames ? { mcpToolNames: this.#mcpToolNames } : {}),
       publishedArtifacts: this.#publishedArtifacts,
@@ -1590,6 +1596,13 @@ export class HermesServerAdapter implements ServerRuntime {
         ? { running: payload.running }
         : {}),
     })
+  }
+
+  /** The queue reads each frame that moves it, before a run is shown it. */
+  #observeQueue(value: unknown) {
+    const event = nativeEvent(value)
+    const scope = event && this.#attachments.scopeFor(event.session_id)
+    if (event && scope) this.#promptQueue.observe(scope, event)
   }
 
   /**
@@ -2312,6 +2325,7 @@ export class HermesServerAdapter implements ServerRuntime {
       attachmentInfoKey(scope.agentId, scope.providerSessionId),
       payload
     )
+    this.#promptQueue.resumed(scope, payload)
     // A setup Hermes runs is known by its envelope among the pending
     // admissions of an invited Session, whichever process sent it.
     this.#concealed.listed(
@@ -3177,6 +3191,7 @@ export class HermesServerAdapter implements ServerRuntime {
   #forgetDeleted(profile: string, storedId: string) {
     const live = this.#attachments.bound(this.#scope(profile, storedId))
     if (live) this.#attachments.invalidate(live)
+    this.#promptQueue.gone(this.#scope(profile, storedId))
     this.#concealed.forget(storedId)
     this.#invitesReady.delete(attachmentInfoKey(profile, storedId))
   }

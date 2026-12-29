@@ -186,6 +186,12 @@ function projectHermesUserContent(text: string, messageId: string) {
   }
 }
 
+/** A user prompt's text as history shows it once Hermes stored it. */
+export function hermesPromptText(text: string) {
+  const shown = classifyHermesRow({ role: "user" }, text).text
+  return projectHermesUserContent(shown, "").text
+}
+
 /**
  * How a stored assistant row's model call finished, where it ends a turn. A
  * `tool_calls` row, or one a stop gate reopened, leaves the turn running.

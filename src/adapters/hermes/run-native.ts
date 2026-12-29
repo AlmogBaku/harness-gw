@@ -38,6 +38,7 @@ import {
   type HermesSessionNumbers,
 } from "./attachment-registry"
 import { isRecord, nativeId, sessionParams, trimmedText } from "./native"
+import type { HermesQueueNative, HermesReceipt } from "./prompt-queue"
 import type { SessionMessage } from "../../../protocol"
 import { hermesAdmissionMessageId, projectHermesHistory } from "./history"
 import {
@@ -67,6 +68,7 @@ import { stableNativeId, type HermesRecovery } from "./run-frames"
 import type { HermesTurnScope } from "./run-state"
 import type { HermesImageAttachment, HermesRestagedImage } from "./content"
 import {
+  ServerTurnSteerUnavailableError,
   ServerTurnSteerUncertainError,
   type ServerResentAttachment,
 } from "../../core/runtime"
@@ -108,6 +110,14 @@ export type HermesSubmitPrompt = {
    * invitation's setup envelope, which no client shows as a message.
    */
   hidden?: true
+  /** The `submission_id` the send goes out under; a fresh one by default. */
+  submissionId?: string
+  /**
+   * The prompt waits behind the running turn. A built-in command does not
+   * wait: Hermes runs it at once and answers in band, with no turn of its own
+   * to show the answer in, so it is refused as busy.
+   */
+  waits?: true
   /**
    * Re-send exactly the write Hermes refused, as that refusal reported it. Only
    * the single "that binding is refused" retry sets it, and it repeats the
@@ -660,7 +670,9 @@ function resentAttachments(
   ]
 }
 
-export class HermesNativeRuntime implements HermesTurnNative {
+export class HermesNativeRuntime
+  implements HermesTurnNative, HermesQueueNative
+{
   readonly #transport: HermesRpcTransport
   readonly #attachments: HermesNativeAttachments
   readonly #interactions: HermesNativeInteractions
@@ -763,6 +775,10 @@ export class HermesNativeRuntime implements HermesTurnNative {
     // it; its params are re-sent unchanged rather than derived again.
     if (prompt.refused)
       return this.#submitPrompt(scope, prompt.refused.params, signal)
+    const submission =
+      prompt.submissionId === undefined
+        ? {}
+        : { submission_id: prompt.submissionId }
     let invocation: Awaited<ReturnType<typeof nativeSlashInvocation>>
     if (prompt.text.startsWith("/")) {
       try {
@@ -781,6 +797,9 @@ export class HermesNativeRuntime implements HermesTurnNative {
           reason: "command-with-attachments",
         }
     }
+
+    if (prompt.waits && invocation?.builtIn)
+      return { acknowledgement: "rejected", reason: "busy" }
 
     // Hermes' own `/branch` (alias `/fork`) runs in the slash worker, whose
     // handler ends this Session and switches only the worker to the branch;
@@ -818,7 +837,11 @@ export class HermesNativeRuntime implements HermesTurnNative {
         return this.#writeOutcome("slash.command", scope, error)
       }
       return execution.kind === "expanded"
-        ? this.#submitPrompt(scope, { text: execution.text }, signal)
+        ? this.#submitPrompt(
+            scope,
+            { ...submission, text: execution.text },
+            signal
+          )
         : completionOutcome(execution)
     }
 
@@ -859,6 +882,7 @@ export class HermesNativeRuntime implements HermesTurnNative {
     const outcome = await this.#submitPrompt(
       scope,
       {
+        ...submission,
         text,
         ...(images.length > 0 ? { attachments: images } : {}),
         ...(prompt.hidden ? { display_kind: "hidden" } : {}),
@@ -1219,6 +1243,74 @@ export class HermesNativeRuntime implements HermesTurnNative {
       outcome !== "interrupted"
       ? "stale"
       : "interrupted"
+  }
+
+  async withdraw(scope: HermesTurnScope, admissionIds: readonly string[]) {
+    await this.#queueWrite("prompt.cancel", scope, {
+      admission_ids: admissionIds,
+    })
+  }
+
+  async steerQueued(scope: HermesTurnScope, admissionId: string) {
+    try {
+      await this.#queueWrite("prompt.steer_queued", scope, {
+        admission_id: admissionId,
+      })
+    } catch (error) {
+      // Hermes refuses one that began, and one the running turn cannot take:
+      // either way the prompt stays as it was.
+      if (error instanceof HermesRpcRejectedError)
+        throw new ServerTurnSteerUnavailableError()
+      throw error
+    }
+  }
+
+  async receipt(
+    scope: HermesTurnScope,
+    admissionId: string
+  ): Promise<HermesReceipt | undefined> {
+    let receipt: unknown
+    try {
+      receipt = await this.#queueWrite("prompt.receipt", scope, {
+        admission_id: admissionId,
+      })
+    } catch (error) {
+      if (
+        error instanceof HermesRpcRejectedError &&
+        (isSessionGone(error) || error.reason === "not_found")
+      )
+        return undefined
+      throw error
+    }
+    if (!isRecord(receipt) || typeof receipt.status !== "string")
+      throw new HermesUnavailableError()
+    return {
+      status: receipt.status,
+      ...(typeof receipt.outcome === "string"
+        ? { outcome: receipt.outcome }
+        : {}),
+    }
+  }
+
+  /** One call about the Session's queued admissions; a refusal is rethrown. */
+  async #queueWrite(
+    method: string,
+    scope: HermesTurnScope,
+    params: Readonly<Record<string, unknown>>
+  ) {
+    try {
+      await this.#attachments.ensure(scope)
+      return await this.#transport.request(method, {
+        ...params,
+        ...sessionParams(scope),
+      })
+    } catch (error) {
+      if (error instanceof HermesRpcRejectedError) {
+        this.#logRejection(method, error)
+        throw error
+      }
+      throwUnavailable(error)
+    }
   }
 
   async childTranscript(
