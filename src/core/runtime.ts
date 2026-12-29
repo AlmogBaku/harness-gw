@@ -122,11 +122,16 @@ export type WaitingPrompt = {
   /** The runtime's own id for the waiting message. */
   id: string
   text: string
+  /** The runtime can take this one back. */
+  withdrawable?: true
   /** The runtime can hand this one to the running work as it stands. */
-  steerable?: boolean
+  steerable?: true
 }
 
-/** A prompt the runtime took during a turn, to run or join as it does itself. */
+/**
+ * A prompt the runtime took during a turn, to run or join as it does itself.
+ * Its insertion is a `PromptInserted` event of the turn that took it in.
+ */
 export type HandedPrompt = {
   id: string
   /**

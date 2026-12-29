@@ -33,7 +33,7 @@ import type {
 } from "../core/runtime"
 import type { PresenceRegistry } from "../push/presence"
 import type { Channels } from "../core/channel"
-import type { Activity, Member } from "../core/member"
+import type { Activity, Member, PromptPart } from "../core/member"
 
 export type WorkspaceCapabilities = z.infer<
   typeof SessionWorkspaceCapabilitiesResponseSchema
@@ -215,6 +215,13 @@ export type AcpOutbound =
       requestId: string
       text: string
       delivery: "steered" | "queued"
+    }
+  /** A waiting prompt entered the conversation at this point of the turn. */
+  | {
+      kind: "prompt-inserted"
+      turnId: string
+      messageId: string
+      content: readonly PromptPart[]
     }
   | { kind: "composer-prefill"; turnId: string; text: string }
   /**

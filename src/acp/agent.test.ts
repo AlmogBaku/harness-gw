@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vitest"
 import { z } from "zod"
 
 import packageJson from "../../package.json"
+import { fakePromptQueue } from "../../test/support/fake-prompt-queue"
 import { useFakeClock } from "../../test/support/fake-clock"
 import { backoffDelay } from "../../lifecycle"
 import { type SessionHistoryResponse } from "../../protocol"
@@ -1762,6 +1763,102 @@ describe("AOS ACP agent", () => {
       test.close()
     }
   )
+
+  describe("a prompt sent during a turn", () => {
+    const send = (
+      test: Awaited<ReturnType<typeof harness>>,
+      text: string,
+      cancellationSignal?: AbortSignal
+    ) =>
+      test.agent.request(
+        methods.agent.session.prompt,
+        {
+          sessionId: CREATED,
+          prompt: [{ type: "text", text }],
+          _meta: { [HGW_META_KEY]: { clientId: text } },
+        },
+        cancellationSignal ? { cancellationSignal } : {}
+      )
+    const listed = (recorder: Recorder) =>
+      recorder.of(HGW_METHODS.notify.waiting).at(-1)?.params
+
+    /** Two browsers on a running turn, the first with a prompt waiting. */
+    async function waiting() {
+      const runtime = fakePromptQueue()
+      const test = await harness({ queue: runtime.queue })
+      await test.create()
+      await send(test, "first")
+      const other = await test.connect("connection-2")
+      await other.list()
+      await other.agent.request(methods.agent.session.resume, {
+        sessionId: CREATED,
+        cwd: "/",
+        replayFrom: { type: "start" },
+      })
+      const cancel = new AbortController()
+      const second = send(test, "second", cancel.signal)
+      second.catch(() => undefined)
+      await waitFor(() => expect(runtime.waiting.has("second")).toBe(true))
+      return { runtime, test, other, second, cancel }
+    }
+
+    it("lists on every device, and shows in the turn on each once inserted", async () => {
+      const { runtime, test, other, second } = await waiting()
+      const row = { id: "second", text: "second", withdrawable: true }
+      await waitFor(() =>
+        expect([test, other].map(({ recorder }) => listed(recorder))).toEqual([
+          { sessionId: CREATED, waiting: [row] },
+          { sessionId: CREATED, waiting: [row] },
+        ])
+      )
+      test.sources[0]?.emit({
+        kind: TurnEventKind.PromptInserted,
+        promptId: "second",
+        messageId: "stored-second",
+        text: "second",
+      })
+      runtime.insert("second")
+      await expect(second).resolves.toEqual({ messageId: "stored-second" })
+      for (const { recorder } of [test, other])
+        await recorder.wait(said("stored-second"), "the inserted prompt")
+      await waitFor(() =>
+        expect(listed(other.recorder)).toEqual({
+          sessionId: CREATED,
+          waiting: [],
+        })
+      )
+      test.close()
+      other.close()
+    })
+
+    it("is taken back by any device, and by its sender's cancel", async () => {
+      const { runtime, test, other, second, cancel } = await waiting()
+      const withdraw = () =>
+        other.agent.request(HGW_METHODS.session.withdraw, {
+          sessionId: CREATED,
+          promptId: "second",
+        })
+      await expect(withdraw()).resolves.toEqual({ status: "withdrawn" })
+      await expect(second).rejects.toMatchObject({ code: -32800 })
+      await expect(withdraw()).resolves.toEqual({ status: "inserted" })
+      const third = send(test, "third", cancel.signal)
+      third.catch(() => undefined)
+      await waitFor(() => expect(runtime.waiting.has("third")).toBe(true))
+      cancel.abort()
+      await expect(third).rejects.toMatchObject({ code: -32800 })
+      expect(runtime.waiting.size).toBe(0)
+      test.close()
+      other.close()
+    })
+
+    it("outlives the connection that sent it", async () => {
+      const { runtime, test, other } = await waiting()
+      test.close()
+      await other.agent.request(methods.agent.session.list, {})
+      expect([...runtime.waiting.keys()]).toEqual(["second"])
+      other.close()
+    })
+  })
 
   it("steers only the run a browser follows, and reports the delivery", async () => {
     const opening = gate()

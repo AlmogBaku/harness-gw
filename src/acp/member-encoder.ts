@@ -428,6 +428,13 @@ export function createMemberEncoder({
             },
           },
         })
+      case "prompt-inserted":
+        return update(sessionId, {
+          sessionUpdate: "user_message",
+          messageId: outbound.messageId,
+          content: promptBlocks(outbound.content),
+          _meta: { [HGW_META_KEY]: { turnId: outbound.turnId, sequence } },
+        })
       case "composer-prefill":
         return client.notify(HGW_METHODS.notify.composerPrefill, {
           sessionId,
@@ -810,6 +817,11 @@ export function createMemberEncoder({
         return update(sessionId, commandsUpdate(event.capabilities))
       case "notice":
         return update(sessionId, noticeUpdate(event.notice))
+      case "waiting":
+        return client.notify(HGW_METHODS.notify.waiting, {
+          sessionId,
+          waiting: event.waiting,
+        })
       case "error": {
         const failure = describe(event.cause)
         logger.error(

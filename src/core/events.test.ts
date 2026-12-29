@@ -184,6 +184,12 @@ const eventFixtures: Record<TurnEventKind, Record<string, unknown>> = {
     text: "also check the tests",
     delivery: "steered",
   },
+  [TurnEventKind.PromptInserted]: {
+    kind: TurnEventKind.PromptInserted,
+    promptId: "waiting-1",
+    messageId: "message-2",
+    text: "and the docs",
+  },
   [TurnEventKind.ChildSessionUpdated]: {
     kind: TurnEventKind.ChildSessionUpdated,
     childSessionId: "child-1",
@@ -228,6 +234,7 @@ const requiredFields: Record<TurnEventKind, readonly string[]> = {
   [TurnEventKind.PlanUpdated]: ["todos"],
   [TurnEventKind.ArtifactPublished]: ["artifact"],
   [TurnEventKind.SteerAccepted]: ["requestId", "text", "delivery"],
+  [TurnEventKind.PromptInserted]: ["promptId", "messageId", "text"],
   [TurnEventKind.ChildSessionUpdated]: ["childSessionId"],
   [TurnEventKind.ChildSessionEvent]: ["childSessionId", "event"],
 }

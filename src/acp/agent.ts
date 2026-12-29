@@ -38,6 +38,7 @@ import {
   HgwSessionSearchMetaSchema,
   HgwSessionUpdateRequestSchema,
   HgwSteerRequestSchema,
+  HgwWaitingPromptRequestSchema,
   type HgwExtensions,
 } from "../../protocol/acp"
 import type { Catalog } from "../core/catalog"
@@ -120,6 +121,7 @@ function operatorExtensions(catalog: Catalog): HgwExtensions {
     steer: true,
     rewind: true,
     composerPrefill: true,
+    waitingPrompts: true,
     agents: true,
     invalidation: catalog.invalidation.signaled,
     activity: true,
@@ -128,6 +130,23 @@ function operatorExtensions(catalog: Catalog): HgwExtensions {
     guestProjection: false,
     historyPages: true,
   }
+}
+
+/**
+ * Aborts when the sender cancels its request, and not when its connection
+ * closes, which aborts `signal` too: a waiting prompt outlives its sender.
+ */
+function cancelledBy(signal: AbortSignal) {
+  const cancelled = new AbortController()
+  const { code } = RequestError.requestCancelled()
+  const forward = () => {
+    const { reason } = signal
+    if (reason instanceof RequestError && reason.code === code)
+      cancelled.abort(reason)
+  }
+  if (signal.aborted) forward()
+  else signal.addEventListener("abort", forward, { once: true })
+  return cancelled.signal
 }
 
 /**
@@ -564,7 +583,7 @@ export const createHgwAcpAgent = ((context: AcpConnectionContext): AgentApp => {
           ...echoedParts(command.content, stage?.artifactIds?.() ?? []),
           ...resentParts(resent),
         ],
-        { quota: command.quota, signal }
+        { quota: command.quota, signal, cancelled: cancelledBy(signal) }
       )
       readState?.reexpose(scope.agentId, scope.sessionId)
       return sent
@@ -1142,6 +1161,43 @@ export const createHgwAcpAgent = ((context: AcpConnectionContext): AgentApp => {
         },
         requestId
       )
+    }
+  )
+
+  app.onRequest(
+    HGW_METHODS.session.withdraw,
+    undecoded,
+    async ({ params: raw, requestId }) => {
+      admit(HGW_METHODS.session.withdraw, "withdraw", raw)
+      return await perform(
+        "withdraw",
+        HgwWaitingPromptRequestSchema.parse(raw),
+        async ({ sessionId, promptId }) => {
+          const membership = sessions.membership(sessionId)
+          if (!membership) throw sessionNotFound(sessionId)
+          return { status: await membership.withdraw(promptId) }
+        },
+        requestId
+      )
+    }
+  )
+
+  app.onRequest(
+    HGW_METHODS.session.steerWaiting,
+    undecoded,
+    async ({ params: raw, requestId }) => {
+      admit(HGW_METHODS.session.steerWaiting, "steer-waiting", raw)
+      await perform(
+        "steer-waiting",
+        HgwWaitingPromptRequestSchema.parse(raw),
+        async ({ sessionId, promptId }) => {
+          const membership = sessions.membership(sessionId)
+          if (!membership) throw sessionNotFound(sessionId)
+          await membership.steerWaiting(promptId)
+        },
+        requestId
+      )
+      return {}
     }
   )
 

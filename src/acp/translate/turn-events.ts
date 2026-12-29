@@ -571,6 +571,18 @@ export const translateTurnEvent = ((state, event: TurnEvent, context) => {
       return artifactStep(state, context, event)
     case TurnEventKind.SteerAccepted:
       return steerStep(state, context, event)
+    case TurnEventKind.PromptInserted:
+      return {
+        state,
+        outbound: [
+          {
+            kind: "prompt-inserted",
+            turnId: context.turnId,
+            messageId: event.messageId,
+            content: event.content ?? [{ kind: "text", text: event.text }],
+          },
+        ],
+      }
     case TurnEventKind.TurnEnded:
       return {
         state: initialTranslateState,

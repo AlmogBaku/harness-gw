@@ -1,14 +1,12 @@
 import { describe, expect, it, vi } from "vitest"
 
+import { fakePromptQueue } from "../../test/support/fake-prompt-queue"
 import { captureLogs } from "../../test/support/log-capture"
 import type { PromptTurnInput } from "./events"
 import { providerSessionId, sessionId } from "./ids"
 import { READY_LINK } from "./link"
 import {
   ServerTurnConflictError,
-  ServerTurnEndedError,
-  type HandedPrompt,
-  type ServerPromptQueue,
   type ServerTurnEngine,
   type ServerTurnHandle,
   type SessionScope,
@@ -26,19 +24,9 @@ function prompt(turnId: string): PromptTurnInput {
   return { turnId, messageId: `minted-${turnId}`, prompt: turnId }
 }
 
-/** A runtime that holds what it is handed until the test inserts it. */
+/** An engine over that queue, whose `busy` start finds native work running. */
 function fakeRuntime({ busy = false }: { busy?: boolean } = {}) {
-  const calls: string[] = []
-  const waiting = new Map<string, PromiseWithResolvers<string>>()
-  const drop = (id: string) => {
-    const held = waiting.get(id)
-    if (!held) return "inserted" as const
-    waiting.delete(id)
-    held.reject(
-      new ServerTurnEndedError("stopped", undefined, { unstored: true })
-    )
-    return "withdrawn" as const
-  }
+  const fake = fakePromptQueue()
   const handle: ServerTurnHandle = {
     events: {
       [Symbol.asyncIterator]: () => ({
@@ -47,42 +35,20 @@ function fakeRuntime({ busy = false }: { busy?: boolean } = {}) {
     },
     settled: new Promise(() => undefined),
     stop: async () => {
-      calls.push("stop")
+      fake.calls.push("stop")
       return "stopping"
     },
     recoveryPosition: () => undefined,
   }
-  const queue = {
-    send: vi.fn(
-      async (
-        _scope: SessionScope,
-        input: PromptTurnInput
-      ): Promise<HandedPrompt> => {
-        const held = Promise.withResolvers<string>()
-        waiting.set(input.prompt, held)
-        return { id: input.prompt, inserted: held.promise }
-      }
-    ),
-    withdraw: async (_scope: SessionScope, id: string) => drop(id),
-    withdrawAll: async () => {
-      calls.push("withdraw-all")
-      for (const id of [...waiting.keys()]) drop(id)
-    },
-    watch: () => () => undefined,
-  } satisfies ServerPromptQueue
   const engine = {
     start: vi.fn<ServerTurnEngine["start"]>(async () => {
       if (busy) throw new ServerTurnConflictError()
       return handle
     }),
     recover: async () => handle,
-    queue,
+    queue: fake.queue,
   } satisfies ServerTurnEngine
-  const insert = (id: string) => {
-    waiting.get(id)!.resolve(`stored-${id}`)
-    waiting.delete(id)
-  }
-  return { engine, queue, calls, insert, waiting }
+  return { engine, ...fake }
 }
 
 function coordinator(engine: ServerTurnEngine) {
@@ -179,19 +145,6 @@ describe("a prompt sent while the Session works", () => {
       Array(3).fill("stored-second")
     )
     expect(runtime.queue.send).toHaveBeenCalledTimes(1)
-  })
-
-  it("is taken back when its sender cancels the request", async () => {
-    const runtime = fakeRuntime()
-    const sessions = coordinator(runtime.engine)
-    await sessions.start(scope, prompt("first"), access)
-    const request = new AbortController()
-    const sent = sessions.start(scope, prompt("second"), access, {
-      signal: request.signal,
-    })
-    await vi.waitFor(() => expect(runtime.waiting.has("second")).toBe(true))
-    request.abort()
-    await expect(sent).rejects.toMatchObject(cancelled)
   })
 })
 

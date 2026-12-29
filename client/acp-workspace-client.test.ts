@@ -213,6 +213,8 @@ function createFakeConnection() {
       }
     },
     joined: () => Promise.resolve(),
+    withdrawWaiting: async () => ({ status: "withdrawn" }),
+    steerWaiting: async () => undefined,
     async replay(sessionId) {
       record("replay", sessionId)
       follow(sessionId, AGENT_ID, "running")

@@ -25,6 +25,7 @@ import type {
   HgwSessionUpdateRequestSchema,
   HgwSteerRequestSchema,
   HgwSteerResponseSchema,
+  HgwWithdrawResponseSchema,
 } from "../protocol/acp"
 import type { HgwWorkspaceCapabilities } from "./hgw-client"
 import type { HgwVersionMismatchError } from "./workspace"
@@ -279,6 +280,10 @@ export interface AcpConnection {
    * `forkSession`, which open the Session they make): the gateway takes
    * neither a prompt nor a config write of a Session no resume or create made
    * active on the connection, and answers `-32002` naming it.
+   *
+   * It resolves once the runtime inserted the message, so one sent during a
+   * turn may take as long as the turn, and it has no deadline. A message the
+   * runtime dropped first, by a Stop or a withdrawal, rejects with `-32800`.
    */
   prompt(
     sessionId: string,
@@ -321,6 +326,13 @@ export interface AcpConnection {
   steer(
     request: z.infer<typeof HgwSteerRequestSchema>
   ): Promise<z.infer<typeof HgwSteerResponseSchema>>
+  /** Takes back a prompt the runtime holds behind running work. */
+  withdrawWaiting(
+    sessionId: string,
+    promptId: string
+  ): Promise<z.infer<typeof HgwWithdrawResponseSchema>>
+  /** Hands such a prompt to the running work, where it is `steerable`. */
+  steerWaiting(sessionId: string, promptId: string): Promise<void>
   /** The exposed Session plus this connection's presence, re-sent on reconnect. */
   focus(
     sessionId: string | null,

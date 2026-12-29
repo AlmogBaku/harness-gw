@@ -730,6 +730,8 @@ describe("operator ACP listener", () => {
       [HGW_METHODS.session.update]: { ...child, title: "Renamed" },
       [HGW_METHODS.session.focus]: child,
       [HGW_METHODS.session.part]: child,
+      [HGW_METHODS.session.withdraw]: { ...child, promptId: "p" },
+      [HGW_METHODS.session.steerWaiting]: { ...child, promptId: "p" },
       [HGW_METHODS.session.steer]: { ...child, requestId: "s", text: "Hi" },
     }
     const unnamed = new Set<string>([

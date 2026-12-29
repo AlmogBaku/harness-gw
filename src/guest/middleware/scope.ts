@@ -72,6 +72,14 @@ export function createScopeMiddleware({
         if (command.sessionId !== grant.ref) throw refused()
         return next(command)
       },
+      withdraw: async (command, next) => {
+        if (command.sessionId !== grant.ref) throw refused()
+        return next(command)
+      },
+      "steer-waiting": async (command, next) => {
+        if (command.sessionId !== grant.ref) throw refused()
+        return next(command)
+      },
       // A conversation that does not exist yet has no turn to steer.
       steer: async (command, next) => {
         const scope = await invitedScope(command.sessionId)

@@ -10,7 +10,9 @@ export const HANDSHAKE_DEADLINE_MS = 10_000
 /**
  * How long a request waits for its reply before it fails and its transport
  * is checked in with a liveness probe: short for reads and the other small requests, medium for a resume,
- * a config write and a steer, long for a prompt and a from-start resume.
+ * a config write and a steer, long for a from-start resume.
+ * A prompt waits unbounded, since one sent during a turn is answered only once
+ * the runtime inserts it; the liveness probe still finds a dead transport.
  * The `probe` tier is the liveness probe deadline; focus uses it.
  */
 export const REQUEST_DEADLINE_MS = {
@@ -20,7 +22,7 @@ export const REQUEST_DEADLINE_MS = {
   probe: 20_000,
 } as const
 
-export type RequestTier = keyof typeof REQUEST_DEADLINE_MS
+export type RequestTier = keyof typeof REQUEST_DEADLINE_MS | "unbounded"
 
 /** How long an inbound stream may be silent while visible before a liveness probe is sent. */
 export const LIVENESS_SILENCE_MS = 20_000

@@ -72,6 +72,7 @@ const GUEST_EXTENSIONS = {
   steer: true,
   rewind: true,
   composerPrefill: true,
+  waitingPrompts: true,
   agents: false,
   invalidation: false,
   activity: false,

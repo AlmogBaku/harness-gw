@@ -99,6 +99,8 @@ export const HGW_METHODS = {
     steer: "_hgw/session/steer",
     focus: "_hgw/session/focus",
     part: "_hgw/session/part",
+    withdraw: "_hgw/session/withdraw",
+    steerWaiting: "_hgw/session/steer_waiting",
   },
   sessions: {
     search: "_hgw/sessions/search",
@@ -110,6 +112,7 @@ export const HGW_METHODS = {
   notify: {
     activity: "_hgw/activity",
     composerPrefill: "_hgw/composer_prefill",
+    waiting: "_hgw/session/waiting",
     catalogInvalidated: "_hgw/catalog_invalidated",
     error: "_hgw/error",
   },
@@ -179,6 +182,11 @@ export const HgwExtensionsSchema = readObject({
   guestProjection: z.boolean(),
   /** `session/resume` accepts `replayFrom: { type: "_hgw/before" }`. */
   historyPages: z.boolean().default(false),
+  /**
+   * A prompt sent during a turn is the runtime's to hold, and
+   * `_hgw/session/waiting` lists what it holds.
+   */
+  waitingPrompts: z.boolean().default(false),
 })
 export type HgwExtensions = z.infer<typeof HgwExtensionsSchema>
 
@@ -404,6 +412,17 @@ export const HgwSteerRequestSchema = z.strictObject({
   text: z.string().min(1),
 })
 export const HgwSteerResponseSchema = TurnSteerResponseSchema
+
+/** `_hgw/session/withdraw` and `_hgw/session/steer_waiting` requests. */
+export const HgwWaitingPromptRequestSchema = z.strictObject({
+  sessionId: IdentifierSchema,
+  /** The waiting prompt's `id`, as `_hgw/session/waiting` lists it. */
+  promptId: IdentifierSchema,
+})
+/** `inserted`: the prompt had already entered the conversation. */
+export const HgwWithdrawResponseSchema = readObject({
+  status: z.enum(["withdrawn", "inserted"]),
+})
 
 /**
  * `_hgw/session/focus` request, answered `{}`: the exposed Session, or none,
@@ -717,6 +736,28 @@ export const HgwComposerPrefillNotificationSchema = readObject({
   turnId: IdentifierSchema,
   text: z.string(),
 })
+
+/**
+ * `_hgw/session/waiting`: every prompt the runtime holds behind running work,
+ * in the runtime's order, whoever sent it. Each notification replaces the
+ * list before it; one follows a resume and every change.
+ */
+export const HgwWaitingNotificationSchema = readObject({
+  sessionId: IdentifierSchema,
+  waiting: z.array(
+    readObject({
+      id: IdentifierSchema,
+      text: z.string(),
+      /** `_hgw/session/withdraw` takes it back. */
+      withdrawable: z.literal(true).optional(),
+      /** `_hgw/session/steer_waiting` hands it to the running work. */
+      steerable: z.literal(true).optional(),
+    })
+  ),
+})
+export type HgwWaitingPrompt = z.infer<
+  typeof HgwWaitingNotificationSchema
+>["waiting"][number]
 
 /** `_hgw/error`: a failure with no request to answer, e.g. a rejected cancel. */
 export const HgwErrorNotificationSchema = readObject({

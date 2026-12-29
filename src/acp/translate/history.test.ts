@@ -688,6 +688,28 @@ describe("withoutLiveRows", () => {
     ],
   })
 
+  it("drops a prompt inserted during the turn with the rows around it", () => {
+    const stored = {
+      sessionId: "s",
+      total: 4,
+      limit: 50,
+      offset: 0,
+      nextOffset: 4,
+      messages: ["u1", "a1", "u2", "a2"].map((id) => ({
+        id,
+        role: id.startsWith("u") ? ("user" as const) : ("assistant" as const),
+        content: [{ type: "text" as const, text: id }],
+        createdAt: "2026-09-19T09:00:00.000Z",
+      })),
+    }
+    const kept = withoutLiveRows(
+      stored,
+      new Set(["a1", "u2", "a2"]),
+      new Set(["u2"])
+    )
+    expect(kept.messages.map(({ id }) => id)).toEqual(["u1"])
+  })
+
   it("drops the rows the replay names by message or tool call id, keeping the prompt", () => {
     const stored = page([
       user("u1", "list the files"),

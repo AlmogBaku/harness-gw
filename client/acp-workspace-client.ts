@@ -6,7 +6,12 @@ import {
   type Clock,
   type Logger,
 } from "../lifecycle"
-import { HGW_METHODS, type HgwSessionInfoMeta } from "../protocol/acp"
+import {
+  HGW_METHODS,
+  HgwWaitingNotificationSchema,
+  type HgwSessionInfoMeta,
+  type HgwWaitingPrompt,
+} from "../protocol/acp"
 import type {
   RuntimeInfo,
   SessionModelUpdateRequest,
@@ -38,6 +43,8 @@ import { callEach, loggedId } from "./log"
  * a list, so an invalidation has to re-read one rather than patch a guess in.
  */
 const CATALOG_RELIST_DEBOUNCE_MS = 300
+/** One list for every Session with none, so a reader sees no change. */
+const NONE_WAITING: readonly HgwWaitingPrompt[] = []
 /** Backoff for a failing session list read. */
 const RELIST_BACKOFF = { baseMs: 250, capMs: 5_000 } as const
 
@@ -281,6 +288,19 @@ export function createAcpWorkspaceClient({
   const leaveCatalog = connection.subscribeNotification(
     HGW_METHODS.notify.catalogInvalidated,
     scheduleSessionRelist
+  )
+
+  const waiting = new Map<string, readonly HgwWaitingPrompt[]>()
+  const waitingListeners = new Set<() => void>()
+  const leaveWaiting = connection.subscribeNotification(
+    HGW_METHODS.notify.waiting,
+    (params) => {
+      const listed = HgwWaitingNotificationSchema.parse(params)
+      if (listed.waiting.length > 0)
+        waiting.set(listed.sessionId, listed.waiting)
+      else if (!waiting.delete(listed.sessionId)) return
+      for (const listener of waitingListeners) listener()
+    }
   )
 
   // After a reconnect the session list may have changed while the socket was
@@ -538,6 +558,17 @@ export function createAcpWorkspaceClient({
       sessionId: string,
       request: { requestId: string; text: string }
     ) => connection.steer({ sessionId, ...request }),
+    /** The prompts the runtime holds for a held Session, in its order. */
+    waitingPrompts: (sessionId: string) =>
+      waiting.get(sessionId) ?? NONE_WAITING,
+    subscribeWaitingPrompts(listener: () => void) {
+      waitingListeners.add(listener)
+      return () => {
+        waitingListeners.delete(listener)
+      }
+    },
+    withdrawWaiting: connection.withdrawWaiting,
+    steerWaiting: connection.steerWaiting,
 
     // Bytes and runtime metadata stay on REST.
     runtimeInfo: rest.runtimeInfo.bind(rest),
@@ -561,6 +592,7 @@ export function createAcpWorkspaceClient({
       relistTimer = undefined
       stopRetry()
       leaveCatalog()
+      leaveWaiting()
       leaveStatus()
       catalogListeners.clear()
       store.dispose()

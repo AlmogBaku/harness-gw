@@ -218,9 +218,12 @@ export function createHistoryMiddleware({
         case "turn":
           if (event.event.kind === TurnEventKind.SteerAccepted)
             show(event.event.requestId, [event.event.text])
+          else if (event.event.kind === TurnEventKind.PromptInserted)
+            show(event.event.messageId, [event.event.text])
           return event
         case "child":
         case "terminal":
+        case "waiting":
         case "child-history":
         case "replay-complete":
         case "request-asked":

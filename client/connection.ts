@@ -61,6 +61,8 @@ import {
   HgwSessionSearchResponseSchema,
   HgwSessionSetupResponseMetaSchema,
   HgwSteerResponseSchema,
+  HgwWaitingNotificationSchema,
+  HgwWithdrawResponseSchema,
   type HgwHistoryCursor,
   type HgwInitializeMeta,
 } from "../protocol/acp"
@@ -133,6 +135,7 @@ const NOTIFICATION_PARSERS: Readonly<Record<string, ParamsParser<unknown>>> = {
   [HGW_METHODS.notify.activity]: HgwActivityNotificationSchema,
   [HGW_METHODS.notify.composerPrefill]: HgwComposerPrefillNotificationSchema,
   [HGW_METHODS.notify.catalogInvalidated]: z.unknown().optional(),
+  [HGW_METHODS.notify.waiting]: HgwWaitingNotificationSchema,
   [HGW_METHODS.notify.error]: HgwErrorNotificationSchema,
 }
 
@@ -1164,6 +1167,11 @@ export function createAcpConnection(
     send: Send<Response>,
     parent?: AbortSignal
   ) {
+    if (tier === "unbounded")
+      return send(
+        connection.agent,
+        parent ? { cancellationSignal: parent } : {}
+      )
     const deadline = new Deadline(REQUEST_DEADLINE_MS[tier], clock, parent)
     const sentAt = clock.now()
     try {
@@ -1945,7 +1953,7 @@ export function createAcpConnection(
       }
       assertFrameFits(params)
       const response = await request(
-        "long",
+        "unbounded",
         (agent, options) =>
           agent.request(methods.agent.session.prompt, params, options),
         { sessionId }
@@ -2011,6 +2019,28 @@ export function createAcpConnection(
             agent.request(HGW_METHODS.session.steer, steer, options),
           { sessionId: steer.sessionId }
         )
+      )
+    },
+
+    async withdrawWaiting(sessionId, promptId) {
+      const params = { sessionId, promptId }
+      return tolerant(HgwWithdrawResponseSchema).parse(
+        await request(
+          "medium",
+          (agent, options) =>
+            agent.request(HGW_METHODS.session.withdraw, params, options),
+          { sessionId }
+        )
+      )
+    },
+
+    async steerWaiting(sessionId, promptId) {
+      const params = { sessionId, promptId }
+      await request(
+        "medium",
+        (agent, options) =>
+          agent.request(HGW_METHODS.session.steerWaiting, params, options),
+        { sessionId }
       )
     },
 

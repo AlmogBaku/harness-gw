@@ -73,6 +73,7 @@ export function createPermissionsMiddleware({
         case "terminal":
         case "child-history":
         case "prompt":
+        case "waiting":
         case "history":
         case "replay-complete":
         case "request-withdrawn":

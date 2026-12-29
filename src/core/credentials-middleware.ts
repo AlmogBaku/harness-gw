@@ -198,6 +198,7 @@ function maskedTurnEvent(event: TurnEvent): TurnEvent | undefined {
     case TurnEventKind.PlanUpdated:
     case TurnEventKind.ArtifactPublished:
     case TurnEventKind.SteerAccepted:
+    case TurnEventKind.PromptInserted:
       return event
   }
   return unhandledKind(event)
@@ -431,6 +432,7 @@ export function createCredentialsMiddleware({
         case "notice":
           return { ...event, notice: maskedNotice(event.notice) }
         case "prompt":
+        case "waiting":
         case "replay-complete":
         case "request-withdrawn":
         case "execution":

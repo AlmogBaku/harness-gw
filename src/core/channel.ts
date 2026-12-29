@@ -1673,6 +1673,7 @@ function showsInReplay(event: SessionEvent, restating: boolean) {
     case "session-info":
     case "commands":
     case "notice":
+    case "waiting":
       return false
   }
   return unhandledKind(event) ?? false
@@ -2836,8 +2837,11 @@ class Membership {
     const replay = this.#openReplay(older)
     try {
       const page = await read()
-      const live = this.#coordinator.replayStart(this.#scope)?.ids
-      await this.#showHistory(live ? withoutLiveRows(page, live) : page, older)
+      const live = this.#coordinator.replayStart(this.#scope)
+      await this.#showHistory(
+        live ? withoutLiveRows(page, live.ids, live.inserted) : page,
+        older
+      )
       await this.#completeReplay(replay)
       await this.#reportView(true)
       return page
@@ -2955,7 +2959,7 @@ class Membership {
       }
     return {
       ...replay,
-      history: withoutLiveRows(history, shown.ids),
+      history: withoutLiveRows(history, shown.ids, shown.inserted),
       cut: shown.turnId,
       steers: shown.steers,
     }
@@ -3144,6 +3148,14 @@ class Membership {
     // prepared, so a slow one keeps no other turn from reaching this member.
     let entered: Promise<() => void> | undefined
     const enter = () => (entered ??= this.#enter())
+    const leave = () => {
+      entered
+        ?.then((release) => release())
+        .catch((err: unknown) =>
+          this.#options.logger.error({ err }, "membership.release.failed")
+        )
+      entered = undefined
+    }
     let subscription
     try {
       subscription = await this.#coordinator.start(
@@ -3157,23 +3169,24 @@ class Membership {
           },
         },
         this.#access(),
-        options
+        {
+          ...options,
+          echo: () => echo([]),
+          // The running turn goes on reaching this member while its prompt
+          // waits, and may be one this gateway has not met yet.
+          onWaiting: () => {
+            leave()
+            this.#recheck()
+          },
+        }
       )
     } catch (cause) {
-      entered
-        ?.then((release) => release())
-        .catch((err: unknown) =>
-          this.#options.logger.error({ err }, "membership.release.failed")
-        )
+      leave()
       // A Session the start found gone is over: nothing asks after it again.
       if (this.endIfGone(cause)) throw cause
       // No turn started, so no turn end asks the runtime for one it started
       // meanwhile, which may be what refused this one.
-      this.#channels
-        .recheck(this.#scope)
-        .catch((err: unknown) =>
-          this.#options.logger.error({ err }, "channel.adopt.failed")
-        )
+      this.#recheck()
       if (cause instanceof ServerTurnConflictError)
         this.afterResponse(() => this.catchUp())
       // A start the provider may have taken, or a turn that ended before its
@@ -3185,6 +3198,8 @@ class Membership {
         this.afterResponse(() => this.#channels.sync(this.#scope))
       throw cause
     }
+    // The turn that took a waiting prompt in shows it to every member.
+    if (subscription.waited) return { messageId: subscription.messageId }
     const release = await enter()
     // The prompt goes by the id its provider stored it under, where it did.
     const { messageId } = subscription
@@ -3217,6 +3232,25 @@ class Membership {
     // A turn that started is answered as started, whatever showing it met.
     await this.announce(turn).catch((cause: unknown) => this.report(cause))
     return { messageId }
+  }
+
+  /** Asks the runtime for a turn it runs that this gateway has not met. */
+  #recheck() {
+    this.#channels
+      .recheck(this.#scope)
+      .catch((err: unknown) =>
+        this.#options.logger.error({ err }, "channel.adopt.failed")
+      )
+  }
+
+  /** Takes back one prompt the runtime holds, whoever sent it. */
+  withdraw(promptId: string) {
+    return this.#coordinator.withdraw(this.#scope, promptId)
+  }
+
+  /** Hands one prompt the runtime holds to the running work. */
+  steerWaiting(promptId: string) {
+    return this.#coordinator.steerWaiting(this.#scope, promptId)
   }
 
   /**
@@ -3362,6 +3396,11 @@ class Membership {
       gone: (cause) => this.#end(cause),
     })
     const capabilities = subscribeCapabilities()
+    const waiting = coordinator.watchWaiting(this.#scope, (waiting) => {
+      this.#deliver({ kind: "waiting", waiting }).catch((err: unknown) =>
+        this.#options.logger.error({ err }, "membership.waiting.failed")
+      )
+    })
     const row = this.#options.subscribeRow((row) => {
       const shown = this.#rowShown
       this.#rowShown = undefined
@@ -3373,6 +3412,7 @@ class Membership {
     return () => {
       readings()
       capabilities()
+      waiting?.()
       row()
     }
   }
