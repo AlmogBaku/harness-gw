@@ -11,6 +11,7 @@ import {
   type ServerPromptQueue,
   type WaitingPrompt,
 } from "../../core/runtime"
+import { stagedHermesImages } from "./content"
 import type { HermesAttachmentScope } from "./attachment-registry"
 import { hermesAdmissionMessageId, hermesPromptText } from "./history"
 import { isRecord, nativeId, sessionKey } from "./native"
@@ -120,7 +121,9 @@ export class HermesPromptQueue implements ServerPromptQueue {
       text,
       turnId: input.turnId,
       waits: true,
-      ...(attachments?.public.length ? { hasAttachments: true } : {}),
+      ...(attachments?.public.length
+        ? { images: stagedHermesImages(attachments) }
+        : {}),
     }
     await this.#native.resume(scope)
     let outcome = await this.#native.submit(prompt, signal)

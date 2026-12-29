@@ -533,6 +533,8 @@ type Turn = {
   sending: number
   /** How many Stops the Session was asked, for a prompt still handed over. */
   stops: number
+  /** Settles once the send being started has landed, been handed over, or failed. */
+  starting?: Promise<void>
   /**
    * The generation a Stop was asked at while the turn was in flight: a send
    * being prepared or admitted, any admission, or a start no answer
@@ -2001,12 +2003,13 @@ export class SessionCoordinator {
     // waits for its admission, finds it.
     const turn = this.#turn(scope)
     turn.sending += 1
+    const { stops } = turn
     let admitted: Execution | CoordinatedTurnSubscription | HandedPrompt
     try {
       admitted = await this.#command(scope, async () => {
         if (this.#closed) throw new Error("Session coordinator is closed")
         if (!("clientId" in input))
-          return this.#startTurn(scope, input, access, options)
+          return this.#startTurn(scope, input, access, options, stops)
         const { clientId, sent, prepare } = input
         const { principalId } = access
         const ids = clientTurnIds(principalId, scope.sessionId, clientId)
@@ -2023,6 +2026,7 @@ export class SessionCoordinator {
               { ...ids, ...prompt },
               access,
               { ...options, clientId },
+              stops,
               stage
             )
           )
@@ -2116,16 +2120,24 @@ export class SessionCoordinator {
     scope: SessionScope,
     input: PromptTurnInput,
     stage: ServerAttachmentStage | undefined,
-    { signal, echo, clientId }: StartOptions
+    { echo, clientId }: StartOptions,
+    stops: number
   ): Promise<HandedPrompt> {
     const { queue } = this.options.engine
     if (!queue || input.rewindSourceId !== undefined)
       throw new ServerTurnConflictError()
     const turn = this.#turn(scope)
-    const { stops } = turn
-    const handed = await this.#deadline(signal).run((aborted) =>
-      queue.send(scope, input, stage, aborted)
-    )
+    // A Stop asked while the send was prepared, or waited, refuses it.
+    if (turn.stops !== stops)
+      throw new ServerTurnEndedError("stopped", undefined, { unstored: true })
+    // Its sender giving up does not end this: the runtime may have taken the
+    // prompt, which `#insertion` then takes back.
+    const deadline = this.#deadline()
+    const handed = await deadline
+      .run((aborted) => queue.send(scope, input, stage, aborted))
+      .catch((error: unknown) => {
+        throw deadline.signal.aborted ? new ServerTurnUncertainError() : error
+      })
     const shown = `${scopeKey(scope)}\n${handed.id}`
     this.#handedPrompts.set(shown, {
       ...(clientId === undefined ? {} : { clientId }),
@@ -2138,8 +2150,18 @@ export class SessionCoordinator {
     // Its sender hears a withdrawal; one that already left does not.
     handed.inserted.catch(() => this.#handedPrompts.delete(shown))
     // A Stop that came while the runtime took the prompt covers it too.
-    if (turn.stops !== stops) await this.withdraw(scope, handed.id)
+    if (turn.stops !== stops) await this.#withdrawStopped(scope, handed.id)
     return handed
+  }
+
+  /** Takes back a prompt a Stop missed; one that cannot be still waits. */
+  async #withdrawStopped(scope: SessionScope, id: string) {
+    await this.withdraw(scope, id).catch((err: unknown) =>
+      this.#logger.warn(
+        { err, agentId: scope.agentId, sessionId: scope.sessionId },
+        "prompt.withdraw_failed"
+      )
+    )
   }
 
   /** Takes one waiting prompt back from the runtime, whoever sent it. */
@@ -2259,10 +2281,11 @@ export class SessionCoordinator {
     input: PromptTurnInput,
     access: CoordinatorAccess,
     options: StartOptions,
+    stops: number,
     stage: ServerAttachmentStage | undefined
   ) {
     try {
-      return await this.#startTurn(scope, input, access, options, stage)
+      return await this.#startTurn(scope, input, access, options, stops, stage)
     } catch (error) {
       if (!(error instanceof ServerTurnUncertainError))
         await this.#releaseStage(scope, stage)
@@ -2293,6 +2316,7 @@ export class SessionCoordinator {
     input: PromptTurnInput,
     access: CoordinatorAccess,
     { quota, ...options }: StartOptions,
+    stops: number,
     stage?: ServerAttachmentStage
   ): Promise<Execution | HandedPrompt> {
     const { signal } = options
@@ -2300,13 +2324,13 @@ export class SessionCoordinator {
     const key = scopeKey(scope)
     // A discovery holds the admission while it asks the provider, and every
     // turn's end starts one: a send waits for its answer, and is refused only
-    // if the runtime did start a turn of its own.
-    for (
-      let discovery = this.#discoveries.get(key);
-      discovery;
-      discovery = this.#discoveries.get(key)
-    ) {
-      await discovery.catch(() => undefined)
+    // if the runtime did start a turn of its own. Where the
+    // runtime queues, it waits for a send being started, not to overtake it.
+    const held = () =>
+      this.#discoveries.get(key) ??
+      (this.options.engine.queue && this.#turn(scope).starting)
+    for (let wait = held(); wait; wait = held()) {
+      await wait.catch(() => undefined)
       signal?.throwIfAborted()
     }
     const existing = this.#executions.get(key)
@@ -2319,7 +2343,7 @@ export class SessionCoordinator {
     // ACP has no prompt refused because work runs: the runtime takes it. An
     // admission in flight, or an uncertain turn, holds the Session as well.
     if (this.#turn(scope).owner.actor.getSnapshot().value !== "idle")
-      return this.#handOver(scope, input, stage, options)
+      return this.#handOver(scope, input, stage, options, stops)
     this.#assertCapacity(key, quota)
     signal?.throwIfAborted()
     const { turn, generation } = this.#admit(
@@ -2328,6 +2352,8 @@ export class SessionCoordinator {
       access.principalId
     )
     const deadline = this.#deadline()
+    const started = Promise.withResolvers<void>()
+    turn.starting = started.promise
     try {
       // A Stop asked while the send was prepared, or waited its turn, refuses
       // it: nothing of it has reached the runtime.
@@ -2367,7 +2393,7 @@ export class SessionCoordinator {
     } catch (error) {
       // The runtime works on a turn this gateway has not met yet.
       if (error instanceof ServerTurnConflictError)
-        return await this.#handOver(scope, input, stage, options)
+        return await this.#handOver(scope, input, stage, options, stops)
       if (
         !deadline.signal.aborted &&
         !(error instanceof ServerTurnUncertainError)
@@ -2375,6 +2401,8 @@ export class SessionCoordinator {
         throw error
       return this.#uncertainStart(scope, turn, generation, input, access, stage)
     } finally {
+      turn.starting = undefined
+      started.resolve()
       this.#endAdmission(turn, generation)
     }
   }
@@ -3045,11 +3073,12 @@ export class SessionCoordinator {
    * coordinator closes. The close signal is joined, never listened to, so no
    * number of admissions in flight piles listeners on it.
    */
-  #deadline(signal?: AbortSignal) {
-    const parent = AbortSignal.any(
-      signal ? [signal, this.#closing.signal] : [this.#closing.signal]
+  #deadline() {
+    return new Deadline(
+      ADMISSION_DEADLINE_MS,
+      this.#clock,
+      this.#closing.signal
     )
-    return new Deadline(ADMISSION_DEADLINE_MS, this.#clock, parent)
   }
 
   /**

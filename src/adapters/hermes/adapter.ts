@@ -74,7 +74,6 @@ import {
   HermesContentScopeError,
   HermesContentUnavailableError,
   HermesContentUnreadableError,
-  HermesStagedImages,
   type HermesContentAttachment,
 } from "./content"
 import {
@@ -730,8 +729,6 @@ export class HermesServerAdapter implements ServerRuntime {
   readonly #workspace: HermesWorkspaceOperations
   readonly #content: ReturnType<typeof createHermesContentOperations>
   readonly #publishedArtifacts = new HermesPublishedArtifacts()
-  /** The images staged for each Session, which its next send carries. */
-  readonly #stagedImages = new HermesStagedImages()
   /** The children each Session's turns announced, which history replays. */
   readonly #childSessions = new HermesChildSessions()
   readonly #media: HermesMediaOptions
@@ -914,7 +911,6 @@ export class HermesServerAdapter implements ServerRuntime {
       },
     })
     this.#content = createHermesContentOperations({
-      images: this.#stagedImages,
       authority: {
         requireSession,
         requireArtifact: async (scope, artifactId) => {
@@ -1073,7 +1069,6 @@ export class HermesServerAdapter implements ServerRuntime {
       },
       interactions: this.interactions,
       history: (scope) => this.#rawHistory(scope),
-      images: this.#stagedImages,
       restage: (scope, images) => this.#content.restage(scope, images),
       compacted: (scope) => this.#forgetOccupancy(scope),
       retry: this.#retry,

@@ -101,10 +101,10 @@ export type HermesSubmitPrompt = {
   /** The steered correction `rewindSourceId` names, when it is a steer's id. */
   rewindCorrection?: HermesCorrectionLocator
   /**
-   * The turn carries a stage: the images staged for the Session ride on the
-   * send, and command routing takes plain text only.
+   * The images of the stage the turn carries, none for one of files alone.
+   * With a stage, command routing takes plain text only.
    */
-  hasAttachments?: boolean
+  images?: readonly HermesImageAttachment[]
   /**
    * The message is model-facing only (`display_kind: "hidden"`): an
    * invitation's setup envelope, which no client shows as a message.
@@ -387,8 +387,6 @@ export type HermesNativeOptions = {
   interactions: HermesNativeInteractions
   /** Authoritative durable history, used only for rewind addressing. */
   history(scope: HermesTurnScope): Promise<readonly unknown[]>
-  /** The images staged for a Session, which its next send carries. */
-  images?: { take(scope: HermesTurnScope): readonly HermesImageAttachment[] }
   /** The Session's conversation was compacted: what was measured of it is not. */
   compacted?(scope: HermesTurnScope): void
   /**
@@ -675,7 +673,6 @@ export class HermesNativeRuntime
   readonly #attachments: HermesNativeAttachments
   readonly #interactions: HermesNativeInteractions
   readonly #history: (scope: HermesTurnScope) => Promise<readonly unknown[]>
-  readonly #images: HermesNativeOptions["images"]
   readonly #restage: HermesNativeOptions["restage"]
   readonly #compacted: HermesNativeOptions["compacted"]
   readonly #log: HermesLog | undefined
@@ -687,7 +684,6 @@ export class HermesNativeRuntime
     this.#attachments = options.attachments
     this.#interactions = options.interactions
     this.#history = options.history
-    this.#images = options.images
     this.#restage = options.restage
     this.#compacted = options.compacted
     this.#log = options.log
@@ -788,7 +784,7 @@ export class HermesNativeRuntime
         // A read-only catalog lookup: Hermes never saw the user's text.
         throwUnavailable(error)
       }
-      if (invocation && prompt.hasAttachments)
+      if (invocation && prompt.images)
         return {
           acknowledgement: "rejected",
           reason: "command-with-attachments",
@@ -843,7 +839,7 @@ export class HermesNativeRuntime
     }
 
     let text = prompt.text
-    let images = prompt.hasAttachments ? (this.#images?.take(scope) ?? []) : []
+    let images = prompt.images ?? []
     let resent: readonly ServerResentAttachment[] = []
     if (prompt.rewindSourceId !== undefined) {
       let target: ReturnType<typeof rewindTarget>
@@ -860,7 +856,7 @@ export class HermesNativeRuntime
       // A Retry names no text of its own and sends again the turn it
       // replaces, with its images and files, unless it stages its own.
       text ||= target.text
-      if (!prompt.hasAttachments) {
+      if (!prompt.images) {
         // Everything the resend carries is ready before the rewind takes the
         // turn back, so a resend that cannot carry it destroys nothing.
         // Hermes takes a prompt's images only from its image cache, while

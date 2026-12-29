@@ -11,9 +11,10 @@ import {
   SPEECH_MIME_TYPES,
 } from "../../../protocol/audio"
 import { artifactFileId } from "../../../protocol/node"
+import type { ServerAttachmentStage } from "../../core/runtime"
 import { MAX_ARTIFACT_BYTES } from "../../core/artifact-path"
 
-import { isRecord, sessionKey, sessionParams, utf8BytesWithin } from "./native"
+import { isRecord, sessionParams, utf8BytesWithin } from "./native"
 import {
   hermesAttachedImageArtifact,
   type HermesMediaArtifact,
@@ -81,46 +82,22 @@ function committedCopy(stored: string, bytes: Uint8Array, staged: string) {
   return actual === digest ? `${folder}/${name}` : undefined
 }
 
+const STAGED_HERMES_IMAGES = Symbol("staged-hermes-images")
+
+type StagedImages = {
+  [STAGED_HERMES_IMAGES]?: readonly HermesImageAttachment[]
+}
+
 /**
- * The images staged for each Session and not sent yet. Hermes' gateway
- * attaches nothing to a Session implicitly: `image.attach_bytes` only stores
- * an image, and a `prompt.submit` carries it in its `attachments`. The
- * Session's next send that carries a stage takes them all; a stage cleaned up
- * unsent takes back its own, so they never ride along with a later prompt.
+ * The images a stage left with Hermes, for the send that carries the stage.
+ * Hermes' gateway attaches nothing to a Session implicitly:
+ * `image.attach_bytes` only stores an image, and a `prompt.submit` carries it
+ * in its `attachments`. One never sent rides along with no other prompt.
  */
-export class HermesStagedImages {
-  readonly #sessions = new Map<string, HermesImageAttachment[]>()
-
-  add(
-    scope: { agentId: string; providerSessionId: string },
-    images: readonly HermesImageAttachment[]
-  ) {
-    if (images.length === 0) return
-    const key = sessionKey(scope)
-    this.#sessions.set(key, [...(this.#sessions.get(key) ?? []), ...images])
-  }
-
-  take(scope: {
-    agentId: string
-    providerSessionId: string
-  }): readonly HermesImageAttachment[] {
-    const key = sessionKey(scope)
-    const images = this.#sessions.get(key) ?? []
-    this.#sessions.delete(key)
-    return images
-  }
-
-  drop(
-    scope: { agentId: string; providerSessionId: string },
-    images: readonly HermesImageAttachment[]
-  ) {
-    const key = sessionKey(scope)
-    const kept = (this.#sessions.get(key) ?? []).filter(
-      (image) => !images.includes(image)
-    )
-    if (kept.length > 0) this.#sessions.set(key, kept)
-    else this.#sessions.delete(key)
-  }
+export function stagedHermesImages(
+  stage: ServerAttachmentStage
+): readonly HermesImageAttachment[] {
+  return (stage as StagedImages)[STAGED_HERMES_IMAGES] ?? []
 }
 
 export type HermesAudioScope = { agentId: string }
@@ -430,10 +407,7 @@ function audioReadiness(value: unknown, kind: "stt" | "tts"): AudioReadiness {
 export function createHermesContentOperations(input: {
   authority: HermesContentAuthority
   transport: HermesContentTransport
-  /** Where a stage leaves its images for the Session's next send. */
-  images?: HermesStagedImages
 }) {
-  const stagedImages = input.images ?? new HermesStagedImages()
   const requireScope = async (agentId: string, providerSessionId: string) => {
     let scope: unknown
     try {
@@ -583,8 +557,7 @@ export function createHermesContentOperations(input: {
       const artifactIds: (string | undefined)[] = []
       const references: string[] = []
       const publicAttachments: HermesPublicAttachment[] = []
-      // What Hermes stored stays stored and is carried by no send: only a
-      // whole stage leaves its images for the Session's next one.
+      // What Hermes stored stays stored: only a whole stage is ever sent.
       for (const attachment of prepared) {
         if (attachment.type === "image") {
           const result = await nativeRequest("image.attach_bytes", {
@@ -632,16 +605,15 @@ export function createHermesContentOperations(input: {
           ...(attachment.filename ? { filename: attachment.filename } : {}),
         })
       }
-      stagedImages.add(scope, images)
+      const staged: StagedImages = { [STAGED_HERMES_IMAGES]: images }
       return {
+        ...staged,
         public: publicAttachments,
         appendTo(text: string) {
           return [text.trim(), ...references].filter(Boolean).join("\n")
         },
         artifactIds: () => artifactIds,
-        async cleanup() {
-          stagedImages.drop(scope, images)
-        },
+        cleanup: async () => undefined,
       }
     },
     /**

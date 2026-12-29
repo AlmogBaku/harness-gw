@@ -33,6 +33,7 @@ import {
   type ServerTurnHandle,
   type ServerTurnListener,
 } from "../../core/runtime"
+import { stagedHermesImages } from "./content"
 import { isBlankText } from "../../core/member"
 import { storageReceipt } from "../../core/storage-receipt"
 import {
@@ -471,7 +472,9 @@ export class HermesTurnEngine {
         ...(rewindSourceId === undefined
           ? {}
           : { rewindSourceId, ...this.#correctionNamed(key, rewindSourceId) }),
-        ...(attachments?.public.length ? { hasAttachments: true } : {}),
+        ...(attachments?.public.length
+          ? { images: stagedHermesImages(attachments) }
+          : {}),
       },
       false,
       signal

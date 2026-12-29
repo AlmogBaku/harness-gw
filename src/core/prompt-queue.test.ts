@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from "vitest"
 
+import { useFakeClock } from "../../test/support/fake-clock"
 import { fakePromptQueue } from "../../test/support/fake-prompt-queue"
 import { captureLogs } from "../../test/support/log-capture"
 import type { PromptTurnInput } from "./events"
 import { providerSessionId, sessionId } from "./ids"
+import { ADMISSION_DEADLINE_MS } from "./limits"
 import { READY_LINK } from "./link"
 import {
   ServerTurnConflictError,
+  ServerTurnUncertainError,
   type ServerTurnEngine,
   type ServerTurnHandle,
   type SessionScope,
@@ -67,6 +70,20 @@ function coordinator(engine: ServerTurnEngine) {
     maxSubscriberBytes: 64 * 1024,
     logger: captureLogs().logger,
   })
+}
+
+/** The runtime takes its next prompts only once the test lets it. */
+function slowQueue({ queue: { send } }: ReturnType<typeof fakeRuntime>) {
+  const taken = Promise.withResolvers<void>()
+  const now = send.getMockImplementation()!
+  send.mockImplementation(async (...args) => {
+    await taken.promise
+    return now(...args)
+  })
+  return {
+    taking: () => vi.waitFor(() => expect(send).toHaveBeenCalled()),
+    take: taken.resolve,
+  }
 }
 
 const cancelled = { name: "ServerTurnEndedError", ending: "stopped" }
@@ -174,18 +191,103 @@ describe("Stop with prompts waiting", () => {
     const runtime = fakeRuntime()
     const sessions = coordinator(runtime.engine)
     await sessions.start(scope, prompt("first"), access)
-    const taken = Promise.withResolvers<void>()
-    const { send } = runtime.queue
-    const take = send.getMockImplementation()!
-    send.mockImplementation(async (...args) => {
-      await taken.promise
-      return take(...args)
-    })
+    const { taking, take } = slowQueue(runtime)
     const sent = sessions.start(scope, prompt("second"), access)
     const refused = expect(sent).rejects.toMatchObject(cancelled)
-    await vi.waitFor(() => expect(send).toHaveBeenCalled())
+    await taking()
     await sessions.stop(scope)
-    taken.resolve()
+    take()
     await refused
   })
+
+  it("leaves one being taken to wait where the runtime takes none back", async () => {
+    const runtime = fakeRuntime()
+    const { send, watch } = runtime.queue
+    const sessions = coordinator({
+      ...runtime.engine,
+      queue: { send, watch },
+    })
+    await sessions.start(scope, prompt("first"), access)
+    const { taking, take } = slowQueue(runtime)
+    const sent = sessions.start(scope, prompt("second"), access)
+    await taking()
+    await sessions.stop(scope)
+    take()
+    await vi.waitFor(() => expect(runtime.waiting.has("second")).toBe(true))
+    runtime.insert("second")
+    await expect(sent).resolves.toMatchObject({ messageId: "stored-second" })
+  })
+
+  it("refuses one still being prepared, which never reaches the runtime", async () => {
+    const runtime = fakeRuntime()
+    const sessions = coordinator(runtime.engine)
+    await sessions.start(scope, prompt("first"), access)
+    const prepared = Promise.withResolvers<{ prompt: string }>()
+    const prepare = vi.fn(() => prepared.promise)
+    const sent = sessions.start(
+      scope,
+      { clientId: "c1", sent: "second", prepare },
+      access
+    )
+    const refused = expect(sent).rejects.toMatchObject(cancelled)
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalled())
+    await sessions.stop(scope)
+    prepared.resolve({ prompt: "second" })
+    await refused
+    expect(runtime.queue.send).not.toHaveBeenCalled()
+  })
+})
+
+describe("a prompt the runtime is slow to take", () => {
+  it("is taken back when its sender gives up meanwhile", async () => {
+    const runtime = fakeRuntime()
+    const sessions = coordinator(runtime.engine)
+    await sessions.start(scope, prompt("first"), access)
+    const { taking, take } = slowQueue(runtime)
+    const gone = new AbortController()
+    const sent = sessions.start(scope, prompt("second"), access, {
+      signal: gone.signal,
+      cancelled: gone.signal,
+    })
+    const refused = expect(sent).rejects.toMatchObject(cancelled)
+    await taking()
+    gone.abort()
+    take()
+    await refused
+    expect(runtime.waiting.size).toBe(0)
+  })
+
+  it("is uncertain once the deadline passes, never refused", async () => {
+    const clock = useFakeClock()
+    const runtime = fakeRuntime()
+    const sessions = coordinator(runtime.engine)
+    await sessions.start(scope, prompt("first"), access)
+    slowQueue(runtime)
+    const refused = expect(
+      sessions.start(scope, prompt("second"), access)
+    ).rejects.toBeInstanceOf(ServerTurnUncertainError)
+    await clock.advance(ADMISSION_DEADLINE_MS)
+    await refused
+  })
+})
+
+it("hands a prompt over only after the send being started before it", async () => {
+  const runtime = fakeRuntime({ busy: true })
+  const sessions = coordinator(runtime.engine)
+  const started = Promise.withResolvers<void>()
+  runtime.engine.start.mockImplementationOnce(async () => {
+    await started.promise
+    throw new ServerTurnConflictError()
+  })
+  const sent = ["first", "second"].map((id) =>
+    sessions.start(scope, prompt(id), access)
+  )
+  await vi.waitFor(() => expect(runtime.engine.start).toHaveBeenCalled())
+  // Long enough for the second to overtake the first, if it could.
+  await new Promise((resolve) => setImmediate(resolve))
+  started.resolve()
+  await vi.waitFor(() => expect(runtime.waiting.size).toBe(2))
+  expect([...runtime.waiting.keys()]).toEqual(["first", "second"])
+  for (const id of ["first", "second"]) runtime.insert(id)
+  await Promise.all(sent)
 })
