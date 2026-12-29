@@ -748,6 +748,11 @@ export const HgwWaitingNotificationSchema = readObject({
     readObject({
       id: IdentifierSchema,
       text: z.string(),
+      /**
+       * The `clientId` its `session/prompt` carried, so the sender knows its
+       * own; absent for one the gateway did not send, or sent before a restart.
+       */
+      clientId: IdentifierSchema.optional(),
       /** `_hgw/session/withdraw` takes it back. */
       withdrawable: z.literal(true).optional(),
       /** `_hgw/session/steer_waiting` hands it to the running work. */

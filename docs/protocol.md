@@ -771,7 +771,10 @@ A connection that reads `waitingPrompts` among the gateway's `extensions` gets
 `_hgw/session/waiting` for each Session it follows: `{ sessionId, waiting }`
 (`HgwWaitingNotificationSchema`, `protocol/acp.ts`), after a resume and after
 every change. `waiting` is the whole list in the runtime's order, whoever sent
-each prompt and from whatever client: `{ id, text, withdrawable?, steerable? }`.
+each prompt and from whatever client:
+`{ id, text, clientId?, withdrawable?, steerable? }`. `clientId` is the one its
+`session/prompt` carried, by which a sender knows its own; a prompt the gateway
+did not send, or sent before it restarted, has none.
 `withdrawable` and `steerable` are present only where the runtime offers that for
 that prompt now. There is no reordering.
 

@@ -198,6 +198,8 @@ export type StartOptions = {
   onWaiting?: () => void
   /** The prompt as members are shown it, read once a waiting one is inserted. */
   echo?: () => readonly PromptPart[]
+  /** The id its client sent the prompt under, which its waiting row carries. */
+  clientId?: string
   /**
    * Aborts when the sender takes a waiting prompt back. A lost connection does
    * not: the runtime holds the prompt, so it outlives whoever sent it.
@@ -1104,8 +1106,16 @@ export class SessionCoordinator {
   readonly #sends: ClientAdmissions<HandedPrompt | undefined>
   /** The prompts answered before their provider proved it stored them. */
   readonly #answeredPrompts = new AnsweredPrompts()
-  /** What each prompt handed to the runtime is shown as once it is inserted. */
-  readonly #handedPrompts = new Map<string, () => readonly PromptPart[]>()
+  /**
+   * Each prompt handed to the runtime: the id its client gave it, and what it
+   * is shown as once it is inserted.
+   */
+  readonly #handedPrompts = new Map<
+    string,
+    Pick<StartOptions, "clientId" | "echo">
+  >()
+  /** Shows a Session's waiting prompts again, by session key. */
+  readonly #waitingViews = new Map<string, Set<() => void>>()
   readonly #creates: ClientAdmissions<unknown>
   /**
    * The Sessions a create here made and no prompt has reached, by session
@@ -2012,7 +2022,7 @@ export class SessionCoordinator {
               scope,
               { ...ids, ...prompt },
               access,
-              options,
+              { ...options, clientId },
               stage
             )
           )
@@ -2106,7 +2116,7 @@ export class SessionCoordinator {
     scope: SessionScope,
     input: PromptTurnInput,
     stage: ServerAttachmentStage | undefined,
-    { signal, echo }: StartOptions
+    { signal, echo, clientId }: StartOptions
   ): Promise<HandedPrompt> {
     const { queue } = this.options.engine
     if (!queue || input.rewindSourceId !== undefined)
@@ -2117,11 +2127,14 @@ export class SessionCoordinator {
       queue.send(scope, input, stage, aborted)
     )
     const shown = `${scopeKey(scope)}\n${handed.id}`
-    if (echo) {
-      this.#handedPrompts.set(shown, echo)
-      if (this.#handedPrompts.size > MAX_HANDED_PROMPTS)
-        this.#handedPrompts.delete(this.#handedPrompts.keys().next().value!)
-    }
+    this.#handedPrompts.set(shown, {
+      ...(clientId === undefined ? {} : { clientId }),
+      ...(echo ? { echo } : {}),
+    })
+    if (this.#handedPrompts.size > MAX_HANDED_PROMPTS)
+      this.#handedPrompts.delete(this.#handedPrompts.keys().next().value!)
+    // The runtime may have listed it before it said which one it is.
+    for (const show of this.#waitingViews.get(scopeKey(scope)) ?? []) show()
     // Its sender hears a withdrawal; one that already left does not.
     handed.inserted.catch(() => this.#handedPrompts.delete(shown))
     // A Stop that came while the runtime took the prompt covers it too.
@@ -2143,12 +2156,40 @@ export class SessionCoordinator {
     await queue.steer(scope, id)
   }
 
-  /** Reports the Session's waiting prompts as the runtime lists them. */
+  /**
+   * Reports the Session's waiting prompts as the runtime lists them, each one
+   * handed over here with the id its client sent it under.
+   */
   watchWaiting(
     scope: SessionScope,
-    listener: (waiting: readonly WaitingPrompt[]) => void
+    listener: (
+      waiting: readonly (WaitingPrompt & { clientId?: string })[]
+    ) => void
   ) {
-    return this.options.engine.queue?.watch(scope, listener)
+    const { queue } = this.options.engine
+    if (!queue) return undefined
+    const key = scopeKey(scope)
+    let listed: readonly WaitingPrompt[] = []
+    const show = () =>
+      listener(
+        listed.map((prompt) => {
+          const { clientId } =
+            this.#handedPrompts.get(`${key}\n${prompt.id}`) ?? {}
+          return clientId === undefined ? prompt : { ...prompt, clientId }
+        })
+      )
+    const views = this.#waitingViews.get(key) ?? new Set()
+    this.#waitingViews.set(key, views.add(show))
+    const leave = queue.watch(scope, (waiting) => {
+      listed = waiting
+      show()
+    })
+    return () => {
+      leave()
+      views.delete(show)
+      if (views.size === 0 && this.#waitingViews.get(key) === views)
+        this.#waitingViews.delete(key)
+    }
   }
 
   /**
@@ -2251,9 +2292,10 @@ export class SessionCoordinator {
     scope: SessionScope,
     input: PromptTurnInput,
     access: CoordinatorAccess,
-    { signal, quota, echo }: StartOptions,
+    { quota, ...options }: StartOptions,
     stage?: ServerAttachmentStage
   ): Promise<Execution | HandedPrompt> {
+    const { signal } = options
     signal?.throwIfAborted()
     const key = scopeKey(scope)
     // A discovery holds the admission while it asks the provider, and every
@@ -2277,7 +2319,7 @@ export class SessionCoordinator {
     // ACP has no prompt refused because work runs: the runtime takes it. An
     // admission in flight, or an uncertain turn, holds the Session as well.
     if (this.#turn(scope).owner.actor.getSnapshot().value !== "idle")
-      return this.#handOver(scope, input, stage, { signal, echo })
+      return this.#handOver(scope, input, stage, options)
     this.#assertCapacity(key, quota)
     signal?.throwIfAborted()
     const { turn, generation } = this.#admit(
@@ -2325,7 +2367,7 @@ export class SessionCoordinator {
     } catch (error) {
       // The runtime works on a turn this gateway has not met yet.
       if (error instanceof ServerTurnConflictError)
-        return await this.#handOver(scope, input, stage, { signal, echo })
+        return await this.#handOver(scope, input, stage, options)
       if (
         !deadline.signal.aborted &&
         !(error instanceof ServerTurnUncertainError)
@@ -3540,7 +3582,7 @@ export class SessionCoordinator {
   ): TurnEvent {
     const echo = this.#handedPrompts.get(
       `${scopeKey(scope)}\n${event.promptId}`
-    )
+    )?.echo
     return echo ? { ...event, content: echo() } : event
   }
 

@@ -223,7 +223,10 @@ export type SessionEvent =
   | { kind: "session-info"; row: SessionRow }
   | { kind: "commands"; capabilities: WorkspaceCapabilities }
   /** Every prompt the runtime holds behind running work, whoever sent it. */
-  | { kind: "waiting"; waiting: readonly WaitingPrompt[] }
+  | {
+      kind: "waiting"
+      waiting: readonly (WaitingPrompt & { clientId?: string })[]
+    }
   /** A status the runtime announced. Live only: never stored or replayed. */
   | { kind: "notice"; notice: SessionNotice }
   /** A failure that has no request to answer. */

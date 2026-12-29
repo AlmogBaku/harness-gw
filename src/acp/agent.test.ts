@@ -1775,7 +1775,7 @@ describe("AOS ACP agent", () => {
         {
           sessionId: CREATED,
           prompt: [{ type: "text", text }],
-          _meta: { [HGW_META_KEY]: { clientId: text } },
+          _meta: { [HGW_META_KEY]: { clientId: `client-${text}` } },
         },
         cancellationSignal ? { cancellationSignal } : {}
       )
@@ -1804,7 +1804,12 @@ describe("AOS ACP agent", () => {
 
     it("lists on every device, and shows in the turn on each once inserted", async () => {
       const { runtime, test, other, second } = await waiting()
-      const row = { id: "second", text: "second", withdrawable: true }
+      const row = {
+        id: "second",
+        text: "second",
+        clientId: "client-second",
+        withdrawable: true,
+      }
       await waitFor(() =>
         expect([test, other].map(({ recorder }) => listed(recorder))).toEqual([
           { sessionId: CREATED, waiting: [row] },
