@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.4.0](https://github.com/AlmogBaku/harness-gw/compare/v1.3.2...v1.4.0) (2026-12-29)
+
+
+### Features
+
+* **acp:** name a waiting prompt by its sender's client id ([08c2dc7](https://github.com/AlmogBaku/harness-gw/commit/08c2dc70d436a4fee52082e6f52e9d9ce900ddef))
+* **acp:** relay the prompts a runtime holds during a turn ([6128de1](https://github.com/AlmogBaku/harness-gw/commit/6128de16bfc8f62a164ae2d654d2e895ae14fe0f))
+* **claude-code:** send a prompt during a turn to the agent at once ([c8f7e22](https://github.com/AlmogBaku/harness-gw/commit/c8f7e22d751267597b1c69c81474bd54a5310287))
+* **core:** hand a prompt sent during a turn to the runtime ([099238f](https://github.com/AlmogBaku/harness-gw/commit/099238f247a233ba25ebeeccf674d1a76af5fe76))
+* **hermes:** leave a prompt sent during a turn to Hermes' queue ([cbe7a7c](https://github.com/AlmogBaku/harness-gw/commit/cbe7a7ca5166fd64a0dfe85b77c8cd92327cd6f6))
+* leave prompts sent during a turn to the runtime's own queue ([6eb25f0](https://github.com/AlmogBaku/harness-gw/commit/6eb25f011f6c72744275f028dd7df53ea18aceb6))
+* **openclaw:** use OpenClaw's own queue for prompts sent mid-turn ([7fc5ed3](https://github.com/AlmogBaku/harness-gw/commit/7fc5ed3d4181d8c80101061f5875ca54896e4db1))
+* **opencode:** leave a prompt sent during a turn to OpenCode ([a4a9873](https://github.com/AlmogBaku/harness-gw/commit/a4a9873fc387bb683bd3c60b38cf94b86de8ab56))
+
+
+### Bug Fixes
+
+* **gateway:** close the gaps a live Hermes showed in waiting prompts ([75928b5](https://github.com/AlmogBaku/harness-gw/commit/75928b59ac6d2ad71b9bf18ad2c0e4c1132f4350))
+* **gateway:** keep waiting prompts whole through Stop, cancel and races ([8d18e2a](https://github.com/AlmogBaku/harness-gw/commit/8d18e2abf7c2d3d2a5c3e68f5955efa31320a853))
+* **hermes:** send a prompt under one id, so none is queued twice ([70f8aca](https://github.com/AlmogBaku/harness-gw/commit/70f8acaf44d9277f9288c8e43a3da1e51d688dcb))
+
 ## [1.3.2](https://github.com/AlmogBaku/harness-gw/compare/v1.3.1...v1.3.2) (2026-12-28)
 
 
