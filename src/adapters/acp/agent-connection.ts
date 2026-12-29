@@ -5,6 +5,7 @@ import {
   type AvailableCommand,
   type BackgroundWork,
   type ClientConnection,
+  type ContentBlock,
   type CreateElicitationRequest,
   type CreateElicitationResponse,
   type InitializeResponse,
@@ -24,6 +25,7 @@ import type { SessionNotice } from "../../core/member"
 import type { AgentDirectory } from "./agents"
 import type { AgentDialer, AgentProcess } from "./connection"
 import { AcpRuntimeError, acpFailure } from "./failures"
+import { promptIdOf } from "./prompt-queue"
 import { dismissed } from "./requests"
 import { TOOL_SERVER_NAME } from "./tools"
 import {
@@ -124,8 +126,8 @@ export class OpenSession extends Conversation {
   /** Until when, on the clock, a timer set inside may start a turn. */
   timersUntil = 0
   listener: SessionListener | undefined
-  /** Messages sent into the running turn that the agent has not taken yet. */
-  steers = 0
+  /** The steers the agent has not taken in yet, by the id each is marked with. */
+  readonly steers = new Set<string>()
 
   constructor(readonly sessionId: string) {
     super()
@@ -165,6 +167,12 @@ export type AgentConnectionOptions = Readonly<{
    * call of an MCP App's page.
    */
   selfStarted(session: OpenSession, asking?: boolean): void
+  /** Hears the agent take in the prompt marked `promptId`, as it does. */
+  promptInserted(
+    session: OpenSession,
+    promptId: string,
+    messageId: string
+  ): void
   /** Hears a notice about a Session, or about a child of it. */
   noticed(sessionId: string, notice: SessionNotice): void
   logger: Logger
@@ -281,6 +289,26 @@ export class AgentConnection {
         throw new AcpRuntimeError("unavailable", { cause: error })
       throw error
     }
+  }
+
+  /**
+   * Sends a prompt into a Session that works, answered with its message id
+   * once the agent takes it in. It has no deadline, which would take it back:
+   * it waits as long as the tool call or the question before it does.
+   * `withdrawal` takes it back, and the agent's answer says whether in time.
+   */
+  async prompt(
+    sessionId: string,
+    prompt: readonly ContentBlock[],
+    withdrawal?: AbortSignal
+  ): Promise<string> {
+    const { connection } = await this.#connected()
+    const { messageId } = (await connection.agent.request(
+      methods.agent.session.prompt,
+      { sessionId, prompt: [...prompt] },
+      withdrawal ? { cancellationSignal: withdrawal } : undefined
+    )) as { messageId: string }
+    return messageId
   }
 
   /** Sends one notification to the agent. */
@@ -732,9 +760,12 @@ export class AgentConnection {
       return
     }
     if (!collecting) session.transcript.apply(update, at)
-    if (update.sessionUpdate === "user_message" && session.steers > 0) {
-      session.steers -= 1
-      session.transcript.corrected(update.messageId)
+    if (update.sessionUpdate === "user_message") {
+      const promptId = promptIdOf(update)
+      if (promptId && session.steers.delete(promptId))
+        session.transcript.corrected(update.messageId)
+      else if (promptId)
+        this.#options.promptInserted(session, promptId, update.messageId)
     }
     // A rewind is newer than the pinned SDK's update kinds.
     if ((received.sessionUpdate as string) === "session_rewound")

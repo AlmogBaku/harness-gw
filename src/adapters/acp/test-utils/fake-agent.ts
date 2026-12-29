@@ -181,7 +181,13 @@ export function fakeAgent({
   const connections = new Set<{ connection: AgentConnection; end(): void }>()
   let failing = false
   let busy = false
-  let taken: (() => void) | undefined
+  /** The prompts a long tool call holds up, in the order they came. */
+  const held = new Set<{
+    sessionId: string
+    text: string
+    take(): void
+    cancel(): void
+  }>()
   let refused: CallerError | undefined
   let down = false
   let calls = 0
@@ -281,6 +287,14 @@ export function fakeAgent({
     for (const { childId, update } of session.childUpdates)
       await send(connection, childId, update)
   }
+
+  /** As claude-agent-acp's cancel and close do to the prompts not begun on. */
+  function cancelHeld(sessionId: string) {
+    for (const prompt of held)
+      if (prompt.sessionId === sessionId) prompt.cancel()
+  }
+
+  let answering: Promise<void> | undefined
 
   function running_() {
     if (!running) throw new Error("No turn is running")
@@ -391,6 +405,7 @@ export function fakeAgent({
       .onRequest(methods.agent.session.delete, ({ params }) => {
         check()
         stored(params.sessionId)
+        cancelHeld(params.sessionId)
         sessions.delete(params.sessionId)
         openOn.delete(params.sessionId)
         return {}
@@ -429,7 +444,7 @@ export function fakeAgent({
         if (params.configId === "agent") session.agent = value
         return { configOptions: configOptions(session) } as never
       })
-      .onRequest(methods.agent.session.prompt, async ({ params }) => {
+      .onRequest(methods.agent.session.prompt, async ({ params, signal }) => {
         check()
         const session = stored(params.sessionId)
         const connection = openOn.get(session.sessionId)
@@ -437,10 +452,23 @@ export function fakeAgent({
           throw RequestError.invalidRequest({ reason: "session not open" })
         // As Claude Code does.
         session.archived = false
-        await new Promise<void>((resolve) => {
-          if (busy) taken = resolve
-          else resolve()
-        })
+        if (busy)
+          await new Promise<void>((resolve, reject) => {
+            const prompt = {
+              sessionId: session.sessionId,
+              text: (params.prompt[0] as { text?: string }).text ?? "",
+              take() {
+                held.delete(prompt)
+                resolve()
+              },
+              cancel() {
+                held.delete(prompt)
+                reject(RequestError.requestCancelled())
+              },
+            }
+            held.add(prompt)
+            signal.addEventListener("abort", prompt.cancel, { once: true })
+          })
         const messageId = id("user")
         const message = { sessionUpdate: "user_message", messageId }
         prompts.push(params.prompt)
@@ -463,7 +491,10 @@ export function fakeAgent({
           state: "running",
           background: background.get(session.sessionId) ?? [],
         })
-        running = { sessionId: session.sessionId, replies: 0, connection }
+        const replies =
+          running?.sessionId === session.sessionId ? running.replies : 0
+        running = { sessionId: session.sessionId, replies, connection }
+        await answering
         return { messageId }
       })
       .onRequest(methods.agent.terminal.cancel, ({ params }) => {
@@ -472,6 +503,7 @@ export function fakeAgent({
       })
       .onNotification(methods.agent.session.cancel, ({ params }) => {
         if (!sessions.has(params.sessionId)) stops.push(params.sessionId)
+        cancelHeld(params.sessionId)
         for (const wake of cancels.splice(0)) wake()
       })
       .onRequest(
@@ -711,10 +743,20 @@ export function fakeAgent({
     busy() {
       busy = true
     },
-    take() {
-      busy = false
-      taken?.()
+    /** Takes in the held prompt `text` alone, or all of them and all to come. */
+    take(text?: string) {
+      if (text === undefined) busy = false
+      for (const prompt of held)
+        if (text === undefined || prompt.text === text) prompt.take()
     },
+    /** Holds the answers of the prompts it takes in, until the call it returns. */
+    delayAnswers() {
+      const { promise, resolve } = Promise.withResolvers<void>()
+      answering = promise
+      return resolve
+    },
+    /** The texts of the prompts held now. */
+    held: () => [...held].map(({ text }) => text),
     /** Resolves at the next `session/cancel` the agent receives. */
     cancelled: () => new Promise<void>((resolve) => cancels.push(resolve)),
     /** Begins a turn in an open Session with no prompt, as a timer does. */

@@ -106,6 +106,21 @@ export class AcpAttachmentStage implements ServerAttachmentStage {
   async cleanup() {}
 }
 
+/** A prompt as the agent takes it: its text, then what `stage` attaches. */
+export async function promptBlocks(
+  prompt: string,
+  stage: ServerAttachmentStage | undefined,
+  signal?: AbortSignal
+): Promise<ContentBlock[]> {
+  if (stage && !(stage instanceof AcpAttachmentStage))
+    throw new Error("The attachment stage is not the acp runtime's")
+  const attached = (await stage?.blocks(signal)) ?? []
+  // A prompt of attachments alone has no text, and Claude takes no empty one.
+  return prompt.trim()
+    ? [{ type: "text", text: prompt }, ...attached]
+    : attached
+}
+
 /** The bytes as text, when they are UTF-8 text. */
 function textOf(data: string) {
   try {
