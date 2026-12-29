@@ -10,6 +10,7 @@ import {
   type Cost,
   type OwnTurnEvent,
   type PendingRequest,
+  type PromptTurnInput,
   type RequestReply,
   type TokenUsage,
   type TurnEvent,
@@ -58,6 +59,9 @@ import {
 } from "./children"
 import { OpenClawClientRequestError } from "./client"
 import {
+  boundedText,
+  MAX_TEXT_BYTES,
+  messageText,
   OpenClawContentPublicError,
   prepareOpenClawChatAttachments,
   readOpenClawChatAttachments,
@@ -72,6 +76,13 @@ import {
   type OpenClawSession,
 } from "./native-schemas"
 import {
+  joinsPrompts,
+  OpenClawPromptQueue,
+  storedPrompt,
+  type InsertedPrompt,
+} from "./prompt-queue"
+import { OpenClawTurnPublicError, sendUncertain } from "./run-errors"
+import {
   OpenClawSessionSubscriptions,
   type OpenClawReconciliationFence,
   type OpenClawSessionLease,
@@ -81,7 +92,6 @@ import { openClawToolKind } from "./tool-kinds"
 import { projectTodos, type Todo } from "../todos"
 
 const MAX_TURN_BYTES = 1_048_576
-const MAX_TEXT_BYTES = 2_000_000
 const MAX_QUEUE_EVENTS = 4_096
 const MAX_QUEUE_BYTES = 8_000_000
 const MAX_SESSION_LOOKUP_ROWS = 100
@@ -145,20 +155,6 @@ export type OpenClawBoundReplies = Readonly<{
     childSessionId?: string
   ): PendingRequest
 }>
-
-export class OpenClawTurnPublicError extends Error {
-  constructor(
-    readonly code:
-      | "HGW_PROVIDER_UNAVAILABLE"
-      | "HGW_SEND_UNCERTAIN"
-      | "HGW_STOP_UNCERTAIN",
-    message: string,
-    options?: ErrorOptions
-  ) {
-    super(message, options)
-    this.name = "OpenClawRunPublicError"
-  }
-}
 
 /**
  * An Edit or Retry OpenClaw cannot rewind to: it refused the rewind, or the
@@ -342,6 +338,10 @@ type ActiveRun = {
    * and rejected once the run ends without one.
    */
   stored?: ReturnType<typeof storageReceipt>
+  /** OpenClaw began the run, so the prompt that opened it is shown too. */
+  adopted?: true
+  /** The prompts the run took in that are shown, by the id they waited under. */
+  inserted: Set<string>
   settled: Promise<void>
   resolveSettled(): void
 }
@@ -351,7 +351,10 @@ type HistorySnapshot = {
   sessionId: string
   messages: unknown[]
   hasActiveRun?: boolean
+  /** The runs at work, and the prompts waiting behind them. */
   activeRunIds?: string[]
+  /** Those of `activeRunIds` that are prompts no run took in yet. */
+  waitingRunIds: ReadonlySet<string>
   inFlightRun?: {
     runId: string
     text: string
@@ -421,11 +424,6 @@ const unresolved: McpToolNameResolver = () => undefined
 
 function scopeKey(scope: SessionScope) {
   return `${scope.agentId}\u0000${scope.providerSessionId}`
-}
-
-function boundedText(value: unknown) {
-  if (typeof value !== "string") return undefined
-  return encoder.encode(value).byteLength <= MAX_TEXT_BYTES ? value : undefined
 }
 
 function nonnegativeInteger(value: unknown) {
@@ -532,21 +530,6 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
-function messageText(value: unknown) {
-  const message = record(value)
-  if (!message) return undefined
-  if (typeof message.content === "string") return boundedText(message.content)
-  if (!Array.isArray(message.content)) return undefined
-  let text = ""
-  for (const part of message.content) {
-    const item = record(part)
-    if (item?.type !== "text" || typeof item.text !== "string") continue
-    text += item.text
-    if (encoder.encode(text).byteLength > MAX_TEXT_BYTES) return undefined
-  }
-  return text || undefined
-}
-
 function completedHistoryText(history: HistorySnapshot, runId: string) {
   for (let index = history.messages.length - 1; index >= 0; index -= 1) {
     const message = history.messages[index]
@@ -577,8 +560,7 @@ function authoritativeRecoveryRunId(
   history: HistorySnapshot,
   normalizedRunId: string
 ) {
-  const active = new Set(history.activeRunIds ?? [])
-  if (history.inFlightRun) active.add(history.inFlightRun.runId)
+  const active = runningRunIds(history)
   if (active.size === 1) return [...active][0]
   if (
     active.size === 0 &&
@@ -589,9 +571,16 @@ function authoritativeRecoveryRunId(
   return undefined
 }
 
+/** The runs at work, without the prompts that wait behind them. */
+function runningRunIds(history: HistorySnapshot) {
+  const running = new Set(history.activeRunIds ?? [])
+  for (const runId of history.waitingRunIds) running.delete(runId)
+  if (history.inFlightRun) running.add(history.inFlightRun.runId)
+  return running
+}
+
 function uniqueActiveRunId(history: HistorySnapshot) {
-  const active = new Set(history.activeRunIds ?? [])
-  if (history.inFlightRun) active.add(history.inFlightRun.runId)
+  const active = runningRunIds(history)
   return active.size === 1 ? [...active][0] : undefined
 }
 
@@ -612,6 +601,16 @@ function progressRunId(event: EventFrame) {
     (phase === "end" || phase === "error")
     ? undefined
     : payload.runId
+}
+
+/** The prompts a run took in so far, which an earlier segment has shown. */
+function steeredInto(history: HistorySnapshot, runId: string) {
+  return new Set(
+    history.messages.flatMap((message) => {
+      const prompt = storedPrompt(message)
+      return prompt?.steered === runId ? [prompt.promptId] : []
+    })
+  )
 }
 
 function authoritativelyIdle(history: HistorySnapshot) {
@@ -771,10 +770,27 @@ function validateHistory(
     sessionKey: expectedSessionKey,
     sessionId: record.sessionId,
     messages: record.messages,
+    waitingRunIds: waitingRunIds(record.pendingInputs),
     ...(hasActiveRun === undefined ? {} : { hasActiveRun }),
     ...(activeRunIds === undefined ? {} : { activeRunIds }),
     ...(inFlightRun ? { inFlightRun } : {}),
   }
+}
+
+/**
+ * The runs of the prompts that wait: OpenClaw counts each as active from the
+ * moment it took it, queued, or on its way into the running work (`steerNow`).
+ */
+function waitingRunIds(pendingInputs: unknown): ReadonlySet<string> {
+  const rows = record(pendingInputs)?.items
+  return new Set(
+    (Array.isArray(rows) ? rows : []).flatMap((candidate) => {
+      const row = record(candidate)
+      return validId(row?.runId) && (row.queued === true || row.steerNow)
+        ? [row.runId]
+        : []
+    })
+  )
 }
 
 /**
@@ -792,6 +808,37 @@ function admittedRun(value: unknown) {
   )
     return undefined
   return { runId: answer.runId, finished: answer.status === "ok" }
+}
+
+/** The attachments OpenClaw staged for a prompt, never another runtime's. */
+function stagedFor(stage: ServerAttachmentStage | undefined) {
+  const staged = readOpenClawChatAttachments(stage)
+  if (stage && !staged)
+    throw new Error("The staged attachment payload does not belong to OpenClaw")
+  return staged
+}
+
+function sendParamsOf(
+  prompt: {
+    sessionKey: string
+    agentId: string
+    message: string
+    idempotencyKey: string
+  },
+  staged: ReturnType<typeof stagedFor>
+) {
+  const params = staged
+    ? prepareOpenClawChatAttachments(
+        { ...prompt, attachments: staged.attachments },
+        staged.policy
+      ).native
+    : { ...prompt, suppressCommandInterpretation: true }
+  if (
+    encoder.encode(prompt.message).byteLength > MAX_TURN_BYTES ||
+    !validateChatSendParams(params)
+  )
+    throw new Error("Invalid OpenClaw chat.send request")
+  return params
 }
 
 /**
@@ -1192,6 +1239,7 @@ export type OpenClawTurnWatch = Pick<
 >
 
 export class OpenClawTurnEngine implements ServerTurnEngine {
+  readonly queue: OpenClawPromptQueue
   readonly #client: OpenClawRunRequestClient
   readonly #subscriptions: OpenClawSessionSubscriptions
   readonly #toolEvents: boolean
@@ -1231,6 +1279,12 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
     this.#replies = options.replies
     this.#mcpToolNames = options.mcpToolNames
     this.#watch = options.watch
+    this.queue = new OpenClawPromptQueue({
+      client: options.client,
+      subscriptions: options.subscriptions,
+      watch: options.watch,
+      submit: (...prompt) => this.#submit(...prompt),
+    })
     // A send is answered as its run starts, so no open request hears the link
     // drop: each bound run reads its history, and one it cannot read is lost.
     options.watch.upstream?.subscribe((state) => {
@@ -1255,11 +1309,7 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
       : input.rewindSourceId
     // A Retry is an empty prompt that sends the turn it rewinds again.
     const retry = rewindSourceId !== undefined && isBlankText(text)
-    const stagedAttachments = readOpenClawChatAttachments(attachmentStage)
-    if (attachmentStage && !stagedAttachments)
-      throw new Error(
-        "The staged attachment payload does not belong to OpenClaw"
-      )
+    const stagedAttachments = stagedFor(attachmentStage)
     if (replies && stagedAttachments)
       throw new Error(
         "OpenClaw request replies cannot include staged attachments"
@@ -1356,32 +1406,16 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
         rewindSourceId === undefined
           ? undefined
           : rewindTarget(baseline, rewindSourceId, retry)
-      const sendFor = (message: string) => {
-        const params = stagedAttachments
-          ? prepareOpenClawChatAttachments(
-              {
-                sessionKey: baseline.sessionKey,
-                agentId: scope.agentId,
-                message,
-                idempotencyKey: input.turnId,
-                attachments: stagedAttachments.attachments,
-              },
-              stagedAttachments.policy
-            ).native
-          : {
-              sessionKey: baseline.sessionKey,
-              agentId: scope.agentId,
-              message,
-              idempotencyKey: input.turnId,
-              suppressCommandInterpretation: true,
-            }
-        if (
-          encoder.encode(message).byteLength > MAX_TURN_BYTES ||
-          !validateChatSendParams(params)
+      const sendFor = (message: string) =>
+        sendParamsOf(
+          {
+            sessionKey: baseline.sessionKey,
+            agentId: scope.agentId,
+            message,
+            idempotencyKey: input.turnId,
+          },
+          stagedAttachments
         )
-          throw new Error("Invalid OpenClaw chat.send request")
-        return params
-      }
       let sendParams = replies
         ? undefined
         : sendFor(retry ? rewind!.text! : text!)
@@ -1431,6 +1465,9 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
         approvalKeys: new Map(),
         children: new Map(),
         held: new Map(),
+        inserted: replies
+          ? steeredInto(baseline, repliesBinding!.runId)
+          : new Set(),
         ...(replies ? {} : { stored: storageReceipt() }),
         ...settlement(),
       }
@@ -1481,29 +1518,15 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
         }
       }
 
-      let sent = false
-      let admitted: ReturnType<typeof admittedRun>
+      let finished: boolean
       try {
-        const answer = await this.#client.request<unknown>(
-          "chat.send",
-          sendParams!,
-          {
-            // An abandoned admission stops the native request until it is answered.
-            signal,
-            onSent: () => {
-              sent = true
-            },
-          }
-        )
-        sent = true
-        admitted = admittedRun(answer)
-        if (admitted?.runId !== active.nativeRunId)
-          throw new OpenClawTurnPublicError(
-            "HGW_SEND_UNCERTAIN",
-            "OpenClaw may have accepted this turn."
-          )
+        finished = await this.#send(sendParams!, signal)
       } catch (error) {
-        if (rewind || mayHaveLanded(error, sent)) {
+        if (
+          rewind ||
+          (error instanceof OpenClawTurnPublicError &&
+            error.code === "HGW_SEND_UNCERTAIN")
+        ) {
           active.uncertain = true
           this.#markUncertain(
             active,
@@ -1520,10 +1543,10 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
           )
         active.queue.close()
         active.resolveSettled()
-        throw providerUnavailable(error)
+        throw error
       }
       // A run OpenClaw already finished ends from its history.
-      if (admitted.finished && !active.terminal)
+      if (finished && !active.terminal)
         this.#reconcile(active).catch(() => this.#markStreamLost(active))
       return this.#handle(active)
     } catch (error) {
@@ -1540,6 +1563,61 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
       if (error instanceof OpenClawRewindRefusedError) throw error
       throw providerUnavailable(error)
     }
+  }
+
+  /**
+   * Sends one prompt while the Session works, for OpenClaw to steer with or
+   * to queue as the Session is set to. A queued one may open a run of its own,
+   * so the Session gets the gateway's tools as a turn's does.
+   */
+  async #submit(
+    scope: SessionScope,
+    input: PromptTurnInput,
+    stage?: ServerAttachmentStage,
+    signal?: AbortSignal
+  ) {
+    const params = sendParamsOf(
+      {
+        sessionKey: scope.providerSessionId,
+        agentId: scope.agentId,
+        message: input.prompt,
+        idempotencyKey: input.turnId,
+      },
+      stagedFor(stage)
+    )
+    await this.#enableAosTools(scope.agentId, scope.providerSessionId).catch(
+      (error: unknown) => {
+        throw error instanceof ServerSessionNotFoundError
+          ? error
+          : providerUnavailable(error)
+      }
+    )
+    await this.#send(params, signal)
+  }
+
+  /** Sends one prompt; resolves with whether its run is over already. */
+  async #send(
+    params: ReturnType<typeof sendParamsOf>,
+    signal: AbortSignal | undefined
+  ) {
+    let sent = false
+    let admitted: ReturnType<typeof admittedRun>
+    try {
+      const answer = await this.#client.request<unknown>("chat.send", params, {
+        // An abandoned admission stops the native request until it is answered.
+        signal,
+        onSent: () => {
+          sent = true
+        },
+      })
+      admitted = admittedRun(answer)
+    } catch (error) {
+      throw mayHaveLanded(error, sent)
+        ? sendUncertain(error)
+        : providerUnavailable(error)
+    }
+    if (admitted?.runId !== params.idempotencyKey) throw sendUncertain()
+    return admitted.finished
   }
 
   /**
@@ -1783,6 +1861,9 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
         const adopting = !discovered && !this.#admittedRun(scope, nativeRunId)
         if (adopting)
           await this.#mcpToolNames?.load(scope.agentId, history.sessionKey)
+        const joined = adopting
+          ? await this.#joinedPrompts(scope, nativeRunId, history)
+          : []
         const currentApprovalReplay = lease.approvalReplay()
         const currentApprovalReplayKey = lease.approvalReplayKey
         if (discoveryDirty || generation !== this.#subscriptions.generation) {
@@ -1803,7 +1884,9 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
             baseline: history,
             nativeRunId,
             lastSeen: 0,
+            adopted: true,
           })
+          for (const prompt of joined) this.#showInserted(active, prompt)
           // The snapshot goes first: a live event must not overtake it.
           this.#applyHistory(active, history)
           lease = undefined
@@ -1906,8 +1989,16 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
       announced = runId
       listener.onTurn()
     }
-    const check = async (lease: OpenClawSessionLease, again: boolean) =>
-      announce(uniqueActiveRunId(await this.#history(scope, lease)), again)
+    const check = async (lease: OpenClawSessionLease, again: boolean) => {
+      const history = await this.#history(scope, lease).catch(
+        (error: unknown) => {
+          // A Session never written to runs nothing yet, and may still.
+          if (error instanceof ServerSessionNotFoundError) return undefined
+          throw error
+        }
+      )
+      if (history) announce(uniqueActiveRunId(history), again)
+    }
     const watch = createLink({
       ...this.#watch,
       dial: async (signal, lost) => {
@@ -2025,8 +2116,12 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
     }
     if (!validateChatHistoryParams(params))
       throw new Error("Invalid OpenClaw chat.history request")
+    const answer = await this.#client.request<unknown>("chat.history", params)
+    // OpenClaw answers for a Session it does not hold, naming no transcript.
+    if (record(answer) && record(answer)!.sessionId === undefined)
+      throw new ServerSessionNotFoundError()
     const history = validateHistory(
-      await this.#client.request<unknown>("chat.history", params),
+      answer,
       lease.key,
       scope.agentId,
       expectedSessionId
@@ -2106,6 +2201,8 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
       nativeRunId: string
       lastSeen: number
       shown?: NonNullable<HistorySnapshot["inFlightRun"]>
+      /** OpenClaw began the run by itself. */
+      adopted?: boolean
     }
   ) {
     const { baseline, shown } = options
@@ -2146,6 +2243,8 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
       approvalKeys: new Map(),
       children: new Map(),
       held: new Map(),
+      ...(options.adopted ? { adopted: true } : {}),
+      inserted: shown ? steeredInto(baseline, shown.runId) : new Set(),
       ...settlement(),
     }
     holder.active = active
@@ -2174,7 +2273,10 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
     else this.#accept(active, event)
   }
 
-  /** OpenClaw pushes each transcript row it stores; the prompt's is its receipt. */
+  /**
+   * OpenClaw pushes each transcript row it stores: the prompt's own is its
+   * receipt, and another prompt's shows it where the run took it in.
+   */
   #acceptStored(active: ActiveRun, event: EventFrame) {
     const payload = event.payload as Record<string, unknown>
     const identity = readSessionMessageIdentity(payload.message, payload)
@@ -2184,6 +2286,68 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
       validId(identity.id)
     )
       active.stored?.resolve(identity.id)
+    this.#takeIn(active, payload.message, payload)
+    const row = storedPrompt(payload.message, payload)
+    if (
+      !row ||
+      !active.adopted ||
+      !joinsPrompts(row.promptId) ||
+      active.inserted.has(active.nativeRunId)
+    )
+      return
+    this.queue
+      .joined(active.scope, active.nativeRunId, row)
+      .then((prompts) => {
+        for (const prompt of prompts) this.#showInserted(active, prompt)
+      })
+      .catch((err: unknown) =>
+        this.#watch.logger.warn({ err }, "openclaw.queue.joined_failed")
+      )
+  }
+
+  /**
+   * Shows a stored prompt the run took in while it ran, which OpenClaw marks
+   * with the run (`steerTargetRunId`) as it confirms it, or the one that
+   * opened a run OpenClaw began by itself.
+   */
+  #takeIn(
+    active: ActiveRun,
+    message: unknown,
+    envelope?: Record<string, unknown>
+  ) {
+    const prompt = storedPrompt(message, envelope)
+    if (
+      prompt &&
+      (prompt.steered === active.nativeRunId ||
+        (active.adopted && prompt.promptId === active.nativeRunId))
+    )
+      this.#showInserted(active, prompt)
+  }
+
+  #showInserted(
+    active: ActiveRun,
+    { promptId, messageId, text }: InsertedPrompt
+  ) {
+    if (active.terminal || active.inserted.has(promptId)) return
+    active.inserted.add(promptId)
+    active.queue.push({
+      kind: TurnEventKind.PromptInserted,
+      promptId,
+      messageId,
+      text,
+    })
+  }
+
+  /** The waiting prompts OpenClaw joined into the message `runId` runs. */
+  async #joinedPrompts(
+    scope: SessionScope,
+    runId: string,
+    history: HistorySnapshot
+  ) {
+    const row = history.messages
+      .map((message) => storedPrompt(message))
+      .findLast((prompt) => prompt && joinsPrompts(prompt.promptId))
+    return row ? this.queue.joined(scope, runId, row) : []
   }
 
   /**
@@ -3322,6 +3486,7 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
   #applyHistory(active: ActiveRun, history: HistorySnapshot) {
     if (active.terminal || this.#active.get(scopeKey(active.scope)) !== active)
       return
+    for (const message of history.messages) this.#takeIn(active, message)
     const exactInFlight = history.inFlightRun?.runId === active.nativeRunId
     if (exactInFlight) {
       for (const event of history.inFlightRun?.events ?? []) {

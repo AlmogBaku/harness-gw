@@ -7,7 +7,9 @@ model credentials. aos-ui is the first-class client.
 
 ## Prerequisites
 
-- A reachable, already configured OpenClaw Gateway
+- A reachable, already configured OpenClaw Gateway, version 2026.12.12 or newer.
+  An older one lacks `chat.steerNow` with `retryQueued`, and before 2026.11.5 it
+  reports queued messages wrongly; the gateway works around neither.
 - Private, owner-only files containing the Gateway device identity and device token
 - A private guest-invitation signing-key file when the guest listener is enabled
 
@@ -231,9 +233,12 @@ uses it as the required `cwd` for `session/new` and `session/resume`.
 
 - AOS reads provider Agents, Sessions, history, model catalog, context usage, runs, questions, permissions, and supported image/file attachments through the negotiated Gateway policy.
 - A question's answer is held only to OpenClaw's own rules: no empty value, blank text only for a secret or form question, one value unless the question is multi-select, and typed text only where the question takes it. OpenClaw bounds no answer's length, and question text and option labels are read up to 512 KiB a field.
-- Session creation, rename, pin, archive, delete, fork, edit/regenerate, and Artifacts are available. Todos, Activity, steering, and visibility changes are unavailable because the pinned Gateway leaves do not prove matching native operations. Avatar writes are available for Agents with an authored config entry. Voice becomes available when the gateway `voice` block is configured; see [Use voice](https://github.com/AlmogBaku/aos-ui/blob/main/docs/chat-voice.md).
+- Session creation, rename, pin, archive, delete, fork, edit/regenerate, and Artifacts are available. Todos, Activity, and visibility changes are unavailable because the pinned Gateway leaves do not prove matching native operations. Avatar writes are available for Agents with an authored config entry. Voice becomes available when the gateway `voice` block is configured; see [Use voice](https://github.com/AlmogBaku/aos-ui/blob/main/docs/chat-voice.md).
 - Read state is available when the Gateway's hello advertises `session-unread-ack-contract`: AOS reads a Session row's `unread` and writes `{ unread }` through `sessions.patch`. Without it, AOS neither reads nor writes read state.
 - The gateway calls `sessions.subscribe` and sends operator connections `_hgw/catalog_invalidated` once per burst of `sessions.changed`, the first change opening a one-second window. It subscribes again on each new Gateway connection.
+- A message sent while a run works goes to OpenClaw at once as an ordinary `chat.send`, which steers with it or queues it as the Session's own `/queue` mode says (steer by default). The gateway names no mode, and holds, orders, and resends nothing. The Session's waiting list is what `chat.history` lists as `queued` in `pendingInputs`, whoever sent it, read again on each `sessions.changed`; a message on its way into the running work is no longer in it, and one an automation wrote, OpenClaw hides, or a guest invitation sets up is left out. Each listed message can be taken back (`chat.abort` with `discardPendingInput`) and, unless OpenClaw waits for background work or says the run cannot take it, handed to the running work (`chat.steerNow` with `retryQueued`). OpenClaw has no call that clears the queue and lets the run go on, so a Stop takes the waiting messages back one by one, then stops the run.
+- A message is answered once OpenClaw stores it, from its `session.message` or, after a lost connection, from its receipt (`inputReceipts`). In OpenClaw's `collect` queue mode several waiting messages are stored as one: live they show as separate messages under ids of their own, and a reload shows the one joined message.
+- A plain message sent while OpenClaw asks a question answers that question, as OpenClaw itself has it.
 - Edit and Retry rewind with `sessions.rewind`, then send. Those are two writes: a send that fails after the rewind is reported as an uncertain send. The rewound message must be within the Session's last 200 history rows, its attachments are not restored, and an empty Retry of a message that had attachments is refused.
 - OpenClaw lists a Session from its create. One the gateway created and nobody prompted is left out of every list, and once nothing holds it (at once after `session/close`, else after 300 s) the gateway deletes it with `sessions.delete`, after `chat.history` shows no message and no running turn; see `docs/protocol.md`, Session lifecycle methods. A forked Session is never discarded.
 - Fork uses `sessions.create` with `fork: true`, from the last completed turn while the Session is running. OpenClaw refuses to fork a Session past about 100k tokens.

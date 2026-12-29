@@ -785,12 +785,12 @@ that prompt now. There is no reordering.
 
 What each runtime does natively:
 
-| Runtime     | A waiting prompt                                                        |
-| ----------- | ----------------------------------------------------------------------- |
-| Hermes      | [Runs after the turn, joined with others](runtimes/hermes.md)           |
-| Claude Code | [Is read at the next tool boundary, or after the turn](runtimes/acp.md) |
-| OpenClaw    | [See its page](runtimes/openclaw.md)                                    |
-| OpenCode    | [See its page](runtimes/opencode.md)                                    |
+| Runtime     | A waiting prompt                                                                     |
+| ----------- | ------------------------------------------------------------------------------------ |
+| Hermes      | [Runs after the turn, joined with others](runtimes/hermes.md)                        |
+| Claude Code | [Is read at the next tool boundary, or after the turn](runtimes/acp.md)              |
+| OpenClaw    | [Steers the running turn, or waits, as its `/queue` mode says](runtimes/openclaw.md) |
+| OpenCode    | [Is read at its next step; it cannot be taken back](runtimes/opencode.md)            |
 
 ## Run stream
 

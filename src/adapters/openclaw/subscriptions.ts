@@ -168,6 +168,8 @@ export class OpenClawSessionSubscriptions {
   #sessionEvents = false
   /** The generation `sessions.subscribe` was last sent on. */
   #sessionEventsGeneration: number | undefined
+  /** Who hears that a Session changed, while `sessionEvents` is asked for. */
+  readonly #changes = new Set<(sessionKey: string | undefined) => void>()
 
   constructor(client: OpenClawSubscriptionRequestClient, logger: Logger) {
     this.#client = client
@@ -229,8 +231,30 @@ export class OpenClawSessionSubscriptions {
     })
   }
 
+  /**
+   * Hears each `sessions.changed`, with the Session it names; one that names
+   * none may be of any. The Gateway sends them only after `sessionEvents`.
+   */
+  onSessionsChanged(listener: (sessionKey: string | undefined) => void) {
+    this.#changes.add(listener)
+    return () => {
+      this.#changes.delete(listener)
+    }
+  }
+
   accept(candidate: unknown, generation: number) {
-    if (generation !== this.#generation || !validNativeEvent(candidate)) return
+    if (generation !== this.#generation) return
+    if (
+      isGatewayEventFrame(candidate) &&
+      candidate.event === "sessions.changed"
+    ) {
+      const changed = candidate.payload as { sessionKey?: unknown } | undefined
+      const key = changed?.sessionKey
+      for (const listener of this.#changes)
+        listener(typeof key === "string" ? key : undefined)
+      return
+    }
+    if (!validNativeEvent(candidate)) return
     const payload = candidate.payload as Record<string, unknown>
     const sessionKey = payload.sessionKey as string
     if (candidate.event === "session.approval")
@@ -410,7 +434,12 @@ export class OpenClawSessionSubscriptions {
 
   #createCoordinator() {
     return new GatewaySessionMessageSubscriptionCoordinator({
-      request: async <T>(method: string, params: Record<string, unknown>) => {
+      request: async <T>(method: string, named: Record<string, unknown>) => {
+        // The client names options nobody set as `undefined`, which the
+        // protocol's closed schemas refuse and JSON leaves out.
+        const params = Object.fromEntries(
+          Object.entries(named).filter(([, value]) => value !== undefined)
+        )
         const valid =
           method === "sessions.messages.subscribe"
             ? validateSessionsMessagesSubscribeParams(params)
