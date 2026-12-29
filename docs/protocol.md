@@ -206,7 +206,8 @@ The `initialize` response's `_meta.hgw` (`HgwInitializeMetaSchema`):
     "readState": true,
     "focus": true,
     "guestProjection": true,
-    "historyPages": true
+    "historyPages": true,
+    "waitingPrompts": true
   }
 }
 ```
@@ -266,6 +267,7 @@ The guest listener advertises (`GUEST_EXTENSIONS`, `src/guest/acp.ts`):
 | `focus`           | `false` |
 | `guestProjection` | `true`  |
 | `historyPages`    | `true`  |
+| `waitingPrompts`  | `true`  |
 
 The invited Session's capabilities report slash commands, models, and context
 usage unavailable, and steering and rewind as the runtime reports them.
@@ -281,6 +283,7 @@ invited conversation by its reference alone; any other Session id is
 | `session/resume`                                                                                                                                             | The invited conversation only. A fresh invitation with no Session yet answers idle with nothing to replay.                                                                                                                                                                                                                             |
 | `session/prompt`                                                                                                                                             | Sends, once the guest resumed the invited conversation; the first Send creates the invited Session. Edit and Retry (`rewindSourceId`) may name only a user message this connection was shown, and a Retry, which resends its source as written, may not name one whose text the guest could not send. They rewind as an operator's do. |
 | `_hgw/session/steer`                                                                                                                                         | Steers the invited conversation's active turn.                                                                                                                                                                                                                                                                                         |
+| `_hgw/session/withdraw`, `_hgw/session/steer_waiting`                                                                                                        | Act on any prompt waiting in the invited conversation, whoever sent it, as Stop does.                                                                                                                                                                                                                                                  |
 | `session/cancel`                                                                                                                                             | Stops a turn in the invited conversation only.                                                                                                                                                                                                                                                                                         |
 | `session/close`                                                                                                                                              | Stops the invited conversation's turn for every member, then detaches. Unlike an operator's close, it stops no background work: a guest is told no `background` list, and can neither see nor stop the operator's background work.                                                                                                     |
 | `_hgw/session/focus`                                                                                                                                         | Accepted, answered `{}`, and ignored: read state is the operator's.                                                                                                                                                                                                                                                                    |
@@ -366,8 +369,9 @@ Session it found inactive as it was. `session/prompt` and
 Session, on every new connection too, before it prompts it or changes its
 model or thought level. A guest's resume of a fresh invitation makes it
 active, and its first prompt then creates the conversation; one that never
-resumed it creates nothing. A busy Session still refuses a prompt with
-`-31010` once it is active. `session/cancel` of a Session not active here is
+resumed it creates nothing. A prompt sent to a busy Session waits for the
+runtime to take it in (see [Waiting prompts](#waiting-prompts)); one the runtime
+cannot hold is refused with `-31010`. `session/cancel` of a Session not active here is
 ignored, and `_hgw/session/steer` and an older page answer `-32002`;
 `session/fork`, `session/delete`, `_hgw/session/update` and
 `_hgw/session/focus` act on any Session the connection was told of by a list,
@@ -589,7 +593,7 @@ unanswered, before any receipt replays under whatever id the runtime stored.
 An unanswered start then reports the
 `unknown` state until a recover confirms the turn or its deadline ends it.
 Only a turn its adapter knows stored nothing is answered with an error.
-A `$/cancel_request` for the prompt answers `-32800` only while the start has
+For a prompt that starts a turn, a `$/cancel_request` answers `-32800` only while the start has
 not reached the runtime. From then on the prompt may stand, so its answer
 follows the rules above, and only `session/cancel` stops its turn. A
 `session/cancel` that comes before the start reached the runtime, while its
@@ -741,10 +745,56 @@ still carries `truncated: true` when the reading stopped at a reach bound.
   first. A resume rebuilt from history likewise returns the thread to the
   newest page.
 
+## Waiting prompts
+
+A `session/prompt` sent while the Session works goes to the runtime at once, and
+the runtime does with it what it natively does: it runs it after the turn, joins
+it with others, or takes it into the running turn. The gateway stores, orders,
+joins and resends nothing. As ACP says, the request stays pending until the
+prompt is inserted into the conversation; that has no deadline, so a client
+sets none on it.
+
+- The runtime takes it in: every member is shown its `user_message` at that
+  point, and the sender then gets its `messageId`. Prompts a runtime joined into
+  one turn are each answered under an id of their own.
+- It is taken back, or the runtime drops it: `-32800`, and nothing of it is in
+  the conversation. `session/cancel`, `session/close` and `session/delete` take
+  back every waiting prompt before they stop the turn. A `$/cancel_request`
+  takes back the prompt of that request alone.
+- The runtime holds none, or cannot hold this one, such as an Edit or a Retry:
+  `-31010`.
+
+A lost connection or a closed tab takes nothing back. The prompt still runs, and
+its sender finds it in the list or in the history when it resumes.
+
+A connection that reads `waitingPrompts` among the gateway's `extensions` gets
+`_hgw/session/waiting` for each Session it follows: `{ sessionId, waiting }`
+(`HgwWaitingNotificationSchema`, `protocol/acp.ts`), after a resume and after
+every change. `waiting` is the whole list in the runtime's order, whoever sent
+each prompt and from whatever client: `{ id, text, withdrawable?, steerable? }`.
+`withdrawable` and `steerable` are present only where the runtime offers that for
+that prompt now. There is no reordering.
+
+| Request                      | Params                    | Result                                                                                                               |
+| ---------------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `_hgw/session/withdraw`      | `{ sessionId, promptId }` | `{ status: "withdrawn" }`, or `"inserted"` for one the conversation already holds. Its sender's prompt gets `-32800` |
+| `_hgw/session/steer_waiting` | `{ sessionId, promptId }` | `{}` once the running turn has it. A turn that cannot take it leaves it waiting                                      |
+
+What each runtime does natively:
+
+| Runtime     | A waiting prompt                                                        |
+| ----------- | ----------------------------------------------------------------------- |
+| Hermes      | [Runs after the turn, joined with others](runtimes/hermes.md)           |
+| Claude Code | [Is read at the next tool boundary, or after the turn](runtimes/acp.md) |
+| OpenClaw    | [See its page](runtimes/openclaw.md)                                    |
+| OpenCode    | [See its page](runtimes/opencode.md)                                    |
+
 ## Run stream
 
 Message ids are set where the message is born and are the same live and after a
-reload. One prompt produces one turn: the state sequence is `running` →
+reload. A prompt sent to an idle Session starts a turn, and one the runtime held joins
+the running turn or starts the next (see [Waiting prompts](#waiting-prompts)).
+Of each turn the state sequence is `running` →
 `requires_action`? → `running`? → one `idle`. Stop (`session/cancel`) sends the
 stop signal to the runtime; the turn continues until the runtime confirms it
 ended. A Stop that finds no turn to stop yet, while a prompt, an answer, or a
@@ -939,15 +989,17 @@ notification.
 
 ### Requests (client → server, expect a response)
 
-| Method                 | Purpose                                                                                                                                                                                              |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `_hgw/session/update`  | Set title, archived, pinned, or unread (exactly one intent per call; `protocol/acp.ts`); see [Read state](#read-state)                                                                               |
-| `_hgw/session/part`    | Detach this connection from the Session; the Session's work and all other members continue (`HgwSessionPartRequestSchema`, `protocol/acp.ts`)                                                        |
-| `_hgw/session/steer`   | Deliver a text correction to the active run                                                                                                                                                          |
-| `_hgw/session/focus`   | Report the exposed Session and workspace presence; answered `{}`. An absent `sessionId` changes nothing — a client may send `{}` as its liveness probe. (`HgwFocusRequestSchema`, `protocol/acp.ts`) |
-| `_hgw/sessions/search` | Find Sessions matching a query; see [Session search](#session-search) (`HgwSessionSearchMetaSchema`, `protocol/acp.ts`)                                                                              |
-| `_hgw/agents/list`     | Fetch the agent catalog                                                                                                                                                                              |
-| `_hgw/agents/update`   | Write visibility, avatar, `muted`, `position`, `description`, `displayName` and/or `archived`; compare-and-set on the observed revision (`HgwAgentUpdateRequestSchema`, `protocol/acp.ts`)           |
+| Method                       | Purpose                                                                                                                                                                                              |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `_hgw/session/update`        | Set title, archived, pinned, or unread (exactly one intent per call; `protocol/acp.ts`); see [Read state](#read-state)                                                                               |
+| `_hgw/session/part`          | Detach this connection from the Session; the Session's work and all other members continue (`HgwSessionPartRequestSchema`, `protocol/acp.ts`)                                                        |
+| `_hgw/session/steer`         | Deliver a text correction to the active run                                                                                                                                                          |
+| `_hgw/session/withdraw`      | Take back a prompt that still waits; see [Waiting prompts](#waiting-prompts)                                                                                                                         |
+| `_hgw/session/steer_waiting` | Hand a waiting prompt to the running turn                                                                                                                                                            |
+| `_hgw/session/focus`         | Report the exposed Session and workspace presence; answered `{}`. An absent `sessionId` changes nothing — a client may send `{}` as its liveness probe. (`HgwFocusRequestSchema`, `protocol/acp.ts`) |
+| `_hgw/sessions/search`       | Find Sessions matching a query; see [Session search](#session-search) (`HgwSessionSearchMetaSchema`, `protocol/acp.ts`)                                                                              |
+| `_hgw/agents/list`           | Fetch the agent catalog                                                                                                                                                                              |
+| `_hgw/agents/update`         | Write visibility, avatar, `muted`, `position`, `description`, `displayName` and/or `archived`; compare-and-set on the observed revision (`HgwAgentUpdateRequestSchema`, `protocol/acp.ts`)           |
 
 #### Session search
 
@@ -1101,12 +1153,13 @@ notification (see [Web Push payload](#web-push-payload)).
 
 ### Notifications (no response expected)
 
-| Method                     | Direction     | Purpose                                                           |
-| -------------------------- | ------------- | ----------------------------------------------------------------- |
-| `_hgw/activity`            | server→client | Workspace-wide activity feed item (union type, `protocol/acp.ts`) |
-| `_hgw/composer_prefill`    | server→client | Composer prefill text from a slash command                        |
-| `_hgw/catalog_invalidated` | server→client | Agent catalog may have changed (no params)                        |
-| `_hgw/error`               | server→client | Connection-level failure with no request to answer                |
+| Method                     | Direction     | Purpose                                                                        |
+| -------------------------- | ------------- | ------------------------------------------------------------------------------ |
+| `_hgw/activity`            | server→client | Workspace-wide activity feed item (union type, `protocol/acp.ts`)              |
+| `_hgw/composer_prefill`    | server→client | Composer prefill text from a slash command                                     |
+| `_hgw/catalog_invalidated` | server→client | Agent catalog may have changed (no params)                                     |
+| `_hgw/session/waiting`     | server→client | The prompts a Session's runtime holds; see [Waiting prompts](#waiting-prompts) |
+| `_hgw/error`               | server→client | Connection-level failure with no request to answer                             |
 
 #### `_hgw/activity` union ()
 
@@ -1427,13 +1480,13 @@ block covers only the failures ACP has no code for (`HGW_JSONRPC_ERRORS`,
 
 **ACP standard codes:**
 
-| Code     | SDK constructor                           | Meaning                                              |
-| -------- | ----------------------------------------- | ---------------------------------------------------- |
-| `-32000` | `authRequired()`                          | Authentication required (guest: no valid invitation) |
-| `-32002` | `sessionNotFound()`, `resourceNotFound()` | Session or Agent does not exist, or Session inactive |
-| `-32601` | `methodNotFound()`                        | Method does not exist, or is not available here      |
-| `-32602` | `invalidParams()`                         | Request parameters failed validation                 |
-| `-32800` | `requestCancelled()`                      | Request timed out or the transport closed            |
+| Code     | SDK constructor                           | Meaning                                                                                     |
+| -------- | ----------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `-32000` | `authRequired()`                          | Authentication required (guest: no valid invitation)                                        |
+| `-32002` | `sessionNotFound()`, `resourceNotFound()` | Session or Agent does not exist, or Session inactive                                        |
+| `-32601` | `methodNotFound()`                        | Method does not exist, or is not available here                                             |
+| `-32602` | `invalidParams()`                         | Request parameters failed validation                                                        |
+| `-32800` | `requestCancelled()`                      | A prompt taken back before it was inserted, a request that timed out, or a closed transport |
 
 A `-32002` answering a request that names a Session carries
 `data: { sessionId }`, the id the request named, whatever it was that could
@@ -1443,7 +1496,7 @@ not be found; one answering any other request carries no `data`.
 
 | Code     | Name                     | Meaning                                                     |
 | -------- | ------------------------ | ----------------------------------------------------------- |
-| `-31010` | `turnInProgress`         | Cannot send while a turn is active                          |
+| `-31010` | `turnInProgress`         | A turn is active and the runtime cannot hold the prompt     |
 | `-31011` | `staleRequest`           | Request ID no longer valid                                  |
 | `-31012` | `revisionConflict`       | Observed Agent revision or source message no longer current |
 | `-31013` | `temporarilyUnavailable` | Runtime not reachable; retry later                          |
