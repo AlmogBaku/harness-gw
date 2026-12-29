@@ -4,9 +4,39 @@ import { StopReason, ToolKind } from "../../../protocol"
 import { projectOpenCodeHistory } from "./history"
 
 describe("OpenCode history projection", () => {
+  it("keeps OpenCode's own order for a prompt sent before the work it waited behind, and reads ids of any form", () => {
+    const user = (id: string, created: number) => ({
+      id,
+      type: "user",
+      text: id,
+      time: { created },
+    })
+
+    const rows = projectOpenCodeHistory({
+      messages: [
+        user("aos_old", 1_000),
+        user("msg_b", 3_000),
+        user("msg_a", 2_000),
+      ],
+      sessionId: "session-1",
+    })
+
+    expect(rows.map(({ id }) => id)).toEqual(["aos_old", "msg_b", "msg_a"])
+  })
+
   it("accepts pinned-v2 message envelopes including all tool states, data-uri images and other files by name", () => {
     const result = projectOpenCodeHistory({
       messages: [
+        {
+          id: "user-1",
+          type: "user",
+          text: "See image",
+          time: { created: 1_000 },
+          files: [
+            { uri: "data:image/png;base64,YQ==", name: "plot.png" },
+            { uri: "data:application/pdf;base64,JVBERi0=", name: "brief.pdf" },
+          ],
+        },
         {
           id: "assistant-1",
           type: "assistant",
@@ -71,16 +101,6 @@ describe("OpenCode history projection", () => {
               // Pending input whose JSON value is a scalar (not an object): {} args, shown as {}.
               state: { status: "pending", input: '"hello"' },
             },
-          ],
-        },
-        {
-          id: "user-1",
-          type: "user",
-          text: "See image",
-          time: { created: 1_000 },
-          files: [
-            { uri: "data:image/png;base64,YQ==", name: "plot.png" },
-            { uri: "data:application/pdf;base64,JVBERi0=", name: "brief.pdf" },
           ],
         },
         {

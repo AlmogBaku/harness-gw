@@ -16,6 +16,7 @@ import {
   TurnInputSchema,
   isRepliesTurn,
   type PendingRequest,
+  type PromptTurnInput,
   type RequestReply,
   type TurnEvent,
   type TurnInput,
@@ -42,12 +43,15 @@ import {
   OpenCodeEventProjector,
   OpenCodeEventValidationError,
   occurredAt,
+  openCodePrompt,
   validateOpenCodeHistoryEvent,
   validateOpenCodeLiveEvent,
+  type OpenCodeOpening,
   type ValidatedOpenCodeEvent,
 } from "./events"
 import { openCodePromptFiles } from "./content"
-import { OpenCodeLink } from "./link"
+import { OpenCodeLink, followStream } from "./link"
+import { OpenCodePromptQueue } from "./prompt-queue"
 
 const MAX_HISTORY_PAGES = 1_000
 const MAX_USER_TURN_BYTES = 1024 * 1024
@@ -99,8 +103,14 @@ type ActiveTurn = {
   abandoned: boolean
   reconciling: boolean
   reconcileAgain: boolean
-  expectedAdmission?: string
-  admissionObserved: boolean
+  /** The prompt that opened the turn; none for one an answer continues. */
+  opening?: OpenCodeOpening
+  /** The log named the opening prompt, so the turn is known to be OpenCode's. */
+  openingObserved: boolean
+  /** Resolves with the id OpenCode keeps the opening prompt under. */
+  stored: PromiseWithResolvers<string>
+  /** The last event before the turn failed; what follows is not the turn's. */
+  failedAt?: number
   /**
    * The questions and permissions the native turn blocks on inside itself:
    * the run keeps its stream while OpenCode waits, and runs on once they end.
@@ -288,9 +298,33 @@ function positiveInteger(value: unknown, fallback: number) {
     : fallback
 }
 
-function validateInput(scope: SessionScope, candidate: TurnInput) {
+type PromptFiles = ReturnType<typeof openCodePromptFiles>
+
+function stagedFiles(stage: ServerAttachmentStage | undefined): PromptFiles {
+  if (!stage) return undefined
+  try {
+    return openCodePromptFiles(stage)
+  } catch {
+    throw new Error("OpenCode attachment stage is invalid")
+  }
+}
+
+/** A prompt whose answer was lost may stand; any other failure is itself. */
+function promptFailure(error: unknown) {
+  if (!(error instanceof OpenCodeMutationUncertainError)) return error
+  const uncertain = new ServerTurnUncertainError()
+  uncertain.cause = error
+  return uncertain
+}
+
+function validateInput(candidate: TurnInput) {
   const input = TurnInputSchema.parse(candidate)
-  if (isRepliesTurn(input)) return { input, replies: input.replies }
+  return isRepliesTurn(input)
+    ? { input, replies: input.replies, text: undefined }
+    : { input, ...validatePrompt(input) }
+}
+
+function validatePrompt(input: PromptTurnInput) {
   // OpenCode has no Edit or Retry, and a turn is one bounded prompt: anything
   // else is the caller's mistake, not an outage.
   const text = input.prompt
@@ -300,16 +334,21 @@ function validateInput(scope: SessionScope, candidate: TurnInput) {
     new TextEncoder().encode(text).byteLength > MAX_USER_TURN_BYTES
   )
     throw new OpenCodeClientError("invalid_request")
-  return { input, text }
+  return { text }
 }
 
+/**
+ * The id a turn's prompt is stored under. OpenCode takes only `msg_` ids and
+ * orders by its own log, never by id, so it is derived from the turn: a send
+ * whose answer was lost is found again without any record of it.
+ */
 function admissionId(scope: SessionScope, turnId: string) {
   const digest = createHash("sha256")
     .update(scope.providerSessionId)
     .update("\0")
     .update(turnId)
     .digest("hex")
-  return `aos_${digest}`
+  return `msg_${digest}`
 }
 
 function validateSessionOwner(value: unknown, scope: SessionScope) {
@@ -338,17 +377,14 @@ function validateAdmission(
     id: string
     sessionId: string
     text: string
-    after: number
   }>
 ) {
   const envelope = record(value)
   const admission = record(envelope?.data)
   const prompt = record(admission?.prompt)
-  const admittedSeq = integer(admission?.admittedSeq)
   if (
     !admission ||
-    admittedSeq === undefined ||
-    admittedSeq <= expected.after ||
+    integer(admission.admittedSeq) === undefined ||
     admission.id !== expected.id ||
     admission.sessionID !== expected.sessionId ||
     (admission.delivery !== "queue" && admission.delivery !== "steer") ||
@@ -358,7 +394,7 @@ function validateAdmission(
     prompt.text !== expected.text
   )
     throw new OpenCodeMutationUncertainError()
-  return admittedSeq
+  return admission
 }
 
 function historyPage(value: unknown) {
@@ -391,13 +427,26 @@ function turnKey(scope: SessionScope) {
   return `${scope.agentId}\0${scope.providerSessionId}`
 }
 
-function isAdmission(event: ValidatedOpenCodeEvent) {
-  return event.type === "session.next.prompt.admitted"
+/**
+ * The index of the insertion that opened the log's latest work, after seq
+ * `after`. OpenCode inserts what waited together, so the first of them did.
+ */
+function latestOpening(log: readonly ValidatedOpenCodeEvent[], after: number) {
+  let opening = -1
+  for (let index = log.length - 1; index >= 0; index -= 1) {
+    const event = log[index]!
+    if (event.seq <= after) break
+    const prompt = openCodePrompt(event)
+    if (prompt?.inserted) opening = index
+    else if (!prompt && opening >= 0) break
+  }
+  return opening
 }
 
-/** The admission that started the log's latest native turn. */
-function latestAdmission(history: readonly ValidatedOpenCodeEvent[]) {
-  return history.findLast(isAdmission)
+/** What a Session's turn subscription and its runs tell each other. */
+type TurnWatch = {
+  /** The last event of the last turn that ended, which none after replays. */
+  endedAt: number
 }
 
 export class OpenCodeTurnEngine implements ServerTurnEngine {
@@ -418,11 +467,13 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
    * once nothing reconciles it, rather than leaving it orphaned.
    */
   readonly #uncertainAdmissions = new Map<string, string>()
-  /** The foreign admission each Session's latest discovered turn adopted. */
+  /** The prompt that opened each Session's latest discovered turn. */
   readonly #adoptedAdmissions = new Map<
     string,
-    Readonly<{ turnId: string; admissionId: string }>
+    Readonly<{ turnId: string; opening: OpenCodeOpening }>
   >()
+  /** Each Session's turn subscription, for as long as it is held. */
+  readonly #watches = new Map<string, TurnWatch>()
   readonly #maxQueueEvents: number
   readonly #maxBufferedEvents: number
   readonly #waitRetryMs: number
@@ -433,6 +484,7 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
   #closed = false
   /** OpenCode's link, as each Session's foreign-turn watch meets it. */
   readonly link: OpenCodeLink
+  readonly queue: OpenCodePromptQueue
 
   constructor(client: OpenCodeTurnClient, options: OpenCodeTurnEngineOptions) {
     this.#client = client
@@ -443,6 +495,32 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
       logger: this.#logger,
       clock: this.#clock,
       credentialRefused: () => client.credentialRefused(),
+    })
+    this.queue = new OpenCodePromptQueue({
+      client,
+      link: this.link,
+      readLog: (scope, signal) =>
+        this.#readHistory(scope.providerSessionId, undefined, signal),
+      promptId: (scope, input) => admissionId(scope, input.turnId),
+      submit: async (scope, input, stage, signal) => {
+        const { text } = validatePrompt(input)
+        const files = stagedFiles(stage)
+        await this.#verifyOwnership(scope, signal)
+        const id = admissionId(scope, input.turnId)
+        try {
+          const admission = await this.#submit(scope, id, text, files, signal)
+          return admission.promotedSeq !== undefined
+        } catch (error) {
+          throw promptFailure(error)
+        }
+      },
+      opens: (scope, id) => {
+        const key = turnKey(scope)
+        return (
+          this.#ownAdmissions.get(key) === id ||
+          this.#uncertainAdmissions.get(key) === id
+        )
+      },
     })
     this.#maxQueueEvents = positiveInteger(
       options.maxQueueEvents,
@@ -465,13 +543,16 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
       this.#nativeSettlements.size +
       this.#ownAdmissions.size +
       this.#uncertainAdmissions.size +
-      this.#adoptedAdmissions.size
+      this.#adoptedAdmissions.size +
+      this.#watches.size +
+      this.queue.size
     )
   }
 
   /** Stops every watch and retry loop, so no timer of this engine fires again. */
   close() {
     this.#closed = true
+    this.queue.close()
     this.link.close()
     for (const owner of [...this.#owners]) owner.dispose()
   }
@@ -501,23 +582,40 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
   }
 
   /**
-   * Adopts the running turn a foreign admission started. It is projected from
-   * that admission, so its events begin at the native turn's first event.
+   * Adopts running work this engine did not start, projected from the prompt
+   * that opened it: another client's, or one that waited behind a turn that
+   * ended first.
    */
   async #discoverRun(scope: SessionScope, turnId: string) {
     if (!(await this.#active(scope.providerSessionId))) return undefined
     const key = turnKey(scope)
-    const admission = latestAdmission(
-      await this.#readHistory(scope.providerSessionId)
+    const own = this.#turns.get(key)
+    if (own && this.#isOwn(own) && own.failedAt === undefined) return undefined
+    const log = await this.#readHistory(scope.providerSessionId)
+    const index = latestOpening(
+      log,
+      Math.max(this.#watches.get(key)?.endedAt ?? -1, own?.failedAt ?? -1)
     )
-    const id = admission?.data.messageID as string | undefined
-    if (!admission || id === undefined || id === this.#ownAdmissions.get(key))
-      return undefined
-    if (this.#uncertainAdmissions.get(key) === id)
-      this.#uncertainAdmissions.delete(key)
-    this.#adoptedAdmissions.set(key, { turnId, admissionId: id })
-    const handle = await this.#recoverRun(scope, undefined, id)
-    const startedAt = occurredAt(admission.data)
+    const id = log[index]?.data.messageID as string | undefined
+    if (id === undefined) return undefined
+    // The turn that failed before it is over, so it owns the Session no more.
+    this.#ownAdmissions.delete(key)
+    // Its sender already shows a prompt this engine sent as a turn's own.
+    const announced = this.#uncertainAdmissions.get(key) !== id
+    if (!announced) this.#uncertainAdmissions.delete(key)
+    const opening = { id, announced }
+    this.#adoptedAdmissions.set(key, { turnId, opening })
+    const handle = await this.#recoverRun(scope, undefined, opening)
+    // An insertion keeps the time its prompt was sent, however long it waited:
+    // the work began no earlier than anything before it in the log.
+    const startedAt = occurredAt({
+      timestamp: log
+        .slice(0, index + 1)
+        .reduce(
+          (latest, { data }) => Math.max(latest, data.timestamp as number),
+          0
+        ),
+    })
     return {
       handle,
       state: "running" as const,
@@ -529,20 +627,25 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
   /**
    * Watches one Session's native log from its tail on OpenCode's link, which
    * redials it after a drop and stops once the Session is gone or OpenCode
-   * refuses the password. A turn is foreign when its admission is not the one
-   * this engine last submitted for the Session.
+   * refuses the password. A turn begins as OpenCode inserts its prompt; it is
+   * foreign unless this engine sent that prompt to open it, or a turn already
+   * followed takes it in.
    */
   subscribeTurns(scope: SessionScope, listener: ServerTurnListener) {
     const key = turnKey(scope)
     const sessionId = scope.providerSessionId
-    // Admissions only grow, so the last one considered dedupes repeats.
+    const watch: TurnWatch = { endedAt: -1 }
+    this.#watches.set(key, watch)
+    // The log only grows, so the last insertion considered dedupes repeats.
     let considered = -1
-    const consider = (admission: ValidatedOpenCodeEvent | undefined) => {
-      if (!admission || !isAdmission(admission) || admission.seq <= considered)
-        return
-      considered = admission.seq
-      if (admission.data.messageID !== this.#ownAdmissions.get(key))
-        listener.onTurn()
+    const consider = (event: ValidatedOpenCodeEvent | undefined) => {
+      const prompt = event && openCodePrompt(event)
+      if (!prompt?.inserted || event!.seq <= considered) return
+      considered = event!.seq
+      const run = this.#turns.get(key)
+      if (prompt.id === this.#ownAdmissions.get(key)) return
+      if (run && !run.segmentClosed) return
+      listener.onTurn()
     }
     const dial = async (
       signal: AbortSignal,
@@ -554,35 +657,25 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
         ...(tail < 0 ? {} : { after: String(tail) }),
         signal,
       })
-      let released = false
-      const release = () => {
-        released = true
-        source.abort()
-      }
       try {
         // A turn that started while the watch was down is announced now.
         if (await this.#active(sessionId, signal)) {
           const caughtUp = await this.#readHistory(sessionId, tail, signal)
           signal.throwIfAborted()
-          consider(latestAdmission([...history, ...caughtUp]))
+          const log = [...history, ...caughtUp]
+          consider(log[latestOpening(log, watch.endedAt)])
         }
       } catch (error) {
-        release()
+        source.abort()
         throw error
       }
-      ;(async () => {
-        for await (const value of source) {
-          if (released) return
-          consider(validateOpenCodeLiveEvent(value, sessionId))
-        }
-        // A lost read stream: nothing it asked of OpenCode happened.
-        throw new OpenCodeClientError("unavailable")
-      })().catch((cause: unknown) => {
-        if (!released) lost(cause)
-      })
-      return release
+      return followStream(
+        source,
+        (value) => consider(validateOpenCodeLiveEvent(value, sessionId)),
+        lost
+      )
     }
-    return this.link.watch({
+    const stop = this.link.watch({
       dial,
       onError: (cause) => listener.onError(cause),
       bindings: {
@@ -591,6 +684,10 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
         sessionId: scope.sessionId,
       },
     })
+    return () => {
+      stop()
+      if (this.#watches.get(key) === watch) this.#watches.delete(key)
+    }
   }
 
   async #discoverWait(scope: SessionScope) {
@@ -683,7 +780,7 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
     stage?: ServerAttachmentStage,
     signal?: AbortSignal
   ): Promise<ServerTurnHandle> {
-    const { input, replies, text } = validateInput(scope, candidate)
+    const { input, replies, text } = validateInput(candidate)
     // Warm the MCP tool names while the turn is admitted, so its first tool
     // call already reads under its canonical name.
     this.#options.mcpToolNames
@@ -694,14 +791,7 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
           "opencode.mcp-tool-names.load_failed"
         )
       )
-    let files: readonly { uri: string; name?: string }[] | undefined
-    if (stage) {
-      try {
-        files = openCodePromptFiles(stage)
-      } catch {
-        throw new Error("OpenCode attachment stage is invalid")
-      }
-    }
+    const files = stagedFiles(stage)
     await this.#verifyOwnership(scope, signal)
 
     if (replies) {
@@ -713,8 +803,8 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
       const kept = this.#turns.get(turnKey(scope))
       if (kept?.waitingOn) return this.#answer(kept, replies)
     } else if (await this.#active(scope.providerSessionId, signal)) {
-      // The native Session owns a turn the gateway did not admit, which the browser
-      // resolves by reloading this run rather than by reading a failure.
+      // OpenCode works on a turn the gateway has not met, so the coordinator
+      // hands the prompt to that work instead (`queue`).
       throw new ServerTurnConflictError()
     }
 
@@ -724,10 +814,10 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
       signal
     )
     const baseline = before.at(-1)?.seq ?? -1
-    const expectedAdmission = replies
+    const opening = replies
       ? undefined
-      : admissionId(scope, input.turnId)
-    const run = this.#createRun(scope, baseline, expectedAdmission)
+      : { id: admissionId(scope, input.turnId), announced: false }
+    const run = this.#createRun(scope, baseline, opening)
 
     try {
       await this.#attach(run, baseline)
@@ -740,37 +830,32 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
         signal
       )
       if (caughtUp.length) {
-        if (!replies)
-          throw new Error("OpenCode became active before prompt admission")
+        if (!replies && caughtUp.some(openCodePrompt))
+          throw new ServerTurnConflictError()
         const next = caughtUp.at(-1)!.seq
-        run.projector = this.#projector(run, next)
+        run.projector = this.#projector(scope, next, opening)
         this.#discardBufferedThrough(run, next)
       }
       if (run.segmentClosed)
         throw new Error("OpenCode observation failed before turn mutation")
 
-      const after = run.projector.recoveryPosition().lastSeen
-      if (replies) {
-        await this.#options.replies!.dispatch(scope, replies)
+      if (!opening) {
+        await this.#options.replies!.dispatch(scope, replies!)
       } else {
-        this.#ownAdmissions.set(run.key, expectedAdmission!)
+        this.#ownAdmissions.set(run.key, opening.id)
         this.#uncertainAdmissions.delete(run.key)
         try {
-          const acknowledgement = await this.#client.sessions.prompt(
-            scope.providerSessionId,
-            {
-              id: expectedAdmission!,
-              prompt: { text: text!, ...(files ? { files: [...files] } : {}) },
-              resume: true,
-            },
+          const after = run.projector.recoveryPosition().lastSeen
+          const { admittedSeq } = await this.#submit(
+            scope,
+            opening.id,
+            text!,
+            files,
             signal
           )
-          validateAdmission(acknowledgement, {
-            id: expectedAdmission!,
-            sessionId: scope.providerSessionId,
-            text: text!,
-            after,
-          })
+          // An older admission is an earlier send's, which nothing runs now.
+          if ((admittedSeq as number) <= after)
+            throw new OpenCodeMutationUncertainError()
         } catch (error) {
           throw this.#promptFailed(run, error)
         }
@@ -793,18 +878,51 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
   }
 
   /**
+   * Hands OpenCode one prompt under `id`, resolving with its admission once it
+   * is stored. No delivery is named, so OpenCode treats it as it does by
+   * default: idle, it runs it; at work, it inserts it at the next step.
+   */
+  async #submit(
+    scope: SessionScope,
+    id: string,
+    text: string,
+    files: PromptFiles,
+    signal?: AbortSignal
+  ) {
+    const acknowledgement = await this.#client.sessions.prompt(
+      scope.providerSessionId,
+      {
+        id,
+        prompt: { text, ...(files ? { files: [...files] } : {}) },
+        resume: true,
+      },
+      signal
+    )
+    return validateAdmission(acknowledgement, {
+      id,
+      sessionId: scope.providerSessionId,
+      text,
+    })
+  }
+
+  /** Whether this engine started the run, and nothing has ended it yet. */
+  #isOwn(run: ActiveTurn) {
+    return (
+      run.opening !== undefined &&
+      this.#ownAdmissions.get(run.key) === run.opening.id
+    )
+  }
+
+  /**
    * A prompt whose answer was lost may still have been stored, so its start
    * is uncertain, which the coordinator reconciles through `recover`. Its
    * admission is no longer own until a recovery finds it.
    */
   #promptFailed(run: ActiveTurn, error: unknown) {
     if (!(error instanceof OpenCodeMutationUncertainError)) return error
-    if (this.#ownAdmissions.get(run.key) === run.expectedAdmission)
-      this.#ownAdmissions.delete(run.key)
-    this.#uncertainAdmissions.set(run.key, run.expectedAdmission!)
-    const uncertain = new ServerTurnUncertainError()
-    uncertain.cause = error
-    return uncertain
+    if (this.#isOwn(run)) this.#ownAdmissions.delete(run.key)
+    this.#uncertainAdmissions.set(run.key, run.opening!.id)
+    return promptFailure(error)
   }
 
   /**
@@ -812,10 +930,9 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
    * is the one this engine started: own again while it runs, as any other.
    */
   #confirmLanded(run: ActiveTurn) {
-    if (this.#uncertainAdmissions.get(run.key) !== run.expectedAdmission) return
+    if (this.#uncertainAdmissions.get(run.key) !== run.opening?.id) return
     this.#uncertainAdmissions.delete(run.key)
-    if (!run.nativeTerminal)
-      this.#ownAdmissions.set(run.key, run.expectedAdmission!)
+    if (!run.nativeTerminal) this.#ownAdmissions.set(run.key, run.opening!.id)
   }
 
   async recover(
@@ -837,73 +954,51 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
       scope,
       position,
       adopted?.turnId === request.turnId
-        ? adopted.admissionId
-        : admissionId(scope, request.turnId)
+        ? adopted.opening
+        : { id: admissionId(scope, request.turnId), announced: false }
     )
   }
 
   async #recoverRun(
     scope: SessionScope,
     position: OpenCodePosition | undefined,
-    expectedAdmission: string
+    opening: OpenCodeOpening
   ): Promise<ServerTurnHandle> {
     const requestedAfter = position?.lastSeen ?? -1
-    const run = this.#createRun(scope, requestedAfter, expectedAdmission)
+    const run = this.#createRun(scope, requestedAfter, opening)
 
     try {
       // Start consuming immediately. The bounded buffer remains live while the
       // complete authoritative log is read and the requested interval located.
       await this.#attach(run, requestedAfter)
       const all = await this.#readHistory(scope.providerSessionId)
-      const admissionIndex = all.findIndex(
-        (event) =>
-          event.type === "session.next.prompt.admitted" &&
-          event.data.messageID === expectedAdmission
-      )
-      if (admissionIndex < 0)
+      // An adopted turn begins where its prompt entered; one this engine sent
+      // begins where OpenCode took it, which nothing else ran before.
+      const first = all.find((event) => {
+        const prompt = openCodePrompt(event)
+        return (
+          prompt?.id === opening.id && (prompt.inserted || !opening.announced)
+        )
+      })
+      if (!first)
         throw new Error("OpenCode stable prompt admission was not found")
-      const admissionEvent = all[admissionIndex]!
-      const nextAdmissionIndex = all.findIndex(
-        (event, index) =>
-          index > admissionIndex &&
-          event.type === "session.next.prompt.admitted"
-      )
-      const intervalEnd =
-        nextAdmissionIndex < 0
-          ? (all.at(-1)?.seq ?? admissionEvent.seq)
-          : all[nextAdmissionIndex]!.seq - 1
-      const projectionStart = position
-        ? position.lastSeen
-        : admissionEvent.seq - 1
-      if (
-        projectionStart < admissionEvent.seq - 1 ||
-        projectionStart > intervalEnd
-      )
+      const start = first.seq - 1
+      const reached = position?.lastSeen ?? start
+      if (reached < start || reached > all.at(-1)!.seq)
         throw new Error("The reconnect position is outside this native run")
 
-      run.projector = this.#projector(
-        run,
-        admissionEvent.seq - 1,
-        expectedAdmission
-      )
-      run.admissionObserved = projectionStart >= admissionEvent.seq
+      run.projector = this.#projector(scope, start, opening)
+      this.#discardBufferedThrough(run, reached)
       for (const event of all) {
-        if (event.seq < admissionEvent.seq || event.seq > intervalEnd) continue
-        if (event.seq <= projectionStart) {
+        if (event.seq <= start) continue
+        if (event.seq <= reached)
           this.#publish(run, run.projector.reconstructValidated(event))
-          continue
-        }
-        this.#publish(run, run.projector.acceptValidated(event))
+        else if (!run.buffer.has(event.seq)) run.buffer.set(event.seq, event)
       }
-      this.#discardBufferedThrough(run, intervalEnd)
       run.ready = true
 
-      if (nextAdmissionIndex >= 0) {
-        this.#finish(run, false)
-      } else {
-        await this.#reconcile(run)
-        if (!run.nativeTerminal) this.#watchWait(run)
-      }
+      await this.#reconcile(run)
+      if (!run.nativeTerminal) this.#watchWait(run)
       this.#confirmLanded(run)
       return this.#handle(run)
     } catch (error) {
@@ -915,7 +1010,7 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
   #createRun(
     scope: SessionScope,
     after: number,
-    expectedAdmission?: string
+    opening?: OpenCodeOpening
   ): ActiveTurn {
     const queue = new EventQueue(this.#maxQueueEvents)
     const segmentSettlement = settlement()
@@ -936,19 +1031,11 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
       this.#nativeSettlements.set(key, nativeSettlement)
     }
     queue.push({ kind: TurnEventKind.TurnStarted })
-    const projector = new OpenCodeEventProjector(
-      scope.providerSessionId,
-      after,
-      {
-        admissionId: expectedAdmission,
-        resolveMcpTool: this.#options.mcpToolNames?.resolver(scope.agentId),
-      }
-    )
-    if (nativeSettlement.stopRequested) projector.markStopping()
+    const stored = Promise.withResolvers<string>()
     return {
       key,
       scope,
-      projector,
+      projector: this.#projector(scope, after, opening),
       queue,
       controller: new AbortController(),
       sourceAborted: false,
@@ -959,25 +1046,32 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
       abandoned: false,
       reconciling: false,
       reconcileAgain: false,
-      expectedAdmission,
-      admissionObserved: expectedAdmission === undefined,
+      opening,
+      openingObserved: opening === undefined,
+      stored,
       presented: new Set(),
       settled: segmentSettlement.settled,
-      settle: segmentSettlement.settle,
+      settle: () => {
+        // OpenCode keeps a prompt it took under this id even when the segment
+        // ends before inserting it, so the id stands either way.
+        if (opening) stored.resolve(opening.id)
+        segmentSettlement.settle()
+      },
       nativeSettlement,
     }
   }
 
-  #projector(run: ActiveTurn, after: number, expectedAdmission?: string) {
+  #projector(scope: SessionScope, after: number, opening?: OpenCodeOpening) {
     const projector = new OpenCodeEventProjector(
-      run.scope.providerSessionId,
+      scope.providerSessionId,
       after,
       {
-        admissionId: expectedAdmission,
-        resolveMcpTool: this.#options.mcpToolNames?.resolver(run.scope.agentId),
+        opening,
+        resolveMcpTool: this.#options.mcpToolNames?.resolver(scope.agentId),
       }
     )
-    if (run.nativeSettlement.stopRequested) projector.markStopping()
+    if (this.#nativeSettlements.get(turnKey(scope))?.stopRequested)
+      projector.markStopping()
     return projector
   }
 
@@ -1068,11 +1162,13 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
         for (let pass = 0; pass < 3; pass += 1) {
           const before = run.projector.recoveryPosition().lastSeen
           await this.#mergeAuthoritative(run)
+          if (run.nativeTerminal) return
           const active = await this.#active(
             run.scope.providerSessionId,
             run.controller.signal
           )
           await this.#mergeAuthoritative(run)
+          if (run.nativeTerminal) return
           const after = run.projector.recoveryPosition().lastSeen
           const clean = after === before && run.buffer.size === 0
           cleanIdlePasses = !active && clean ? cleanIdlePasses + 1 : 0
@@ -1106,9 +1202,26 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
     for (const event of [...merged.values()].sort(
       (left, right) => left.seq - right.seq
     )) {
+      if (await this.#opensAfterStop(run, event)) {
+        this.#finish(run)
+        return
+      }
       this.#publish(run, run.projector.acceptValidated(event))
       run.buffer.delete(event.seq)
     }
+  }
+
+  /**
+   * Whether an insertion opened new work after the turn's Stop. OpenCode ends
+   * what it interrupts before it confirms, so a Session still running then
+   * runs the prompt that waited, which no Stop asked to end.
+   */
+  async #opensAfterStop(run: ActiveTurn, event: ValidatedOpenCodeEvent) {
+    return (
+      run.nativeSettlement.stopRequested &&
+      openCodePrompt(event)?.inserted === true &&
+      (await this.#active(run.scope.providerSessionId, run.controller.signal))
+    )
   }
 
   async #readHistory(sessionId: string, after?: number, signal?: AbortSignal) {
@@ -1182,7 +1295,7 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
           for await (const event of source)
             if (
               REQUEST_EVENTS.has(event.type) &&
-              event.properties.sessionID === sessionId
+              event.data.sessionID === sessionId
             )
               await refresh()
         } finally {
@@ -1254,10 +1367,7 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
       stop: () => this.#stop(run),
       recoveryPosition: () =>
         openCodeRecoveryToken.mint(run.projector.recoveryPosition()),
-      // OpenCode stores a prompt within its answer, under the id the gateway sent.
-      ...(run.expectedAdmission === undefined
-        ? {}
-        : { stored: Promise.resolve(run.expectedAdmission) }),
+      ...(run.opening ? { stored: run.stored.promise } : {}),
       wait: {
         // OpenCode names its own messages, so a continued turn needs no id.
         continue: () => {
@@ -1278,19 +1388,9 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
     projection: ReturnType<OpenCodeEventProjector["acceptValidated"]>
   ) {
     if (run.segmentClosed) return
-    if (projection.admissionId !== undefined) {
-      if (
-        run.expectedAdmission !== undefined &&
-        !run.admissionObserved &&
-        projection.admissionId !== run.expectedAdmission
-      )
-        throw new OpenCodeEventValidationError()
-      run.admissionObserved = true
-    }
-    if (projection.admissionBoundary) {
-      this.#finish(run, false)
-      return
-    }
+    if (run.opening && projection.promptId === run.opening.id)
+      run.openingObserved = true
+    if (projection.opened) run.stored.resolve(run.opening!.id)
     for (const event of projection.events) {
       if (!run.queue.push(event)) {
         this.#segmentFail(
@@ -1306,23 +1406,29 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
       this.#abortSource(run)
       run.queue.close()
       run.segmentClosed = true
+      run.failedAt = run.projector.recoveryPosition().lastSeen
       run.settle()
       this.#forgetAdoption(run)
     }
   }
 
-  #finish(run: ActiveTurn, authoritativeNativeIdle = true) {
+  #finish(run: ActiveTurn) {
     if (run.nativeTerminal) return
     run.nativeTerminal = true
-    if (authoritativeNativeIdle) this.#settleNative(run.nativeSettlement)
-    // Once idle or superseded, its admission cannot pass for a foreign turn.
-    if (this.#ownAdmissions.get(run.key) === run.expectedAdmission)
+    this.#settleNative(run.nativeSettlement)
+    const watch = this.#watches.get(run.key)
+    if (watch)
+      watch.endedAt = run.failedAt ?? run.projector.recoveryPosition().lastSeen
+    if (this.#isOwn(run)) {
       this.#ownAdmissions.delete(run.key)
+      // One stopped before OpenCode inserted it waits from now on.
+      this.queue.refresh(run.scope)
+    }
     // An open segment ends here, so no redial asks for its adoption again.
     if (!run.segmentClosed) this.#forgetAdoption(run)
     run.controller.abort()
     this.#abortSource(run)
-    if (!run.admissionObserved) {
+    if (!run.openingObserved) {
       this.#segmentFail(
         run,
         "HGW_RESET_REQUIRED",
@@ -1345,10 +1451,7 @@ export class OpenCodeTurnEngine implements ServerTurnEngine {
    * stream failed keeps it, since the redial that recovers it still needs it.
    */
   #forgetAdoption(run: ActiveTurn) {
-    if (
-      this.#adoptedAdmissions.get(run.key)?.admissionId ===
-      run.expectedAdmission
-    )
+    if (this.#adoptedAdmissions.get(run.key)?.opening.id === run.opening?.id)
       this.#adoptedAdmissions.delete(run.key)
   }
 

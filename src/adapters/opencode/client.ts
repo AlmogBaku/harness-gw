@@ -88,7 +88,7 @@ export type OpenCodeSessionEvents = AsyncIterable<OpenCodeDurableEvent> & {
 /** One event of the server's own push, as `V2Event` types it. */
 export type OpenCodeServerEvent = Readonly<{
   type: string
-  properties: Record<string, unknown>
+  data: Record<string, unknown>
 }>
 
 export type OpenCodeServerEvents = AsyncIterable<OpenCodeServerEvent> & {
@@ -386,9 +386,9 @@ function parseEvent(value: unknown): OpenCodeDurableEvent {
 /** A server event, or none when its shape is not one any reader reads. */
 function parseServerEvent(value: unknown): OpenCodeServerEvent | undefined {
   const event = record(value)
-  const properties = record(event?.properties)
-  if (!event || !text(event.type) || !properties) return undefined
-  return { type: event.type as string, properties }
+  const data = record(event?.data)
+  if (!event || !text(event.type) || !data) return undefined
+  return { type: event.type as string, data }
 }
 
 /** Whether OpenCode answered a request as one whose credential it refuses. */

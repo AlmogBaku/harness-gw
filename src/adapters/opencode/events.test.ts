@@ -540,35 +540,39 @@ describe("OpenCodeEventProjector", () => {
     expect(projector.recoveryPosition().lastSeen).toBe(3)
   })
 
-  it("allowlists and validates intentionally ignored prompt admission events", () => {
+  it("tells each prompt where it entered, never where it was taken, and the turn's own not at all", () => {
     const projector = new OpenCodeEventProjector(sessionId, 0, {
-      admissionId: "aos-admission",
+      opening: { id: "msg_own", announced: false },
     })
-
-    expect(
+    const prompt = (seq: number, type: string, id: string) =>
       projector.accept(
-        live(1, "session.next.prompt.admitted", {
+        live(seq, type, {
           timestamp: 1,
-          messageID: "aos-admission",
-          prompt: { text: "Hello" },
-          delivery: "queue",
+          messageID: id,
+          prompt: { text: `Text of ${id}` },
+          delivery: "steer",
         })
       )
-    ).toEqual({ events: [], admissionId: "aos-admission" })
-    expect(projector.recoveryPosition().lastSeen).toBe(1)
-    expect(
-      projector.accept(
-        live(2, "session.next.prompt.admitted", {
-          timestamp: 2,
-          messageID: "next-admission",
-          prompt: { text: "Next" },
-          delivery: "queue",
-        })
-      )
-    ).toEqual({
+    const TAKEN = "session.next.prompt.admitted"
+    const ENTERED = "session.next.prompted"
+
+    expect(prompt(1, TAKEN, "msg_own").events).toEqual([])
+    expect(prompt(2, ENTERED, "msg_own")).toEqual({
       events: [],
-      admissionId: "next-admission",
-      admissionBoundary: true,
+      promptId: "msg_own",
+      opened: true,
+    })
+    expect(prompt(3, TAKEN, "msg_later").events).toEqual([])
+    expect(prompt(4, ENTERED, "msg_later")).toEqual({
+      events: [
+        {
+          kind: TurnEventKind.PromptInserted,
+          promptId: "msg_later",
+          messageId: "msg_later",
+          text: "Text of msg_later",
+        },
+      ],
+      promptId: "msg_later",
     })
   })
 
