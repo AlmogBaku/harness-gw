@@ -2630,6 +2630,8 @@ export class HermesServerAdapter implements ServerRuntime {
     const projection = {
       branched,
       invited,
+      steeredId: (anchor: string, text: string, occurrence: number) =>
+        this.turns.steeredId(scope, { anchor, text, occurrence }),
       children: (toolCallId: string) =>
         announced.flatMap((report) =>
           report.toolCallId === toolCallId ? [childActivity(report)] : []

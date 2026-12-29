@@ -143,7 +143,7 @@ describe("Hermes' queue of a Session", () => {
       row("a2", { status: "started", execution_generation: 4 }),
     ])
     await expect(first.inserted).resolves.toBe("hermes-admission-a1")
-    await expect(second.inserted).resolves.toBe("hermes-admission-a2")
+    await expect(second.inserted).resolves.toBe("hermes-admission-a1")
     expect(waiting()).toEqual([])
   })
 
@@ -293,7 +293,12 @@ describe("the turn that takes a waiting prompt in", () => {
       expect(events).toEqual([
         { kind: TurnEventKind.TurnStarted },
         inserted("a1"),
-        inserted("a2"),
+        // Hermes stores the two as the one message its turn opened with.
+        {
+          ...inserted("a2"),
+          messageId: "hermes-admission-a1",
+          text: "text a1\n\ntext a2",
+        },
       ])
     )
   })

@@ -934,6 +934,23 @@ export class HermesTurnEngine {
       this.#corrections.delete(this.#corrections.keys().next().value!)
   }
 
+  /** The id a stored correction was shown under live, while remembered. */
+  steeredId(
+    scope: Parameters<typeof sessionKey>[0],
+    { anchor, text, occurrence }: HermesCorrectionLocator
+  ) {
+    const key = sessionKey(scope)
+    for (const [requestId, shown] of this.#corrections)
+      if (
+        shown.key === key &&
+        shown.anchor === anchor &&
+        shown.text === text &&
+        shown.occurrence === occurrence
+      )
+        return requestId
+    return undefined
+  }
+
   /** The correction a rewind in Session `key` names by its steer's request id. */
   #correctionNamed(key: string, rewindSourceId: string) {
     const remembered = this.#corrections.get(rewindSourceId)
@@ -950,9 +967,8 @@ export class HermesTurnEngine {
       stopChild: (childSessionId) =>
         stopChild(this.#host, active, childSessionId),
       // Gap: Hermes answers `session.redirect` with `{status, ...}` alone and
-      // no push names the correction's row, so a live steer keeps its
-      // `requestId` while a reload shows the stored row's id; a rewind finds
-      // the row by its turn.
+      // no push names the correction's row, so history and a rewind find the
+      // row a live steer's `requestId` stands for by its turn and its text.
       steer: async (request) => {
         const status = await steerTurn(this.#host, active, request.text)
         if (status === "steered") this.#rememberCorrection(active, request)
@@ -1037,10 +1053,9 @@ export class HermesTurnEngine {
       return
     for (const prompt of this.queue?.insertedIn(scope, executionGeneration) ??
       []) {
-      const { id: promptId, text, steered } = prompt
+      const { id: promptId, messageId, text, steered } = prompt
       if (inserted.has(promptId)) continue
       inserted.add(promptId)
-      const messageId = hermesAdmissionMessageId(promptId)
       if (steered) {
         const correction = { requestId: messageId, text }
         this.#rememberCorrection(active, correction)

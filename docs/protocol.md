@@ -755,8 +755,9 @@ prompt is inserted into the conversation; that has no deadline, so a client
 sets none on it.
 
 - The runtime takes it in: every member is shown its `user_message` at that
-  point, and the sender then gets its `messageId`. Prompts a runtime joined into
-  one turn are each answered under an id of their own.
+  point, and the sender then gets its `messageId`. Prompts a runtime
+  joined into one message are all answered with that message's id, and its
+  `user_message` is sent again with the text of each one that joins.
 - It is taken back, or the runtime drops it: `-32800`, and nothing of it is in
   the conversation. `session/cancel`, `session/close` and `session/delete` take
   back every waiting prompt before they stop the turn. A `$/cancel_request`

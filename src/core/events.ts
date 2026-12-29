@@ -425,7 +425,8 @@ export const OwnTurnEventSchema = z.discriminatedUnion("kind", [
   }),
   /**
    * A waiting prompt the runtime inserted here, under the message id its
-   * history gives it. `promptId` is the id it waited under; the coordinator
+   * history gives it: that of an earlier one where the runtime joined the two
+   * into one message, whose whole text so far `text` then is. `promptId` is the id it waited under; the coordinator
    * adds `content`, what its sender sent, where the gateway handed it over.
    */
   turnEvent(TurnEventKind.PromptInserted, {

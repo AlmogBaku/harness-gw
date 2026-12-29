@@ -1394,6 +1394,32 @@ describe("guest ACP listener", () => {
     test.close()
   })
 
+  it("stops a prompt sent before the Stop that is still looking up its conversation", async () => {
+    const test = harness({ existing: true })
+    await test.initialize()
+    await test.login(await invite(test.invitations))
+    await test.resume(REF)
+    const found = Promise.withResolvers<void>()
+    const resolve = test.resolveInvitedSession.getMockImplementation()!
+    test.resolveInvitedSession.mockClear()
+    test.resolveInvitedSession.mockImplementationOnce(async (...args) => {
+      await found.promise
+      return resolve(...args)
+    })
+    const refused = expect(test.prompt("Too late")).rejects.toMatchObject({
+      code: -32800,
+    })
+    await vi.waitFor(() =>
+      expect(test.resolveInvitedSession).toHaveBeenCalled()
+    )
+    await test.agent.notify(methods.agent.session.cancel, { sessionId: REF })
+    await new Promise((settled) => setImmediate(settled))
+    found.resolve()
+    await refused
+    expect(test.start).not.toHaveBeenCalled()
+    test.close()
+  })
+
   it("stops no run in a Session other than the invited one, and answers nothing", async () => {
     const test = harness({
       existing: true,

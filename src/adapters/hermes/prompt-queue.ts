@@ -63,8 +63,17 @@ type PendingRow = {
   generation?: number
 }
 
-/** A prompt the running turn took in: it opened or joined it, or steered it. */
-export type InsertedPrompt = { id: string; text: string; steered: boolean }
+/**
+ * A prompt the running turn took in: it opened or joined it, or steered it.
+ * Hermes stores those it joins as the one message of the turn's opener, so a
+ * joined one has that message's id, and as its text all of it so far.
+ */
+export type InsertedPrompt = {
+  id: string
+  messageId: string
+  text: string
+  steered: boolean
+}
 
 type SessionQueue = {
   rows: readonly PendingRow[]
@@ -312,11 +321,7 @@ export class HermesPromptQueue implements ServerPromptQueue {
           row.id === running.opener ||
           (!row.queued && row.generation === running.generation)
         )
-          running.took.set(row.id, {
-            id: row.id,
-            text: row.text,
-            steered: row.steering,
-          })
+          this.#took(running, row)
         // Hermes takes a steer back that its turn ended without reading.
         else if (row.queued && running.took.get(row.id)?.steered)
           running.took.delete(row.id)
@@ -334,16 +339,38 @@ export class HermesPromptQueue implements ServerPromptQueue {
     for (const listener of queue.listeners) listener(waiting)
   }
 
+  #took(running: NonNullable<SessionQueue["running"]>, row: PendingRow) {
+    const { took, opener } = running
+    const { id, text, steering: steered } = row
+    if (took.get(id)?.steered === steered) return
+    const own = { id, messageId: hermesAdmissionMessageId(id), text, steered }
+    const opened = opener === undefined ? undefined : took.get(opener)
+    if (steered || !opened || id === opener) {
+      took.set(id, own)
+      return
+    }
+    const joined = [...took.values()].findLast(
+      ({ messageId }) => messageId === opened.messageId
+    )!
+    took.set(id, {
+      ...own,
+      messageId: opened.messageId,
+      text: `${joined.text}\n\n${text}`,
+    })
+  }
+
   /** Answers each handed prompt that began, and asks after each unlisted one. */
   #settleHanded(scope: HermesAttachmentScope, queue: SessionQueue) {
-    for (const [id, held] of queue.handed)
-      if (queue.running?.took.has(id)) {
+    for (const [id, held] of queue.handed) {
+      const taken = queue.running?.took.get(id)
+      if (taken) {
         queue.handed.delete(id)
-        held.resolve(hermesAdmissionMessageId(id))
+        held.resolve(taken.messageId)
       } else if (!queue.rows.some((row) => row.id === id))
         // It ran while no frame reached this socket, or someone withdrew it.
         // A failed ask leaves it to the next list.
         this.#ask(scope, queue, id).catch(() => undefined)
+    }
   }
 
   async #ask(scope: HermesAttachmentScope, queue: SessionQueue, id: string) {

@@ -430,8 +430,8 @@ the roster.
   - A withdrawal that reaches Hermes just as the message starts stops the turn
     it started.
   - The list carries a message's text, not its attachments.
-  - Messages joined into one turn are stored as one message, so a reload shows
-    them as one, under the first one's id.
+  - Messages joined into one turn are stored as one message, so they show as
+    one, under the first one's id.
 - A slash command sent while a turn runs waits when it is a skill, which is a
   prompt. A built-in command is refused as busy: Hermes runs it at once, outside
   any turn, so there would be no turn to show its answer in.

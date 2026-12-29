@@ -533,6 +533,8 @@ type Turn = {
   sending: number
   /** How many Stops the Session was asked, for a prompt still handed over. */
   stops: number
+  /** The prompts the runtime is taking right now, which a Stop covers. */
+  handing: Set<Promise<unknown>>
   /** Settles once the send being started has landed, been handed over, or failed. */
   starting?: Promise<void>
   /**
@@ -631,6 +633,8 @@ type Segment = {
   nextSequence: number
   terminal: boolean
   requests: PendingRequest[]
+  /** The prompts the runtime put into each message, by its id. */
+  taken: Map<string, readonly string[]>
   /** The answers given so far to `requests`, by requestId: first one wins. */
   answers: Map<string, RequestReply>
   onTerminal?: (event: TurnEvent) => void | Promise<void>
@@ -2130,28 +2134,35 @@ export class SessionCoordinator {
     // A Stop asked while the send was prepared, or waited, refuses it.
     if (turn.stops !== stops)
       throw new ServerTurnEndedError("stopped", undefined, { unstored: true })
-    // Its sender giving up does not end this: the runtime may have taken the
-    // prompt, which `#insertion` then takes back.
-    const deadline = this.#deadline()
-    const handed = await deadline
-      .run((aborted) => queue.send(scope, input, stage, aborted))
-      .catch((error: unknown) => {
-        throw deadline.signal.aborted ? new ServerTurnUncertainError() : error
+    const taking = Promise.withResolvers<void>()
+    turn.handing.add(taking.promise)
+    try {
+      // Its sender giving up does not end this: the runtime may have taken the
+      // prompt, which `#insertion` then takes back.
+      const deadline = this.#deadline()
+      const handed = await deadline
+        .run((aborted) => queue.send(scope, input, stage, aborted))
+        .catch((error: unknown) => {
+          throw deadline.signal.aborted ? new ServerTurnUncertainError() : error
+        })
+      const shown = `${scopeKey(scope)}\n${handed.id}`
+      this.#handedPrompts.set(shown, {
+        ...(clientId === undefined ? {} : { clientId }),
+        ...(echo ? { echo } : {}),
       })
-    const shown = `${scopeKey(scope)}\n${handed.id}`
-    this.#handedPrompts.set(shown, {
-      ...(clientId === undefined ? {} : { clientId }),
-      ...(echo ? { echo } : {}),
-    })
-    if (this.#handedPrompts.size > MAX_HANDED_PROMPTS)
-      this.#handedPrompts.delete(this.#handedPrompts.keys().next().value!)
-    // The runtime may have listed it before it said which one it is.
-    for (const show of this.#waitingViews.get(scopeKey(scope)) ?? []) show()
-    // Its sender hears a withdrawal; one that already left does not.
-    handed.inserted.catch(() => this.#handedPrompts.delete(shown))
-    // A Stop that came while the runtime took the prompt covers it too.
-    if (turn.stops !== stops) await this.#withdrawStopped(scope, handed.id)
-    return handed
+      if (this.#handedPrompts.size > MAX_HANDED_PROMPTS)
+        this.#handedPrompts.delete(this.#handedPrompts.keys().next().value!)
+      // The runtime may have listed it before it said which one it is.
+      for (const show of this.#waitingViews.get(scopeKey(scope)) ?? []) show()
+      // Its sender hears a withdrawal; one that already left does not.
+      handed.inserted.catch(() => this.#handedPrompts.delete(shown))
+      // A Stop that came while the runtime took the prompt covers it too.
+      if (turn.stops !== stops) await this.#withdrawStopped(scope, handed.id)
+      return handed
+    } finally {
+      turn.handing.delete(taking.promise)
+      taking.resolve()
+    }
   }
 
   /** Takes back a prompt a Stop missed; one that cannot be still waits. */
@@ -2730,11 +2741,13 @@ export class SessionCoordinator {
 
   /**
    * As ACP cancels, what waits is taken back before the work stops, so none
-   * of it runs next. A runtime that fails to is logged: the work still stops.
+   * of it runs next, one the runtime is still taking included: it takes itself
+   * back. A runtime that fails to is logged: the work still stops.
    */
   async #withdrawAll(scope: SessionScope) {
     const { queue } = this.options.engine
     if (!queue?.withdrawAll) return
+    await Promise.allSettled(this.#turns.get(scopeKey(scope))?.handing ?? [])
     await this.#deadline()
       .run(() => queue.withdrawAll!(scope))
       .catch((err: unknown) =>
@@ -2970,6 +2983,7 @@ export class SessionCoordinator {
       scope,
       sending: 0,
       stops: 0,
+      handing: new Set(),
     }
     // The execution reading changes with each move the turn makes.
     let reported = turnExecution(turn)
@@ -3366,6 +3380,7 @@ export class SessionCoordinator {
           }
         : {}),
       nextSequence: previous?.nextSequence ?? 0,
+      taken: new Map(),
       terminal: false,
       requests: [],
       answers: new Map(),
@@ -3410,7 +3425,7 @@ export class SessionCoordinator {
             raw.kind === TurnEventKind.TurnStarted && segment.startedAt
               ? { ...raw, startedAt: new Date(segment.startedAt).toISOString() }
               : raw.kind === TurnEventKind.PromptInserted
-                ? this.#withContent(execution.scope, raw)
+                ? this.#withContent(execution.scope, segment, raw)
                 : raw
           // A failure awaiting Stop leaves the turn active: its settlement, not
           // this event, is the terminal one.
@@ -3604,15 +3619,31 @@ export class SessionCoordinator {
     segment.fanout.publish(sequenced)
   }
 
-  /** An inserted prompt with what its sender sent, where it came from here. */
+  /**
+   * An inserted prompt with what its sender sent, where it came from here. One
+   * the runtime joined to earlier ones is shown with the files of them all.
+   */
   #withContent(
     scope: SessionScope,
+    segment: Segment,
     event: TurnEventOf<typeof TurnEventKind.PromptInserted>
   ): TurnEvent {
-    const echo = this.#handedPrompts.get(
-      `${scopeKey(scope)}\n${event.promptId}`
-    )?.echo
-    return echo ? { ...event, content: echo() } : event
+    const { promptId, messageId, text } = event
+    const prompts = [...(segment.taken.get(messageId) ?? []), promptId]
+    segment.taken.set(messageId, prompts)
+    const sent = prompts.map((id) =>
+      this.#handedPrompts.get(`${scopeKey(scope)}\n${id}`)?.echo?.()
+    )
+    const content =
+      prompts.length === 1
+        ? sent[0]
+        : [
+            { kind: "text" as const, text },
+            ...sent.flatMap((parts) =>
+              (parts ?? []).filter(({ kind }) => kind === "attachment")
+            ),
+          ]
+    return content ? { ...event, content } : event
   }
 
   /** Runs one command on a live execution, once the one before it settles. */

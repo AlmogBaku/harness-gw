@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import { useFakeClock } from "../../test/support/fake-clock"
 import { fakePromptQueue } from "../../test/support/fake-prompt-queue"
 import { captureLogs } from "../../test/support/log-capture"
-import type { PromptTurnInput } from "./events"
+import { TurnEventKind, type PromptTurnInput, type TurnEvent } from "./events"
 import { providerSessionId, sessionId } from "./ids"
 import { ADMISSION_DEADLINE_MS } from "./limits"
 import { READY_LINK } from "./link"
@@ -195,9 +195,14 @@ describe("Stop with prompts waiting", () => {
     const sent = sessions.start(scope, prompt("second"), access)
     const refused = expect(sent).rejects.toMatchObject(cancelled)
     await taking()
-    await sessions.stop(scope)
+    const stopped = sessions.stop(scope)
+    await new Promise((resolve) => setImmediate(resolve))
+    // Stopped first, the runtime would run it as its next turn.
+    expect(runtime.calls).not.toContain("stop")
     take()
     await refused
+    await stopped
+    expect(runtime.calls).toContain("stop")
   })
 
   it("leaves one being taken to wait where the runtime takes none back", async () => {
@@ -289,5 +294,45 @@ it("hands a prompt over only after the send being started before it", async () =
   await vi.waitFor(() => expect(runtime.waiting.size).toBe(2))
   expect([...runtime.waiting.keys()]).toEqual(["first", "second"])
   for (const id of ["first", "second"]) runtime.insert(id)
+  await Promise.all(sent)
+})
+
+it("shows prompts the runtime joined as one message, with the files of each", async () => {
+  const runtime = fakeRuntime()
+  const events: TurnEvent[] = ["second", "third"].map((promptId, at) => ({
+    kind: TurnEventKind.PromptInserted,
+    promptId,
+    messageId: "joined",
+    text: at === 0 ? "second" : "second\n\nthird",
+  }))
+  const inserted = Promise.withResolvers<void>()
+  runtime.engine.start.mockImplementationOnce(async () => ({
+    ...(await runtime.engine.recover()),
+    events: (async function* () {
+      await inserted.promise
+      yield* events
+      await new Promise(() => undefined)
+    })(),
+  }))
+  const sessions = coordinator(runtime.engine)
+  const first = await sessions.start(scope, prompt("first"), access)
+  const file = (name: string) =>
+    ({ kind: "attachment", uri: `file:///${name}`, name }) as const
+  const sent = ["second", "third"].map((id) =>
+    sessions.start(scope, prompt(id), access, {
+      echo: () => [{ kind: "text", text: id }, file(id)],
+    })
+  )
+  await vi.waitFor(() => expect(runtime.waiting.size).toBe(2))
+  inserted.resolve()
+  const shown = []
+  for await (const { event } of first.events)
+    if (event.kind === TurnEventKind.PromptInserted)
+      if (shown.push(event.content) === 2) break
+  expect(shown).toEqual([
+    [{ kind: "text", text: "second" }, file("second")],
+    [{ kind: "text", text: "second\n\nthird" }, file("second"), file("third")],
+  ])
+  for (const id of ["second", "third"]) runtime.insert(id)
   await Promise.all(sent)
 })
