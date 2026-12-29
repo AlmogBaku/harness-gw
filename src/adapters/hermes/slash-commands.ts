@@ -121,6 +121,15 @@ function disposition(catalog: NativeCatalog, name: string): SlashDisposition {
     : "offered"
 }
 
+/** Whether `name` is a command of Hermes' registry, rather than a skill. */
+function isBuiltIn(catalog: NativeCatalog, name: string) {
+  const key = `/${name}`
+  const entry = Object.hasOwn(catalog.commands, key)
+    ? catalog.commands[key]
+    : undefined
+  return isRecord(entry) && typeof entry.slash_exec === "boolean"
+}
+
 /** The registry name an alias runs, or `name` itself. */
 function canonicalName(catalog: NativeCatalog, name: string) {
   const key = `/${name}`.toLowerCase()
@@ -214,6 +223,8 @@ export async function nativeSlashInvocation(
     ...invocation,
     name,
     disposition: disposition(catalog, name),
+    // A skill's entry, where it has one, says nothing of `slash.exec`.
+    builtIn: isBuiltIn(catalog, name),
   })
   const canonicalKey = `/${invocation.name}`.toLowerCase()
   const canonicalValue =

@@ -186,6 +186,12 @@ function projectHermesUserContent(text: string, messageId: string) {
   }
 }
 
+/** A user prompt's text as history shows it once Hermes stored it. */
+export function hermesPromptText(text: string) {
+  const shown = classifyHermesRow({ role: "user" }, text).text
+  return projectHermesUserContent(shown, "").text
+}
+
 /**
  * How a stored assistant row's model call finished, where it ends a turn. A
  * `tool_calls` row, or one a stop gate reopened, leaves the turn running.
@@ -476,6 +482,8 @@ function isCopiedReply(value: JsonRecord, prose: boolean) {
  * is filled with the `@file:` lines each user message attached files by, as
  * a resend of it carries them again. `invited`: the rows are an invited
  * Session's, whose setup reply no reader is shown (`hermesSetupReply`).
+ * `steeredId` names the id a correction was shown under live, by its turn, its
+ * text, and how many of the turn's earlier corrections read the same.
  */
 export function projectHermesHistory(
   rows: readonly unknown[],
@@ -487,12 +495,18 @@ export function projectHermesHistory(
     rowIds,
     fileReferences,
     invited = false,
+    steeredId,
   }: {
     branched?: boolean
     children?: (toolCallId: string) => readonly SessionChildActivityMessage[]
     rowIds?: Map<string, number>
     fileReferences?: Map<string, readonly string[]>
     invited?: boolean
+    steeredId?: (
+      turnBase: string,
+      text: string,
+      occurrence: number
+    ) => string | undefined
   } = {}
 ): HermesHistoryMessage[] {
   const admitted = admissionRows(rows)
@@ -516,9 +530,9 @@ export function projectHermesHistory(
     index: number
     /** The summary carriers read since the turn opened. */
     compactions: number
-    /** The corrections steered into it so far. */
-    corrections: number
-  } = { responses: 0, index: -1, compactions: 0, corrections: 0 }
+    /** The texts of the corrections steered into it so far. */
+    corrections: string[]
+  } = { responses: 0, index: -1, compactions: 0, corrections: [] }
   /** The model response the next assistant row may continue. */
   let response: number | undefined
   /** A call finished since that response opened. */
@@ -649,17 +663,23 @@ export function projectHermesHistory(
           responses: 0,
           index,
           compactions: 0,
-          corrections: 0,
+          corrections: [],
         }
         toolSince = false
         automated = undefined
       }
     }
-    // A correction of a turn a send opened is named after that turn.
-    const messageId =
-      correction && turn.admitted && turn.base !== undefined
-        ? hermesCorrectionId(turn.base, ++turn.corrections)
-        : rowMessageId
+    // A correction of a turn a send opened is named as live showed it, else
+    // after that turn.
+    let messageId = rowMessageId
+    if (correction && turn.admitted && turn.base !== undefined) {
+      const said = text.trim()
+      const same = turn.corrections.filter((earlier) => earlier === said)
+      const count = turn.corrections.push(said)
+      messageId =
+        steeredId?.(turn.base, said, same.length) ??
+        hermesCorrectionId(turn.base, count)
+    }
     // An automation row opens its turn but shows nothing of its own: the
     // turn's first message opens it in the thread, led by its notice.
     if (row.kind === "automation") {

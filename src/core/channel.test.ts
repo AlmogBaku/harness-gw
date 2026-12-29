@@ -1547,6 +1547,7 @@ describe("a membership's closing state", () => {
       turnId: "turn-1",
       ids: new Set(),
       steers: [],
+      inserted: new Set(),
     }
     const second = member.follow(2)
     second.push(

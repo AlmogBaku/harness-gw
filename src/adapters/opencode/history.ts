@@ -235,6 +235,11 @@ export function openCodeHistoryToolNames(messages: readonly NativeMessage[]) {
   return names
 }
 
+/**
+ * The messages in the order given, which is OpenCode's own: a prompt that
+ * waited keeps the time it was sent, so times would put it before the work it
+ * waited behind.
+ */
 export function projectOpenCodeHistory(input: {
   messages: unknown
   sessionId: string
@@ -249,12 +254,5 @@ export function projectOpenCodeHistory(input: {
   const native = Array.isArray(parsedMessages.data)
     ? parsedMessages.data
     : parsedMessages.data.data
-  const created = (message: NativeMessage) =>
-    Date.parse(openCodeTimestamp(message.time.created))
-  return [...native]
-    .sort(
-      (left, right) =>
-        created(left) - created(right) || left.id.localeCompare(right.id)
-    )
-    .flatMap((message) => projectMessages(message, input.resolve))
+  return native.flatMap((message) => projectMessages(message, input.resolve))
 }

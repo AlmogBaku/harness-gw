@@ -1160,16 +1160,29 @@ describe("OpenClaw run engine", () => {
         },
       },
     ]
+    // A prompt the run took in before it asked was shown then.
+    const messages = [
+      {
+        role: "user",
+        content: [{ type: "text", text: "Old steer" }],
+        __openclaw: {
+          id: "msg-steer",
+          idempotencyKey: "old-steer:user",
+          steerTargetRunId: "native-original",
+        },
+      },
+    ]
     const native = new ControlledNative()
-    native.history = running("native-original", "before interrupt", {
-      plan: { steps: [{ step: "Old plan", status: "completed" }] },
-      events: oldEvents,
-    })
+    native.history = {
+      ...running("native-original", "before interrupt", {
+        plan: { steps: [{ step: "Old plan", status: "completed" }] },
+        events: oldEvents,
+      }),
+      messages,
+    }
     const dispatch = vi.fn(async () => {
-      native.history = running(
-        "native-original",
-        "before interrupt after answer",
-        {
+      native.history = {
+        ...running("native-original", "before interrupt after answer", {
           plan: { steps: [{ step: "New plan", status: "in_progress" }] },
           events: [
             ...oldEvents,
@@ -1199,8 +1212,9 @@ describe("OpenClaw run engine", () => {
               },
             },
           ],
-        }
-      )
+        }),
+        messages,
+      }
       return { status: "resolved" as const }
     })
     const { subscriptions, engine } = engineOver(native, {
@@ -1236,6 +1250,7 @@ describe("OpenClaw run engine", () => {
     const serialized = JSON.stringify(events)
     expect(serialized).not.toContain("before interrupt")
     expect(serialized).not.toContain("Old plan")
+    expect(serialized).not.toContain("Old steer")
     expect(serialized).not.toContain("old-tool")
     expect(events).toContainEqual({
       kind: TurnEventKind.MessageChunk,

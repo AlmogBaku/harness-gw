@@ -41,6 +41,7 @@ export function createFeedsMiddleware(): Middleware {
         case "terminal":
         case "child-history":
         case "prompt":
+        case "waiting":
         case "history":
         case "replay-complete":
         case "request-asked":

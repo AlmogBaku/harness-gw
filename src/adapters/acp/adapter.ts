@@ -803,6 +803,13 @@ export class AcpRuntime implements ServerRuntime {
         catalogChanged: () => this.#catalogChanged(),
         selfStarted: (session, asking) =>
           this.turns.selfStarted(this.#connection(agentId), session, asking),
+        promptInserted: (session, promptId, messageId) =>
+          this.turns.queue.insert(
+            this.#connection(agentId),
+            session,
+            promptId,
+            messageId
+          ),
         noticed: (sessionId, notice) =>
           this.turns.notice(agentId, sessionId, notice),
         logger: this.#options.logger,

@@ -14,10 +14,19 @@ export function isCorrection(
   return message.correction === true
 }
 
-/** Where the page's last prompt sits: its last user turn that is no correction. */
-export function lastPromptIndex(history: SessionHistoryResponse) {
+/**
+ * Where the page's last prompt sits: its last user turn that is no correction,
+ * nor a prompt the runtime `inserted` into the live turn.
+ */
+export function lastPromptIndex(
+  history: SessionHistoryResponse,
+  inserted?: ReadonlySet<string>
+) {
   return history.messages.findLastIndex(
-    (message) => message.role === "user" && !isCorrection(message)
+    (message) =>
+      message.role === "user" &&
+      !isCorrection(message) &&
+      !inserted?.has(message.id)
   )
 }
 
@@ -58,13 +67,15 @@ export function persistedCorrections(
  * compaction carries both stored and streamed; the prompt and every row the
  * replay does not name stay. Only rows after the page's last prompt can be
  * the live turn's, as for its corrections, so an earlier turn that reused a
- * tool call's id keeps its row.
+ * tool call's id keeps its row. A prompt `inserted` during the turn is one of
+ * the replay's own rows.
  */
 export function withoutLiveRows(
   history: SessionHistoryResponse,
-  live: ReadonlySet<string>
+  live: ReadonlySet<string>,
+  inserted?: ReadonlySet<string>
 ): SessionHistoryResponse {
-  const prompt = lastPromptIndex(history)
+  const prompt = lastPromptIndex(history, inserted)
   return {
     ...history,
     messages: history.messages.filter((message, index) => {

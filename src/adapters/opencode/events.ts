@@ -36,8 +36,10 @@ const MAX_DATE_MS = 8.64e15
 type Projection = Readonly<{
   events: TurnEvent[]
   terminal?: "finished" | "error"
-  admissionId?: string
-  admissionBoundary?: boolean
+  /** The prompt the event names, as OpenCode took it or inserted it. */
+  promptId?: string
+  /** The turn's own opening prompt entered the conversation. */
+  opened?: true
 }>
 
 export type ValidatedOpenCodeEvent = Readonly<{
@@ -538,6 +540,20 @@ export function validateOpenCodeLiveEvent(
   return event
 }
 
+/** The prompt an event names, `inserted` once it entered the conversation. */
+export function openCodePrompt(event: ValidatedOpenCodeEvent) {
+  const inserted = event.type === "session.next.prompted"
+  if (!inserted && event.type !== "session.next.prompt.admitted") return
+  return {
+    id: event.data.messageID as string,
+    text: (event.data.prompt as { text: string }).text,
+    inserted,
+  }
+}
+
+/** The prompt that opens a turn; `announced` when no one here has shown it. */
+export type OpenCodeOpening = Readonly<{ id: string; announced: boolean }>
+
 export class OpenCodeEventProjector {
   readonly #sessionId: string
   readonly #epoch: string
@@ -545,8 +561,7 @@ export class OpenCodeEventProjector {
   /** The compactions that started and have not ended, by their message id. */
   readonly #compactions = new Set<string>()
   readonly #fingerprints = new Map<number, string>()
-  readonly #admissionId?: string
-  #admissionMatched: boolean
+  readonly #opening?: OpenCodeOpening
   #lastSeen: number
   #closed = false
   #stopping = false
@@ -570,21 +585,20 @@ export class OpenCodeEventProjector {
     sessionId: string,
     lastSeen: number,
     options: Readonly<{
-      admissionId?: string
+      opening?: OpenCodeOpening
       resolveMcpTool?: McpToolNameResolver
     }> = {}
   ) {
     if (
       !identifier(sessionId) ||
       (lastSeen !== -1 && integer(lastSeen) === undefined) ||
-      (options.admissionId !== undefined && !identifier(options.admissionId))
+      (options.opening !== undefined && !identifier(options.opening.id))
     )
       throw new OpenCodeEventValidationError()
     this.#sessionId = sessionId
     this.#epoch = `opencode:${sessionId}`
     this.#lastSeen = lastSeen
-    this.#admissionId = options.admissionId
-    this.#admissionMatched = options.admissionId === undefined
+    this.#opening = options.opening
     this.#resolveMcpTool = options.resolveMcpTool
   }
 
@@ -636,11 +650,10 @@ export class OpenCodeEventProjector {
       if (oldest !== undefined) this.#fingerprints.delete(oldest)
     }
     if (!suppressEvents) return projection
-    if (!projection.terminal) return { events: [] }
-    const terminal = projection.events.at(-1)
+    // Only how the turn ended is told again.
     return {
-      events: terminal ? [terminal] : [],
-      terminal: projection.terminal,
+      ...projection,
+      events: projection.terminal ? projection.events.slice(-1) : [],
     }
   }
 
@@ -686,14 +699,19 @@ export class OpenCodeEventProjector {
   #project(event: ValidatedOpenCodeEvent): Projection {
     const { type, data } = event
     const events: TurnEvent[] = []
-    if (type === "session.next.prompt.admitted") {
-      const id = data.messageID as string
-      if (!this.#admissionMatched) {
-        if (id !== this.#admissionId) throw new OpenCodeEventValidationError()
-        this.#admissionMatched = true
-        return { events, admissionId: id }
-      }
-      return { events, admissionId: id, admissionBoundary: true }
+    const prompt = openCodePrompt(event)
+    if (prompt) {
+      const { id, text, inserted } = prompt
+      const opened = inserted && id === this.#opening?.id
+      // OpenCode inserts a waiting prompt into the work it runs, which goes on.
+      if (inserted && (!opened || this.#opening?.announced))
+        events.push({
+          kind: TurnEventKind.PromptInserted,
+          promptId: id,
+          messageId: id,
+          text,
+        })
+      return { events, promptId: id, ...(opened ? { opened } : {}) }
     }
     if (
       type === "session.next.reasoning.ended" ||

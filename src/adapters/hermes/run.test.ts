@@ -377,6 +377,14 @@ describe("HermesRunEngine", () => {
       },
       undefined,
     ])
+    // History shows the stored row under the same id, in that Session alone.
+    const stored = {
+      anchor: "hermes-admission-adm-7",
+      text: "Use the draft",
+      occurrence: 0,
+    }
+    expect(engine.steeredId(scope, stored)).toBe("steer-1")
+    expect(engine.steeredId(other, stored)).toBeUndefined()
   })
   it("holds an early native idle boundary until redirect acknowledgement", async () => {
     const attachment = observation()

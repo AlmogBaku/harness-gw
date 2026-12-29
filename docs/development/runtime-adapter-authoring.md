@@ -38,7 +38,7 @@ client (presentation, drafts, or any ACP v2 consumer)
 
 | Owner                | Responsibilities                                                                                                                                                                                                                                    |
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Client               | Presentation, local drafts, navigation, locale, accessibility, microphone capture, playback, and the client-side follow-up queue.                                                                                                                   |
+| Client               | Presentation, local drafts, navigation, locale, accessibility, microphone capture, and playback.                                                                                                                                                    |
 | Normalized routes    | Input validation, authorized resource scope, protocol encoding, and friendly errors.                                                                                                                                                                |
 | Member middleware    | Role rules as member commands and events: the guest stack scopes, refuses, and projects before anything reaches the Channel or the ACP encoder.                                                                                                     |
 | Channel              | Per-member delivery for one Session's channel: subscription, cursor, followed turn, offered and delivered requests, resume and replay, and reissue of pending requests.                                                                             |
@@ -181,7 +181,7 @@ These operations have different authority and retry semantics:
 | Operation                | Owner                    | Meaning                                                                            |
 | ------------------------ | ------------------------ | ---------------------------------------------------------------------------------- |
 | Send while idle          | Coordinator and adapter  | Admit one new native user turn.                                                    |
-| Browser follow-up queue  | Assistant UI             | Retain FIFO user intent until the Session can accept it.                           |
+| Send during a turn       | Native runtime           | Hand the prompt over at once; the runtime holds it and decides when it runs.       |
 | Active-turn steering     | Coordinator control path | Correct the current native execution without starting another turn.                |
 | Provider-queued steering | Native runtime           | The steering request was accepted for later application; do not send another copy. |
 | Native command           | Adapter                  | Execute a catalog-recognized provider operation with its native result semantics.  |
@@ -190,6 +190,21 @@ Steering requires an exact active `turnId`, a unique request ID, text-only
 input, and the controller's authorization. Stop and steering serialize through
 the same control path. Steering is unavailable while idle, stopping,
 uncertain, or waiting for input.
+
+An adapter whose runtime takes a prompt during a turn implements
+`ServerPromptQueue` (`src/core/runtime.ts`) as its engine's `queue`; one without
+it has such a prompt refused as busy. Relay the runtime's own list and controls,
+and keep no order, copy, or resend of your own:
+
+- `send` returns once the runtime holds the prompt. Its `inserted` settles with
+  the stored message id when the runtime takes the prompt in, or rejects when it
+  drops it.
+- The turn that takes a prompt in emits `PromptInserted` where that happens, for
+  a prompt of any client.
+- `watch` reports every prompt the runtime holds that a client may be shown,
+  whoever sent it. Leave out hidden text and the runtime's own automation.
+- Offer `withdrawable` and `steerable` only where the runtime has that verb for
+  that prompt. Do not imitate another runtime's.
 
 Discover commands from the native catalog. A leading slash alone does not make
 text a command: an unknown `/name` remains an ordinary prompt. Resolve native

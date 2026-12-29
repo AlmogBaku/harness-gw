@@ -45,7 +45,6 @@ import {
   HGW_AUTH_METHOD_INVITE,
   HgwAvailableCommandsMetaSchema,
   HgwSessionSetupResponseMetaSchema,
-  HGW_JSONRPC_ERRORS,
   HGW_META_KEY,
   HGW_METHODS,
   HGW_REPLAY_BEFORE,
@@ -1273,7 +1272,7 @@ export function runWireContract(
 
       row(
         "promptAnsweredAtStorage",
-        "answers a prompt once stored, under the id it was stored as, and refuses one while its turn runs",
+        "answers a prompt once stored, under the id it was stored as",
         async ({ clock, connectPlain }) => {
           const plain = connectPlain()
           await until(clock, plain.initialize())
@@ -1286,9 +1285,6 @@ export function runWireContract(
           await until(clock, reader.initialize())
           await until(clock, resumeFromStart(reader, sessionId))
 
-          await expect(
-            until(clock, prompt(plain, sessionId, "and their sizes"))
-          ).rejects.toMatchObject({ code: HGW_JSONRPC_ERRORS.turnInProgress })
           const stored = [{ id: answer.messageId, text: "list the files" }]
           expect(userSide(reader.updates)).toEqual(stored)
           expect(userSide(plain.updates)).toEqual(stored)

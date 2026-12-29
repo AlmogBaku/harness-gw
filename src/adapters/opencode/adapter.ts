@@ -551,7 +551,7 @@ export class OpenCodeServerAdapter implements ServerRuntime {
     // Projection and name loading run once, over the whole read.
     const project = async () =>
       projectOpenCodeHistory({
-        messages: raw,
+        messages: order === "desc" ? raw.toReversed() : raw,
         sessionId,
         resolve: await this.options.mcp?.names.load(
           agentId,

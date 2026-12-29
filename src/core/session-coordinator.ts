@@ -31,6 +31,7 @@ import {
 } from "./events"
 
 import {
+  ServerPromptQueueUnsupportedError,
   ServerRequestStaleError,
   ServerSessionNotFoundError,
   ServerTurnConflictError,
@@ -39,6 +40,7 @@ import {
   ServerTurnStopNotDispatchedError,
   ServerTurnSteerUnavailableError,
   ServerTurnUncertainError,
+  type HandedPrompt,
   type RecoveryRequest,
   type ServerAttachmentStage,
   type ServerResentAttachment,
@@ -46,8 +48,9 @@ import {
   type ServerTurnEngine,
   type ServerTurnHandle,
   type SessionScope,
+  type WaitingPrompt,
 } from "./runtime"
-import type { MemberScope, WorkspaceCapabilities } from "./member"
+import type { MemberScope, PromptPart, WorkspaceCapabilities } from "./member"
 import {
   SessionContextResponseSchema,
   SessionCreateResponseSchema,
@@ -191,6 +194,17 @@ export type TurnQuota = {
 
 /** What a start carries beside its prompt. */
 export type StartOptions = {
+  /** Called once the runtime took the prompt to wait behind running work. */
+  onWaiting?: () => void
+  /** The prompt as members are shown it, read once a waiting one is inserted. */
+  echo?: () => readonly PromptPart[]
+  /** The id its client sent the prompt under, which its waiting row carries. */
+  clientId?: string
+  /**
+   * Aborts when the sender takes a waiting prompt back. A lost connection does
+   * not: the runtime holds the prompt, so it outlives whoever sent it.
+   */
+  cancelled?: AbortSignal
   /**
    * Aborts the start until it is dispatched. The provider may store the prompt
    * from then on, which no cancelled request takes back, so only Stop ends
@@ -517,6 +531,12 @@ type Turn = {
    * their `prepare` included.
    */
   sending: number
+  /** How many Stops the Session was asked, for a prompt still handed over. */
+  stops: number
+  /** The prompts the runtime is taking right now, which a Stop covers. */
+  handing: Set<Promise<unknown>>
+  /** Settles once the send being started has landed, been handed over, or failed. */
+  starting?: Promise<void>
   /**
    * The generation a Stop was asked at while the turn was in flight: a send
    * being prepared or admitted, any admission, or a start no answer
@@ -613,6 +633,8 @@ type Segment = {
   nextSequence: number
   terminal: boolean
   requests: PendingRequest[]
+  /** The prompts the runtime put into each message, by its id. */
+  taken: Map<string, readonly string[]>
   /** The answers given so far to `requests`, by requestId: first one wins. */
   answers: Map<string, RequestReply>
   onTerminal?: (event: TurnEvent) => void | Promise<void>
@@ -732,6 +754,8 @@ function admittedTurn(init: TurnInit): AdmittedTurn {
 }
 
 const MAX_STEERING_REQUESTS_PER_EXECUTION = 256
+/** Prompts whose content is held for their insertion, across every Session. */
+const MAX_HANDED_PROMPTS = 1024
 
 function scopeKey(scope: Pick<SessionScope, "agentId" | "providerSessionId">) {
   return `${scope.agentId}\u0000${scope.providerSessionId}`
@@ -1085,9 +1109,19 @@ export class SessionCoordinator {
   >
   #workspace: Pick<ServerRuntime, "workspaceCapabilities"> | undefined
   /** Each send's landing alone: a repeat subscribes on its own. */
-  readonly #sends: ClientAdmissions<void>
+  readonly #sends: ClientAdmissions<HandedPrompt | undefined>
   /** The prompts answered before their provider proved it stored them. */
   readonly #answeredPrompts = new AnsweredPrompts()
+  /**
+   * Each prompt handed to the runtime: the id its client gave it, and what it
+   * is shown as once it is inserted.
+   */
+  readonly #handedPrompts = new Map<
+    string,
+    Pick<StartOptions, "clientId" | "echo">
+  >()
+  /** Shows a Session's waiting prompts again, by session key. */
+  readonly #waitingViews = new Map<string, Set<() => void>>()
   readonly #creates: ClientAdmissions<unknown>
   /**
    * The Sessions a create here made and no prompt has reached, by session
@@ -1456,7 +1490,7 @@ export class SessionCoordinator {
   /**
    * The live turn a cursorless follow replays from its first event, the ids
    * of the messages and tool calls that replay carries, and the texts of its
-   * accepted steers: a view rebuilt from history leaves those rows to the
+   * accepted steers, and of the prompts inserted into it: a view rebuilt from history leaves those rows to the
    * replay, and skips the steers it already shows, so each shows once.
    */
   replayStart(scope: Pick<SessionScope, "agentId" | "providerSessionId">) {
@@ -1471,6 +1505,11 @@ export class SessionCoordinator {
       ),
       steers: segment.journal.entries.flatMap(({ value: { event } }) =>
         event.kind === TurnEventKind.SteerAccepted ? [event.text] : []
+      ),
+      inserted: new Set(
+        segment.journal.entries.flatMap(({ value: { event } }) =>
+          event.kind === TurnEventKind.PromptInserted ? [event.messageId] : []
+        )
       ),
     }
   }
@@ -1960,18 +1999,21 @@ export class SessionCoordinator {
     input: SendInput,
     access: CoordinatorAccess,
     options: StartOptions = {}
-  ): Promise<CoordinatedTurnSubscription & { messageId: string }> {
+  ): Promise<
+    CoordinatedTurnSubscription & { messageId: string; waited?: true }
+  > {
     if (this.#closed) throw new Error("Session coordinator is closed")
     // Counted from here, so a Stop that comes while the send is prepared, or
     // waits for its admission, finds it.
     const turn = this.#turn(scope)
     turn.sending += 1
-    let admitted: Execution | CoordinatedTurnSubscription
+    const { stops } = turn
+    let admitted: Execution | CoordinatedTurnSubscription | HandedPrompt
     try {
       admitted = await this.#command(scope, async () => {
         if (this.#closed) throw new Error("Session coordinator is closed")
         if (!("clientId" in input))
-          return this.#startTurn(scope, input, access, options)
+          return this.#startTurn(scope, input, access, options, stops)
         const { clientId, sent, prepare } = input
         const { principalId } = access
         const ids = clientTurnIds(principalId, scope.sessionId, clientId)
@@ -1987,7 +2029,8 @@ export class SessionCoordinator {
               scope,
               { ...ids, ...prompt },
               access,
-              options,
+              { ...options, clientId },
+              stops,
               stage
             )
           )
@@ -1995,11 +2038,14 @@ export class SessionCoordinator {
             principalId,
             ids.turnId,
             fingerprint,
-            started.then(() => undefined)
+            started.then((landed) =>
+              "inserted" in landed ? landed : undefined
+            )
           )
           return started
         }
-        await repeated
+        const handed = await repeated
+        if (handed) return handed
         const execution = this.#executions.get(scopeKey(scope))
         if (execution?.segment.turnId === ids.turnId) return execution
         // The Session no longer holds the turn, so nothing of it is left to
@@ -2008,6 +2054,21 @@ export class SessionCoordinator {
       })
     } finally {
       this.#sent(turn)
+    }
+    if ("inserted" in admitted) {
+      options.onWaiting?.()
+      const messageId = await this.#insertion(
+        scope,
+        admitted,
+        options.cancelled
+      )
+      return {
+        turnId: admitted.id,
+        events: ENDED,
+        close: () => undefined,
+        messageId,
+        waited: true,
+      }
     }
     // An answer always names its prompt: as its provider stored it, or as the
     // gateway minted it where nothing proves how.
@@ -2024,6 +2085,143 @@ export class SessionCoordinator {
       ...subscription,
       messageId: subscription.messageId ?? minted,
       ...(resent?.length ? { resentAttachments: resent } : {}),
+    }
+  }
+
+  /**
+   * Settles as the waiting prompt does: ACP answers it once it is inserted. A
+   * sender that gives up first takes it back where the runtime can, and is
+   * answered as inserted where it had already entered.
+   */
+  async #insertion(
+    scope: SessionScope,
+    { id, inserted }: HandedPrompt,
+    signal: AbortSignal | undefined
+  ): Promise<string> {
+    const giveUp = () => {
+      this.withdraw(scope, id).catch((err: unknown) =>
+        this.#logger.warn(
+          { err, agentId: scope.agentId, sessionId: scope.sessionId },
+          "prompt.withdraw_failed"
+        )
+      )
+    }
+    if (signal?.aborted) giveUp()
+    else signal?.addEventListener("abort", giveUp, { once: true })
+    try {
+      return await inserted
+    } finally {
+      signal?.removeEventListener("abort", giveUp)
+    }
+  }
+
+  /**
+   * Hands a prompt sent while the Session works to the runtime, which decides
+   * what becomes of it. A rewind replaces history the running work builds on,
+   * so it is refused, as is any prompt where the runtime takes none.
+   */
+  async #handOver(
+    scope: SessionScope,
+    input: PromptTurnInput,
+    stage: ServerAttachmentStage | undefined,
+    { echo, clientId }: StartOptions,
+    stops: number
+  ): Promise<HandedPrompt> {
+    const { queue } = this.options.engine
+    if (!queue || input.rewindSourceId !== undefined)
+      throw new ServerTurnConflictError()
+    const turn = this.#turn(scope)
+    // A Stop asked while the send was prepared, or waited, refuses it.
+    if (turn.stops !== stops)
+      throw new ServerTurnEndedError("stopped", undefined, { unstored: true })
+    const taking = Promise.withResolvers<void>()
+    turn.handing.add(taking.promise)
+    try {
+      // Its sender giving up does not end this: the runtime may have taken the
+      // prompt, which `#insertion` then takes back.
+      const deadline = this.#deadline()
+      const handed = await deadline
+        .run((aborted) => queue.send(scope, input, stage, aborted))
+        .catch((error: unknown) => {
+          throw deadline.signal.aborted ? new ServerTurnUncertainError() : error
+        })
+      const shown = `${scopeKey(scope)}\n${handed.id}`
+      this.#handedPrompts.set(shown, {
+        ...(clientId === undefined ? {} : { clientId }),
+        ...(echo ? { echo } : {}),
+      })
+      if (this.#handedPrompts.size > MAX_HANDED_PROMPTS)
+        this.#handedPrompts.delete(this.#handedPrompts.keys().next().value!)
+      // The runtime may have listed it before it said which one it is.
+      for (const show of this.#waitingViews.get(scopeKey(scope)) ?? []) show()
+      // Its sender hears a withdrawal; one that already left does not.
+      handed.inserted.catch(() => this.#handedPrompts.delete(shown))
+      // A Stop that came while the runtime took the prompt covers it too.
+      if (turn.stops !== stops) await this.#withdrawStopped(scope, handed.id)
+      return handed
+    } finally {
+      turn.handing.delete(taking.promise)
+      taking.resolve()
+    }
+  }
+
+  /** Takes back a prompt a Stop missed; one that cannot be still waits. */
+  async #withdrawStopped(scope: SessionScope, id: string) {
+    await this.withdraw(scope, id).catch((err: unknown) =>
+      this.#logger.warn(
+        { err, agentId: scope.agentId, sessionId: scope.sessionId },
+        "prompt.withdraw_failed"
+      )
+    )
+  }
+
+  /** Takes one waiting prompt back from the runtime, whoever sent it. */
+  async withdraw(scope: SessionScope, id: string) {
+    const { queue } = this.options.engine
+    if (!queue?.withdraw) throw new ServerPromptQueueUnsupportedError()
+    return queue.withdraw(scope, id)
+  }
+
+  /** Hands one waiting prompt to the running work, where the runtime can. */
+  async steerWaiting(scope: SessionScope, id: string) {
+    const { queue } = this.options.engine
+    if (!queue?.steer) throw new ServerPromptQueueUnsupportedError()
+    await queue.steer(scope, id)
+  }
+
+  /**
+   * Reports the Session's waiting prompts as the runtime lists them, each one
+   * handed over here with the id its client sent it under.
+   */
+  watchWaiting(
+    scope: SessionScope,
+    listener: (
+      waiting: readonly (WaitingPrompt & { clientId?: string })[]
+    ) => void
+  ) {
+    const { queue } = this.options.engine
+    if (!queue) return undefined
+    const key = scopeKey(scope)
+    let listed: readonly WaitingPrompt[] = []
+    const show = () =>
+      listener(
+        listed.map((prompt) => {
+          const { clientId } =
+            this.#handedPrompts.get(`${key}\n${prompt.id}`) ?? {}
+          return clientId === undefined ? prompt : { ...prompt, clientId }
+        })
+      )
+    const views = this.#waitingViews.get(key) ?? new Set()
+    this.#waitingViews.set(key, views.add(show))
+    const leave = queue.watch(scope, (waiting) => {
+      listed = waiting
+      show()
+    })
+    return () => {
+      leave()
+      views.delete(show)
+      if (views.size === 0 && this.#waitingViews.get(key) === views)
+        this.#waitingViews.delete(key)
     }
   }
 
@@ -2094,10 +2292,11 @@ export class SessionCoordinator {
     input: PromptTurnInput,
     access: CoordinatorAccess,
     options: StartOptions,
+    stops: number,
     stage: ServerAttachmentStage | undefined
   ) {
     try {
-      return await this.#startTurn(scope, input, access, options, stage)
+      return await this.#startTurn(scope, input, access, options, stops, stage)
     } catch (error) {
       if (!(error instanceof ServerTurnUncertainError))
         await this.#releaseStage(scope, stage)
@@ -2127,20 +2326,22 @@ export class SessionCoordinator {
     scope: SessionScope,
     input: PromptTurnInput,
     access: CoordinatorAccess,
-    { signal, quota }: StartOptions,
+    { quota, ...options }: StartOptions,
+    stops: number,
     stage?: ServerAttachmentStage
-  ): Promise<Execution> {
+  ): Promise<Execution | HandedPrompt> {
+    const { signal } = options
     signal?.throwIfAborted()
     const key = scopeKey(scope)
     // A discovery holds the admission while it asks the provider, and every
     // turn's end starts one: a send waits for its answer, and is refused only
-    // if the runtime did start a turn of its own.
-    for (
-      let discovery = this.#discoveries.get(key);
-      discovery;
-      discovery = this.#discoveries.get(key)
-    ) {
-      await discovery.catch(() => undefined)
+    // if the runtime did start a turn of its own. Where the
+    // runtime queues, it waits for a send being started, not to overtake it.
+    const held = () =>
+      this.#discoveries.get(key) ??
+      (this.options.engine.queue && this.#turn(scope).starting)
+    for (let wait = held(); wait; wait = held()) {
+      await wait.catch(() => undefined)
       signal?.throwIfAborted()
     }
     const existing = this.#executions.get(key)
@@ -2150,8 +2351,10 @@ export class SessionCoordinator {
       return existing
     }
 
-    // An uncertain turn holds its Session until a reconcile settles it.
-    if (this.state(scope) !== "idle") throw new ServerTurnConflictError()
+    // ACP has no prompt refused because work runs: the runtime takes it. An
+    // admission in flight, or an uncertain turn, holds the Session as well.
+    if (this.#turn(scope).owner.actor.getSnapshot().value !== "idle")
+      return this.#handOver(scope, input, stage, options, stops)
     this.#assertCapacity(key, quota)
     signal?.throwIfAborted()
     const { turn, generation } = this.#admit(
@@ -2160,6 +2363,8 @@ export class SessionCoordinator {
       access.principalId
     )
     const deadline = this.#deadline()
+    const started = Promise.withResolvers<void>()
+    turn.starting = started.promise
     try {
       // A Stop asked while the send was prepared, or waited its turn, refuses
       // it: nothing of it has reached the runtime.
@@ -2197,6 +2402,9 @@ export class SessionCoordinator {
       this.#landStop(turn, generation)
       return execution
     } catch (error) {
+      // The runtime works on a turn this gateway has not met yet.
+      if (error instanceof ServerTurnConflictError)
+        return await this.#handOver(scope, input, stage, options, stops)
       if (
         !deadline.signal.aborted &&
         !(error instanceof ServerTurnUncertainError)
@@ -2204,6 +2412,8 @@ export class SessionCoordinator {
         throw error
       return this.#uncertainStart(scope, turn, generation, input, access, stage)
     } finally {
+      turn.starting = undefined
+      started.resolve()
       this.#endAdmission(turn, generation)
     }
   }
@@ -2507,7 +2717,7 @@ export class SessionCoordinator {
    * segment, is reported to its caller without reopening a Session that is
    * already over: the turn owner no longer takes it.
    */
-  async stop(scope: Pick<SessionScope, "agentId" | "providerSessionId">) {
+  async stop(scope: SessionScope) {
     const key = scopeKey(scope)
     const turn = this.#turns.get(key)
     const execution = this.#executions.get(key)
@@ -2515,13 +2725,37 @@ export class SessionCoordinator {
     // remembered for the turn that lands (`stopAsked`). A start no answer
     // confirmed may hold no execution; one that does is asked through its
     // handle too.
+    if (turn) turn.stops += 1
     if (turn && inFlight(turn)) {
       turn.stopAsked = turn.owner.generation
+      await this.#withdrawAll(scope)
       if (execution?.state === "uncertain") await this.#stopExecution(execution)
       return "stopping" as const
     }
-    if (!execution || execution.state === "idle") return "idle" as const
-    return this.#stopExecution(execution)
+    await this.#withdrawAll(scope)
+    // One that began while the rest was taken back is the work to stop.
+    const live = this.#executions.get(key)
+    if (!live || live.state === "idle") return "idle" as const
+    return this.#stopExecution(live)
+  }
+
+  /**
+   * As ACP cancels, what waits is taken back before the work stops, so none
+   * of it runs next, one the runtime is still taking included: it takes itself
+   * back. A runtime that fails to is logged: the work still stops.
+   */
+  async #withdrawAll(scope: SessionScope) {
+    const { queue } = this.options.engine
+    if (!queue?.withdrawAll) return
+    await Promise.allSettled(this.#turns.get(scopeKey(scope))?.handing ?? [])
+    await this.#deadline()
+      .run(() => queue.withdrawAll!(scope))
+      .catch((err: unknown) =>
+        this.#logger.warn(
+          { err, agentId: scope.agentId, sessionId: scope.sessionId },
+          "prompt.withdraw_all_failed"
+        )
+      )
   }
 
   /** Stops a live execution through its handle, once its control is free. */
@@ -2748,6 +2982,8 @@ export class SessionCoordinator {
       capabilityKey: capabilityKey(scope),
       scope,
       sending: 0,
+      stops: 0,
+      handing: new Set(),
     }
     // The execution reading changes with each move the turn makes.
     let reported = turnExecution(turn)
@@ -2851,11 +3087,12 @@ export class SessionCoordinator {
    * coordinator closes. The close signal is joined, never listened to, so no
    * number of admissions in flight piles listeners on it.
    */
-  #deadline(signal?: AbortSignal) {
-    const parent = AbortSignal.any(
-      signal ? [signal, this.#closing.signal] : [this.#closing.signal]
+  #deadline() {
+    return new Deadline(
+      ADMISSION_DEADLINE_MS,
+      this.#clock,
+      this.#closing.signal
     )
-    return new Deadline(ADMISSION_DEADLINE_MS, this.#clock, parent)
   }
 
   /**
@@ -3143,6 +3380,7 @@ export class SessionCoordinator {
           }
         : {}),
       nextSequence: previous?.nextSequence ?? 0,
+      taken: new Map(),
       terminal: false,
       requests: [],
       answers: new Map(),
@@ -3186,7 +3424,9 @@ export class SessionCoordinator {
           const event =
             raw.kind === TurnEventKind.TurnStarted && segment.startedAt
               ? { ...raw, startedAt: new Date(segment.startedAt).toISOString() }
-              : raw
+              : raw.kind === TurnEventKind.PromptInserted
+                ? this.#withContent(execution.scope, segment, raw)
+                : raw
           // A failure awaiting Stop leaves the turn active: its settlement, not
           // this event, is the terminal one.
           const awaitingStop = isAwaitingStopFailure(event)
@@ -3377,6 +3617,33 @@ export class SessionCoordinator {
     const sequenced = { sequence: ++segment.nextSequence, event }
     this.#remember(segment, sequenced)
     segment.fanout.publish(sequenced)
+  }
+
+  /**
+   * An inserted prompt with what its sender sent, where it came from here. One
+   * the runtime joined to earlier ones is shown with the files of them all.
+   */
+  #withContent(
+    scope: SessionScope,
+    segment: Segment,
+    event: TurnEventOf<typeof TurnEventKind.PromptInserted>
+  ): TurnEvent {
+    const { promptId, messageId, text } = event
+    const prompts = [...(segment.taken.get(messageId) ?? []), promptId]
+    segment.taken.set(messageId, prompts)
+    const sent = prompts.map((id) =>
+      this.#handedPrompts.get(`${scopeKey(scope)}\n${id}`)?.echo?.()
+    )
+    const content =
+      prompts.length === 1
+        ? sent[0]
+        : [
+            { kind: "text" as const, text },
+            ...sent.flatMap((parts) =>
+              (parts ?? []).filter(({ kind }) => kind === "attachment")
+            ),
+          ]
+    return content ? { ...event, content } : event
   }
 
   /** Runs one command on a live execution, once the one before it settles. */

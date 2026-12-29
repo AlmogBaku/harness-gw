@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import { defaultClock } from "../../../lifecycle"
 import { TurnEventKind, type TurnEvent } from "../../core/events"
+import { ADAPTER_CALL_MS } from "../../core/limits"
 import { MAX_SCHEDULES } from "./adapter"
 import { READ_KEPT_MS } from "./agent-connection"
 import type {
@@ -259,9 +260,18 @@ describe("ACP runtime", () => {
     }
   })
 
-  it("steers the running turn with a prompt, queued while a tool call holds it up", async () => {
+  it("steers the running turn with a prompt, queued however long a tool call holds it up", async () => {
     const agent = fakeAgent()
-    const runtime = runtimeOn(agent)
+    const deadlines: (() => void)[] = []
+    const runtime = runtimeOn(agent, {
+      clock: {
+        ...defaultClock,
+        setTimeout: (callback, ms) =>
+          ms === ADAPTER_CALL_MS
+            ? deadlines.push(callback)
+            : defaultClock.setTimeout(callback, ms),
+      },
+    })
     try {
       const { session } = await runtime.createSession(FAKE_AGENT_ID)
       const scope = scopeOf(session.id)
@@ -277,6 +287,7 @@ describe("ACP runtime", () => {
       expect(await steer!({ requestId: "s2", text: "In French." })).toBe(
         "queued"
       )
+      for (const pass of deadlines) pass()
       const prompts = async () =>
         (await runtime.history(scope.agentId, session.id, 50, 0)).messages
           .filter(({ role }) => role === "user")

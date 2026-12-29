@@ -65,7 +65,7 @@ type DurableEvent = Readonly<{
 type ServerEvent = Readonly<{
   id: string
   type: string
-  properties: Record<string, unknown>
+  data: Record<string, unknown>
 }>
 /** An open answer the fake settles later: an event stream or a wait. */
 type Held = Readonly<{
@@ -116,6 +116,10 @@ export function fakeOpenCode() {
   /** The Session's stored messages, as `GET …/message` answers them. */
   const messages: Record<string, unknown>[] = []
   const held = new Set<Held>()
+  /** The admitted prompts not inserted yet. */
+  const waiting: DurableEvent[] = []
+  /** Whether a prompt that opens a turn waits too, as before its first step. */
+  let holding = false
   let fault: Fault = "none"
   let refusal = 0
   let deleted = false
@@ -146,7 +150,7 @@ export function fakeOpenCode() {
   function append(type: string, data: Record<string, unknown>) {
     const seq = log.length
     // The release versions a step's end apart from every other event.
-    const version = type === "session.next.step.ended" ? 2 : 1
+    const version = /\.step\.(?:ended|failed)$/u.test(type) ? 2 : 1
     const event: DurableEvent = {
       id: `native-${seq}`,
       type,
@@ -205,9 +209,9 @@ export function fakeOpenCode() {
     }))
   }
 
-  function announce(type: string, properties: Record<string, unknown>) {
+  function announce(type: string, data: Record<string, unknown>) {
     serverEvents += 1
-    const event = { id: `event-${serverEvents}`, type, properties }
+    const event = { id: `event-${serverEvents}`, type, data }
     for (const answer of held) answer.announce?.(event)
   }
 
@@ -245,30 +249,46 @@ export function fakeOpenCode() {
     })
   }
 
+  /**
+   * Every prompt that waits enters the conversation, as the release does
+   * before each model response. An insertion keeps its admission's time.
+   */
+  function insertWaiting() {
+    for (const { data } of waiting.splice(0)) {
+      const inserted = append("session.next.prompted", data)
+      messages.push({
+        id: data.messageID,
+        type: "user",
+        text: (data.prompt as { text: string }).text,
+        time: { created: created(inserted) },
+      })
+    }
+  }
+
   async function prompt(request: Request) {
     const body = (await request.json()) as {
       id: string
       prompt: { text: string }
     }
-    running = true
+    // The release's own schema takes no other message id.
+    if (!body.id.startsWith("msg_")) return json({}, 400)
     const admitted = append("session.next.prompt.admitted", {
       messageID: body.id,
       prompt: body.prompt,
-      delivery: "queue",
+      delivery: "steer",
     })
-    messages.push({
-      id: body.id,
-      type: "user",
-      text: body.prompt.text,
-      time: { created: created(admitted) },
-    })
+    waiting.push(admitted)
+    if (!running) {
+      running = true
+      if (!holding) insertWaiting()
+    }
     return json({
       data: {
         admittedSeq: admitted.durable.seq,
         id: body.id,
         sessionID: SESSION_ID,
         prompt: body.prompt,
-        delivery: "queue",
+        delivery: "steer",
         timeCreated: 1,
       },
     })
@@ -280,6 +300,7 @@ export function fakeOpenCode() {
    */
   function step(parts: { reasoning?: string; text: string; read?: string }) {
     steps += 1
+    insertWaiting()
     const assistantMessageID = `assistant-step-${steps}`
     const started = append("session.next.step.started", {
       assistantMessageID,
@@ -441,7 +462,13 @@ export function fakeOpenCode() {
       case session:
         return json({ data: sessionRow() })
       case `${session}/message`:
-        return json({ data: messages, cursor: {} })
+        return json({
+          data:
+            url.searchParams.get("order") === "desc"
+              ? messages.toReversed()
+              : messages,
+          cursor: {},
+        })
       case `/session/${SESSION_ID}/todo`:
         return json([])
       case `${session}/history`:
@@ -511,6 +538,15 @@ export function fakeOpenCode() {
     finish,
 
     compact,
+
+    /** One model response of the running turn, taking in what waits first. */
+    step,
+    insertWaiting,
+    holdInsertions() {
+      holding = true
+    },
+    /** Appends one event to the Session's log, as the release would. */
+    append,
 
     /**
      * The Session titled `named`, holding a turn for each of `said`: a user
@@ -611,6 +647,7 @@ export function fakeOpenCode() {
 
     deleteSession() {
       deleted = true
+      announce("session.deleted", { sessionID: SESSION_ID })
     },
 
     /** OpenCode keeps no native body: the client's own error stands for it. */

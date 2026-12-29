@@ -11,6 +11,7 @@ import {
   isRepliesTurn,
   TurnEventKind,
   withoutOutput,
+  type PromptTurnInput,
   type RequestReply,
   type TurnEvent,
   type TurnInput,
@@ -32,9 +33,10 @@ import {
 } from "../../core/runtime"
 import { storageReceipt } from "../../core/storage-receipt"
 import type { AgentAsk, AgentConnection, OpenSession } from "./agent-connection"
-import { AcpAttachmentStage } from "./attachments"
+import { promptBlocks } from "./attachments"
 import { AcpRuntimeError } from "./failures"
 import { LiveTurn } from "./live"
+import { AcpPromptQueue, marked, sessionKey } from "./prompt-queue"
 import { askedCall, dismissed, mapAsk, type MappedAsk } from "./requests"
 import { workId } from "./transcript"
 
@@ -119,16 +121,13 @@ export type AcpTurnsOptions = Readonly<{
   logger: Logger
 }>
 
-function turnKey(scope: { agentId: string; providerSessionId: string }) {
-  return `${scope.agentId}\u0000${scope.providerSessionId}`
-}
-
 /**
  * Turns of the `acp` runtime: one prompt each, or one the agent began by
  * itself, run by the agent until it reports its Session idle. A question the
  * agent asks pauses the turn's stream, and the operator's answer continues it.
  */
 export class AcpTurns implements ServerTurnEngine {
+  readonly queue: AcpPromptQueue
   readonly #options: AcpTurnsOptions
   readonly #turns = new Map<string, Turn>()
   /** Each idle Session's close, by the Session it closes. */
@@ -138,6 +137,18 @@ export class AcpTurns implements ServerTurnEngine {
 
   constructor(options: AcpTurnsOptions) {
     this.#options = options
+    this.queue = new AcpPromptQueue({
+      connection: (agentId) => options.connection(agentId),
+      inserted: (connection, session, event) => {
+        // With no turn running, the prompt begins one of the agent's own.
+        this.selfStarted(connection, session)
+        const key = sessionKey({
+          agentId: connection.agentId,
+          providerSessionId: session.sessionId,
+        })
+        this.#turns.get(key)!.queue.push(event)
+      },
+    })
   }
 
   /** Turns running now; the runtime contract counts them. */
@@ -147,7 +158,7 @@ export class AcpTurns implements ServerTurnEngine {
 
   /** Whether a turn of this gateway runs in the Session now. */
   running(agentId: string, providerSessionId: string) {
-    return this.#turns.has(turnKey({ agentId, providerSessionId }))
+    return this.#turns.has(sessionKey({ agentId, providerSessionId }))
   }
 
   async start(
@@ -156,14 +167,26 @@ export class AcpTurns implements ServerTurnEngine {
     stage?: ServerAttachmentStage,
     signal?: AbortSignal
   ): Promise<ServerTurnHandle> {
-    const key = turnKey(scope)
+    const key = sessionKey(scope)
     if (isRepliesTurn(input))
       return this.#answer(key, input.turnId, input.replies)
-    if (this.#turns.has(key)) throw new ServerTurnConflictError()
-    if (stage && !(stage instanceof AcpAttachmentStage))
-      throw new Error("The attachment stage is not the acp runtime's")
+    return this.queue.inOrder(key, () =>
+      this.#prompt(key, scope, input, stage, signal)
+    )
+  }
+
+  async #prompt(
+    key: string,
+    scope: SessionScope,
+    input: PromptTurnInput,
+    stage?: ServerAttachmentStage,
+    signal?: AbortSignal
+  ): Promise<ServerTurnHandle> {
+    // A prompt still waiting is work to come, and its turn is not this one's.
+    if (this.#turns.has(key) || this.queue.holds(key))
+      throw new ServerTurnConflictError()
     // Its files are written first, so one that fails leaves the Session as is.
-    const attached = (await stage?.blocks(signal)) ?? []
+    const prompt = await promptBlocks(input.prompt, stage, signal)
     const connection = this.#options.connection(scope.agentId)
     const session = await connection.open(scope.providerSessionId, signal)
     // The agent may run work of its own in the Session, as after a schedule.
@@ -200,17 +223,13 @@ export class AcpTurns implements ServerTurnEngine {
       }
     }
 
-    // A prompt of attachments alone has no text, and Claude takes no empty one.
-    const text = input.prompt.trim()
-      ? [{ type: "text", text: input.prompt }]
-      : []
     const receipt = storageReceipt()
     turn.prompted = true
     let answer: { messageId: string }
     try {
       answer = await connection.request<{ messageId: string }>(
         methods.agent.session.prompt,
-        { sessionId, prompt: [...text, ...attached] },
+        { sessionId, prompt },
         signal
       )
     } catch (error) {
@@ -232,7 +251,7 @@ export class AcpTurns implements ServerTurnEngine {
     scope: SessionScope,
     request: RecoveryRequest
   ): Promise<ServerTurnHandle> {
-    const turn = this.#turns.get(turnKey(scope))
+    const turn = this.#turns.get(sessionKey(scope))
     // The agent program ends with its connection, and every turn with it, so
     // only a turn this connection still runs can be found again.
     if (!turn || turn.turnId !== request.turnId)
@@ -251,7 +270,7 @@ export class AcpTurns implements ServerTurnEngine {
     session: OpenSession,
     asking = false
   ) {
-    const key = turnKey({
+    const key = sessionKey({
       agentId: connection.agentId,
       providerSessionId: session.sessionId,
     })
@@ -270,7 +289,7 @@ export class AcpTurns implements ServerTurnEngine {
   }
 
   async discover(scope: SessionScope, turnId: string) {
-    const turn = this.#turns.get(turnKey(scope))
+    const turn = this.#turns.get(sessionKey(scope))
     if (!turn || turn.selfStartedAt === undefined) return undefined
     turn.turnId = turnId
     // A question already open is in the stream, which pauses there.
@@ -283,7 +302,7 @@ export class AcpTurns implements ServerTurnEngine {
   }
 
   subscribeTurns(scope: SessionScope, listener: ServerTurnListener) {
-    const key = turnKey(scope)
+    const key = sessionKey(scope)
     const watchers = this.#watchers.get(key) ?? new Set()
     this.#watchers.set(key, watchers.add(listener))
     if (this.#turns.get(key)?.selfStartedAt !== undefined)
@@ -343,7 +362,9 @@ export class AcpTurns implements ServerTurnEngine {
 
   /** Shows a notice of the agent's to whoever has the Session open. */
   notice(agentId: string, providerSessionId: string, notice: SessionNotice) {
-    const watchers = this.#watchers.get(turnKey({ agentId, providerSessionId }))
+    const watchers = this.#watchers.get(
+      sessionKey({ agentId, providerSessionId })
+    )
     for (const watcher of [...(watchers ?? [])]) watcher.onNotice?.(notice)
   }
 
@@ -540,25 +561,24 @@ export class AcpTurns implements ServerTurnEngine {
 
   /**
    * A prompt sent while the turn runs joins it. The agent answers once it
-   * took the prompt in, which a long tool call holds up.
+   * took the prompt in, which a long tool call holds up; no deadline ends
+   * that wait, as it would take the prompt back.
    */
   async #steer(turn: Turn, text: string): Promise<"steered" | "queued"> {
     const { clock, logger } = this.#options
-    const { sessionId } = turn.session
+    const { sessionId, steers } = turn.session
+    const steerId = crypto.randomUUID()
     let timer: unknown
     const waited = new Promise<"queued">((resolve) => {
       timer = clock.setTimeout(() => resolve("queued"), STEER_ANSWER_MS)
     })
-    turn.session.steers += 1
+    steers.add(steerId)
     const taken = turn.connection
-      .request(methods.agent.session.prompt, {
-        sessionId,
-        prompt: [{ type: "text", text }],
-      })
+      .prompt(sessionId, marked([{ type: "text", text }], steerId))
       .then(
         () => "steered" as const,
         (err: unknown) => {
-          turn.session.steers -= 1
+          steers.delete(steerId)
           logger.warn({ err, sessionId }, "acp.turn.steer_failed")
           throw err instanceof RequestError
             ? new ServerTurnSteerUnavailableError()
@@ -661,7 +681,7 @@ export class AcpTurns implements ServerTurnEngine {
    * turn of this gateway's and no work of the agent's own in it.
    */
   release(connection: AgentConnection, session: OpenSession) {
-    const key = turnKey({
+    const key = sessionKey({
       agentId: connection.agentId,
       providerSessionId: session.sessionId,
     })

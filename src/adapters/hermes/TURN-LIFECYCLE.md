@@ -44,7 +44,8 @@ A Session must be resumed or created on the socket before it is written to.
 Every Session-scoped call names the Session and its `profile`. A resume that
 lists a turn Hermes lost when its process died, as an `unknown` admission, is
 followed by `prompt.resolve_unknown` for it, before the Session is used.
-`prompt.submit` carries a fresh `submission_id` and the text (an image rides as
+`prompt.submit` carries the turn's id as its `submission_id`, which Hermes admits
+once however often it is sent, and the text (an image rides as
 `attachments`, staged first with `image.attach_bytes`). Hermes answers
 `status: "queued"` with an `admission_id`; the adapter follows that admission,
 and the frames carrying it, as the turn. A frame naming an admission the run
@@ -54,6 +55,15 @@ that rewrites row ids does not change it. The message id is
 `hermes-admission-<id>`; a row stored without an admission keeps
 `hermes-row-<id>`. A turn recovered after a restart, and a turn Hermes starts
 itself, name their message the same way history does.
+
+A prompt sent while a turn runs is submitted the same way and waits in Hermes'
+own queue (`prompt-queue.ts`). `session.info` and a resume list it in `pending`.
+Hermes marks a row `started` when it claims it, which it may still take back, so
+only `message.start` makes it part of a turn; the plain rows joined to that turn
+follow as `started` in the same `execution_generation`. The run emits each as
+`PromptInserted` where that happens, or as `SteerAccepted` when the row was
+steered into the running turn (`steering: true`). A prompt that leaves the list
+unseen is settled by its `prompt.receipt`.
 
 Edit and Retry are two writes: `session.mutate` `rewind` to the message, then
 a plain `prompt.submit`. A refused rewind sends nothing. When the edit brings no

@@ -396,6 +396,18 @@ export const translators: Translators = {
           },
         ],
       }
+    if (event.kind === TurnEventKind.PromptInserted)
+      return {
+        state,
+        outbound: [
+          {
+            kind: "prompt-inserted",
+            turnId: context.turnId,
+            messageId: event.messageId,
+            content: event.content ?? [{ kind: "text", text: event.text }],
+          },
+        ],
+      }
     if (event.kind === TurnEventKind.ModelChanged)
       return {
         state,
@@ -644,6 +656,8 @@ export type HarnessOptions = {
    * it holds the admission, and throwing refuses the turn.
    */
   onStart?: (source: EventSource) => void | Promise<void>
+  /** A runtime that takes prompts while it works; none by default. */
+  queue?: ServerTurnEngine["queue"]
   /** The replayed page's messages; defaults to one earlier assistant reply. */
   history?: SessionHistoryResponse["messages"]
   /**
@@ -710,6 +724,7 @@ export async function harness(options: HarnessOptions = {}) {
     ...(options.subscribeTurns
       ? { subscribeTurns: options.subscribeTurns }
       : {}),
+    ...(options.queue ? { queue: options.queue } : {}),
     ...(options.respondChild ? { respondChild: options.respondChild } : {}),
     ...(options.stopChild ? { stopChild: options.stopChild } : {}),
     ...(options.stopTerminal ? { stopTerminal: options.stopTerminal } : {}),

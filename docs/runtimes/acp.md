@@ -200,7 +200,9 @@ with backoff. The token file is read again for every connection.
 When the connection drops, sandboxd stops the program, and a turn ends with
 it: the turn fails with `HGW_CONNECTION_INTERRUPTED`, and a gateway restart
 ends every running turn the same way. The next prompt starts the program
-again. The Session itself is stored, so nothing but the running turn is lost.
+again. The Session itself is stored, so nothing but the running turn and the
+messages still waiting behind it is lost: Claude Code holds those in memory, and
+the gateway does not send them again.
 
 ## Sessions and history
 
@@ -225,6 +227,12 @@ again. The Session itself is stored, so nothing but the running turn is lost.
   someone opens the Session. Such a timer ends with the agent's program, so
   work that must outlive a gateway restart belongs in a
   [schedule](#schedules).
+- A prompt sent while the Session works goes to the agent at once, with its
+  attachments. Claude Code reads it at its next tool boundary, or after the
+  turn when it came while an approval or a question was open. The waiting list
+  is the prompts the agent has not answered yet. Each can be taken back, with
+  `$/cancel_request`, until Claude Code reads it, and Stop takes all of them
+  back. There is no steer for one, because Claude Code already steers with it.
 - Edit and Retry go through `session/rewind`, to the point the agent reported
   before that message. A message the agent reported no point for refuses its
   Edit and Retry with `HGW_REWIND_CONFLICT`. claude-agent-acp reports none for
@@ -276,7 +284,7 @@ A prompt takes images, PDFs and other files: at most 16, and 25 MiB together.
   nothing new, with `HGW_REWIND_CONFLICT`: the agent does not return every
   stored file, so the gateway cannot send them again.
 - A guest's attachments are not supported.
-- A message sent into a running turn carries text only.
+- A steer (`_hgw/session/steer`) carries text only.
 
 ## Session options
 
@@ -322,7 +330,8 @@ agent, a tool with a page shows as an ordinary tool call.
 - Artifacts the agent publishes, file reads and voice are unavailable. The only
   Artifacts are the images a prompt attached.
 - A steer is a prompt sent while the turn runs. Claude reads it after the tool
-  call it is in, and the gateway reports `queued` when that takes over a second.
+  call it is in, however long that runs, and the gateway reports `queued` when
+  it takes over a second.
 - Session pins and read state are the gateway's own, shared by everyone who
   uses the Agent. Claude Code's own apps neither show nor change them. A turn's
   end marks its Session unread and viewing it marks it read. The gateway stores

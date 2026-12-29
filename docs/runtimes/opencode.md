@@ -230,11 +230,34 @@ listed archived but cannot be unarchived from here: the write lands and the
 update fails unconfirmed. `archiveEditable` is `true` for every Agent when
 the client can both read and write the config.
 
+## Messages sent during a turn
+
+A message sent while the Agent works goes straight to OpenCode, which stores it
+at once and inserts it before the running work's next model response (its
+default `steer` delivery). The turn that takes it in goes on, and the prompt is
+answered at that moment. The gateway keeps nothing of its own: it reads the
+waiting list from OpenCode's Session log, as the prompts admitted and not yet
+inserted, so the list holds every client's messages and survives a gateway or
+OpenCode restart.
+
+OpenCode 1.19 has no call that takes a waiting message back or changes it:
+
+- **Stop cannot cancel a waiting message.** It interrupts the running work. What
+  waited stays listed, and OpenCode inserts it before the next message anyone
+  sends.
+- No row of the list offers Remove or Steer.
+- A message leaves the list without being answered only when another client
+  reverts the Session to an earlier message, or deletes it.
+
+Message ids start with `msg_`, the only form OpenCode's prompt route accepts.
+OpenCode orders messages by its own log and never by id. A row stored under an
+id of another form still reads.
+
 ## Capability limits
 
 - OpenCode lists a Session from its create. One the gateway created and nobody prompted is left out of every list, and once nothing holds it (at once after `session/close`, else after 300 s) the gateway deletes it, after OpenCode's own reads show no message and no running turn; see `docs/protocol.md`, Session lifecycle methods. The adapter reads a Session's models only once its native row names a model. OpenCode names one only when a model is set on the Session, never from a prompt, and OpenCode 1.19 has no route that reports the model a Session without one will run (it resolves the configured `model`, else the newest supported one, privately). So a Session nobody set a model on has no `configOptions`, in its `session/new` answer or later, and no model picker. OpenCode's unreleased `GET /api/model/default` would let the adapter report it.
 - AOS reads the native Agent catalog, archives Agents through OpenCode's `disable` (see [Agent archive](#agent-archive)), creates, renames, pins, archives, and deletes Sessions, and projects Session Todos, but Agent visibility, Agent icon writes, Activity, and context accounting are unavailable when OpenCode has no exact matching operation. Voice becomes available when the gateway `voice` block is configured; see [Use voice](https://github.com/AlmogBaku/aos-ui/blob/main/docs/chat-voice.md).
-- Runs support streaming, reconnect, Stop, attachments, questions, and permissions. Edit/regenerate and active-turn steering are unavailable.
+- Runs support streaming, reconnect, Stop, attachments, questions, and permissions. Edit/regenerate is unavailable, and so is steering on request (see [Messages sent during a turn](#messages-sent-during-a-turn)).
 - OpenCode bounds no question or answer, so an answer is sent as written: any typed text where the question takes it, and every choice of a multi-select beside typed text, with an empty value dropped and a value given twice sent once. Question, header, and option text is read up to 512 KiB a field; the question card shows a header's first 256 characters.
 - A compaction OpenCode runs during a turn shows again, with its summary, when the Session is reloaded. One still open when its turn ends closes as cancelled.
 - Sessions cannot be forked. A child Session OpenCode's `task` tool makes outside the gateway stays out of every list and search, and naming it by id answers not found.

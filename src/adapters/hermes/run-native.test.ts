@@ -37,7 +37,6 @@ import {
   ServerTurnConflictError,
   ServerTurnStopNotDispatchedError,
   ServerTurnSteerUncertainError,
-  type ServerAttachmentStage,
 } from "../../core/runtime"
 
 const scope: HermesTurnScope = {
@@ -81,17 +80,15 @@ function stubInteractions() {
 /**
  * The native boundary over one fake socket. The Session's binding holds
  * `numbers` (none for `null`), its frames reach whoever subscribes as the
- * registry routes them, and `staged` are the images its next send carries.
+ * registry routes them.
  */
 function runtime(
   handlers: Partial<Record<string, RpcHandler>> = {},
   history: readonly unknown[] | (() => Promise<readonly unknown[]>) = [],
   {
     numbers = NUMBERS,
-    staged = [],
   }: {
     numbers?: HermesSessionNumbers | null
-    staged?: readonly HermesImageAttachment[]
   } = {}
 ) {
   const router = rpcRouter(handlers)
@@ -116,7 +113,6 @@ function runtime(
     numbers: vi.fn(() => numbers ?? undefined),
     updateNumbers: vi.fn(),
   }
-  const images = { take: vi.fn(() => staged) }
   /** Hermes stages each image again under its image cache. */
   const restage = vi.fn(
     async (
@@ -138,7 +134,6 @@ function runtime(
     attachments,
     interactions,
     history: typeof history === "function" ? history : async () => history,
-    images,
     restage,
     log: { warn },
     retry: { delaysMs: [0, 0, 0], wait },
@@ -151,7 +146,6 @@ function runtime(
     native,
     router,
     attachments,
-    images,
     restage,
     interactions,
     release,
@@ -242,7 +236,7 @@ const texts = (events: readonly TurnEvent[]) =>
   )
 
 describe("Hermes native submit outcomes", () => {
-  it("sends each prompt under a fresh submission id and reports the admission Hermes queued it as", async () => {
+  it("sends each prompt under its turn's id, which Hermes admits once, and reports the admission it queued it as", async () => {
     const { native, router } = runtime({ "prompt.submit": queued() })
 
     await expect(
@@ -259,10 +253,10 @@ describe("Hermes native submit outcomes", () => {
     expect(first).toEqual({
       session_id: "stored",
       profile: "researcher",
-      submission_id: expect.any(String),
+      submission_id: "run-1",
       text: "Hello",
     })
-    expect(second?.submission_id).not.toBe(first?.submission_id)
+    expect(second?.submission_id).toBe("run-2")
   })
 
   it.each([
@@ -495,6 +489,32 @@ describe("Hermes native submit outcomes", () => {
     expect(router.calls("prompt.submit")).toHaveLength(1)
   })
 
+  it("queues a skill sent during a turn, and refuses a built-in command as busy", async () => {
+    const { native, router } = runtime({
+      "commands.catalog": async () => ({
+        pairs: [
+          ["/summarize", "Summarize"],
+          ["/status", "Status"],
+        ],
+        commands: { "/status": { slash_exec: true } },
+      }),
+      "slash.exec": async () => ({ type: "send", message: "Summarize this" }),
+      "prompt.submit": queued(),
+    })
+    const send = (text: string) =>
+      native.submit({ scope, text, turnId: "run-1", waits: true })
+
+    await expect(send("/summarize")).resolves.toMatchObject({
+      acknowledgement: "accepted",
+      admissionId: expect.any(String),
+    })
+    await expect(send("/status")).resolves.toEqual({
+      acknowledgement: "rejected",
+      reason: "busy",
+    })
+    expect(router.calls("slash.exec")).toHaveLength(1)
+  })
+
   it("treats a failed pre-submit command catalog read as an outage and never submits", async () => {
     const { native, router } = runtime({
       "commands.catalog": async () => {
@@ -508,23 +528,18 @@ describe("Hermes native submit outcomes", () => {
     expect(router.calls("prompt.submit")).toHaveLength(0)
   })
 
-  it("sends the images staged for the Session on a send that carries a stage, and none on one that does not", async () => {
+  it("sends the images its stage left with Hermes", async () => {
     const image = { path: "/uploads/one.png", mime: "image/png" }
-    const { native, router, images } = runtime(
-      { "prompt.submit": queued() },
-      [],
-      { staged: [image] }
-    )
+    const { native, router } = runtime({ "prompt.submit": queued() })
 
     await native.submit({ scope, text: "Plain", turnId: "run-1" })
     await native.submit({
       scope,
       text: "Look",
       turnId: "run-2",
-      hasAttachments: true,
+      images: [image],
     })
 
-    expect(images.take).toHaveBeenCalledOnce()
     expect(router.calls("prompt.submit").map(({ params }) => params)).toEqual([
       {
         session_id: "stored",
@@ -881,25 +896,15 @@ describe("Hermes Edit and Retry", () => {
         "session.mutate": async () => ({ revision: 4, operation: "rewind" }),
         "prompt.submit": queued(),
       },
-      [{ row_id: 12, role: "user", content: "@image:/uploads/one.png" }],
-      { staged: [own] }
+      [{ row_id: 12, role: "user", content: "@image:/uploads/one.png" }]
     )
-    const stage: ServerAttachmentStage = {
-      public: [{ type: "image", dataUrl: "data:image/png;base64,AA==" }],
-      appendTo: (text) => text,
-      cleanup: async () => {},
-    }
-
-    await new HermesTurnEngine(native).start(
+    await native.submit({
       scope,
-      {
-        turnId: "edit-run",
-        messageId: "user",
-        prompt: "Edited",
-        rewindSourceId: "hermes-row-12",
-      },
-      stage
-    )
+      text: "Edited",
+      turnId: "edit-run",
+      rewindSourceId: "hermes-row-12",
+      images: [own],
+    })
 
     expect(
       router.calls("prompt.submit").map(({ params }) => params.attachments)
@@ -1243,7 +1248,7 @@ describe("Hermes typed branch", () => {
         scope,
         text: "/branch",
         turnId: "run-1",
-        hasAttachments: true,
+        images: [],
       })
     ).resolves.toEqual({
       acknowledgement: "rejected",

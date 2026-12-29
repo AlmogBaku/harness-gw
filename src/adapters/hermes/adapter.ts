@@ -51,6 +51,8 @@ import {
 import { publishedArtifact, type HermesMediaOptions } from "./media-artifacts"
 import { HermesPublishedArtifacts } from "./published-artifacts"
 import { childActivity, HermesChildSessions } from "./child-sessions"
+import { HermesPromptQueue } from "./prompt-queue"
+import { nativeEvent } from "./run-frames"
 import {
   HermesTurnEngine,
   HermesTurnPublicError,
@@ -72,7 +74,6 @@ import {
   HermesContentScopeError,
   HermesContentUnavailableError,
   HermesContentUnreadableError,
-  HermesStagedImages,
   type HermesContentAttachment,
 } from "./content"
 import {
@@ -720,9 +721,6 @@ const MAX_CHILD_DEPTH = 3
  */
 const RESTORE_SNAPSHOT_FRESH_MS = 3_000
 
-/** The turn id an invitation's setup message is sent under; no run has it. */
-const GUEST_SETUP_TURN = "aos-guest-setup"
-
 export class HermesServerAdapter implements ServerRuntime {
   /** The gateway's socket; a transport that owns none is taken as up. */
   readonly link: ServerLink
@@ -731,8 +729,6 @@ export class HermesServerAdapter implements ServerRuntime {
   readonly #workspace: HermesWorkspaceOperations
   readonly #content: ReturnType<typeof createHermesContentOperations>
   readonly #publishedArtifacts = new HermesPublishedArtifacts()
-  /** The images staged for each Session, which its next send carries. */
-  readonly #stagedImages = new HermesStagedImages()
   /** The children each Session's turns announced, which history replays. */
   readonly #childSessions = new HermesChildSessions()
   readonly #media: HermesMediaOptions
@@ -773,6 +769,7 @@ export class HermesServerAdapter implements ServerRuntime {
   /** The typed native turn boundary; `run-native.ts` owns every native outcome. */
   readonly native: HermesNativeRuntime
   readonly turns: HermesTurnEngine
+  readonly #promptQueue: HermesPromptQueue
   /**
    * Hermes keeps unread role- and running-blind and moves its watermark only
    * on a write, so the operator's own turn and a streaming answer both re-light
@@ -914,7 +911,6 @@ export class HermesServerAdapter implements ServerRuntime {
       },
     })
     this.#content = createHermesContentOperations({
-      images: this.#stagedImages,
       authority: {
         requireSession,
         requireArtifact: async (scope, artifactId) => {
@@ -1004,6 +1000,7 @@ export class HermesServerAdapter implements ServerRuntime {
         subscribeEvents: (listener) =>
           transport.subscribeEvents?.((event) => {
             this.#retainObservedInfo(event)
+            this.#observeQueue(event)
             this.#observeNumbers(event)
             this.#observeUsage(event)
             listener(this.#concealed.observe(event))
@@ -1072,14 +1069,15 @@ export class HermesServerAdapter implements ServerRuntime {
       },
       interactions: this.interactions,
       history: (scope) => this.#rawHistory(scope),
-      images: this.#stagedImages,
       restage: (scope, images) => this.#content.restage(scope, images),
       compacted: (scope) => this.#forgetOccupancy(scope),
       retry: this.#retry,
       conceal: (event) => this.#concealed.shown(event),
       ...(options.log ? { log: options.log } : {}),
     })
+    this.#promptQueue = new HermesPromptQueue(this.native)
     this.turns = new HermesTurnEngine(this.native, {
+      queue: this.#promptQueue,
       ...(options.log ? { log: options.log } : {}),
       ...(this.#mcpToolNames ? { mcpToolNames: this.#mcpToolNames } : {}),
       publishedArtifacts: this.#publishedArtifacts,
@@ -1429,7 +1427,8 @@ export class HermesServerAdapter implements ServerRuntime {
             this.native.submit({
               scope: turn,
               text,
-              turnId: GUEST_SETUP_TURN,
+              // No run has it, and Hermes runs one id once: each setup has its own.
+              turnId: `aos-guest-setup-${randomUUID()}`,
               hidden: true,
             }),
           interrupt: (generation) => this.native.interrupt(turn, generation),
@@ -1590,6 +1589,13 @@ export class HermesServerAdapter implements ServerRuntime {
         ? { running: payload.running }
         : {}),
     })
+  }
+
+  /** The queue reads each frame that moves it, before a run is shown it. */
+  #observeQueue(value: unknown) {
+    const event = nativeEvent(value)
+    const scope = event && this.#attachments.scopeFor(event.session_id)
+    if (event && scope) this.#promptQueue.observe(scope, event)
   }
 
   /**
@@ -2312,6 +2318,7 @@ export class HermesServerAdapter implements ServerRuntime {
       attachmentInfoKey(scope.agentId, scope.providerSessionId),
       payload
     )
+    this.#promptQueue.resumed(scope, payload)
     // A setup Hermes runs is known by its envelope among the pending
     // admissions of an invited Session, whichever process sent it.
     this.#concealed.listed(
@@ -2623,6 +2630,8 @@ export class HermesServerAdapter implements ServerRuntime {
     const projection = {
       branched,
       invited,
+      steeredId: (anchor: string, text: string, occurrence: number) =>
+        this.turns.steeredId(scope, { anchor, text, occurrence }),
       children: (toolCallId: string) =>
         announced.flatMap((report) =>
           report.toolCallId === toolCallId ? [childActivity(report)] : []
@@ -3177,6 +3186,7 @@ export class HermesServerAdapter implements ServerRuntime {
   #forgetDeleted(profile: string, storedId: string) {
     const live = this.#attachments.bound(this.#scope(profile, storedId))
     if (live) this.#attachments.invalidate(live)
+    this.#promptQueue.gone(this.#scope(profile, storedId))
     this.#concealed.forget(storedId)
     this.#invitesReady.delete(attachmentInfoKey(profile, storedId))
   }

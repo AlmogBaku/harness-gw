@@ -12,6 +12,32 @@ import { openCodeFailure } from "./failures"
 type WatchOptions = Pick<LinkOptions, "dial" | "onError" | "bindings">
 
 /**
+ * Hands each value of a watch's stream to `read` until the returned release.
+ * A stream that ends or fails, or a value `read` throws at, is told to `lost`.
+ */
+export function followStream<T>(
+  source: AsyncIterable<T> & { abort(): void },
+  read: (value: T) => void | Promise<void>,
+  lost: (cause: unknown) => void
+) {
+  let released = false
+  ;(async () => {
+    for await (const value of source) {
+      if (released) return
+      await read(value)
+    }
+    // A lost read stream: nothing it asked of OpenCode happened.
+    throw new OpenCodeClientError("unavailable")
+  })().catch((cause: unknown) => {
+    if (!released) lost(cause)
+  })
+  return () => {
+    released = true
+    source.abort()
+  }
+}
+
+/**
  * OpenCode's link, as its Sessions' event-stream watches meet it. Each watch
  * is one core link: redialed on backoff behind a breaker, and stopped once its
  * Session is gone or OpenCode refuses the password. A refused watch rides on

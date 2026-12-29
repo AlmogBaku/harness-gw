@@ -8,6 +8,8 @@ export const OPENCLAW_ATTACHMENT_GATEWAY_LIMITS = Object.freeze({
 })
 const MIME =
   /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$/u
+/** The most text of one native message a turn's stream holds. */
+export const MAX_TEXT_BYTES = 2_000_000
 const encoder = new TextEncoder()
 export class OpenClawContentPublicError extends Error {
   constructor() {
@@ -224,4 +226,26 @@ export function readOpenClawChatAttachments(
   return (stage as Partial<OpenClawAttachmentStage>)[
     STAGED_OPENCLAW_ATTACHMENTS
   ]
+}
+
+/** Native text within the bound a turn's stream holds, or `undefined`. */
+export function boundedText(value: unknown) {
+  if (typeof value !== "string") return undefined
+  return encoder.encode(value).byteLength <= MAX_TEXT_BYTES ? value : undefined
+}
+
+/** The text of a native message's text parts. */
+export function messageText(value: unknown) {
+  if (!value || typeof value !== "object") return undefined
+  const message = value as { content?: unknown }
+  if (typeof message.content === "string") return boundedText(message.content)
+  if (!Array.isArray(message.content)) return undefined
+  let text = ""
+  for (const part of message.content) {
+    const item = part as { type?: unknown; text?: unknown } | null
+    if (item?.type !== "text" || typeof item.text !== "string") continue
+    text += item.text
+    if (encoder.encode(text).byteLength > MAX_TEXT_BYTES) return undefined
+  }
+  return text || undefined
 }

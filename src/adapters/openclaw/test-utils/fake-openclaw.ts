@@ -2,14 +2,15 @@
  * fakeOpenClaw — one in-memory OpenClaw Gateway holding one Agent and its
  * Sessions, for the runtime and wire contracts: the calls a create, a fork, a
  * rewind, a turn and a read reach, the events a run streams, the child
- * Sessions a run spawns with their own events, approvals and transcripts, and
- * the faults the runtime contract drives. Each Session has its own key,
- * transcript and transcript id. It stands in for the official Gateway client
- * under the real `OpenClawClient`, built by `fakeOpenClawClient`, so the
- * client's own link, deadlines and error mapping are what the contracts prove.
+ * Sessions a run spawns with their own events, approvals and transcripts, the
+ * prompts it holds behind a run, and the faults the runtime contract drives.
+ * Each Session has its own key, transcript and transcript id. It stands in for
+ * the official Gateway client under the real `OpenClawClient`, built by
+ * `fakeOpenClawClient`, so the client's own link, deadlines and error mapping
+ * are what the contracts prove.
  *
- * It copies the OpenClaw v2026.10.2 Gateway protocol
- * (`@openclaw/gateway-protocol` 2026.10.2), for an operator device holding the
+ * It copies the OpenClaw v2026.12.23 Gateway protocol
+ * (`@openclaw/gateway-protocol` 2026.12.23), for an operator device holding the
  * admin scope, and refuses a call whose params that protocol refuses.
  *
  * Usage:
@@ -27,8 +28,10 @@
 import { GatewayClientRequestError } from "@openclaw/gateway-client"
 import {
   PROTOCOL_VERSION,
+  validateChatAbortParams,
   validateChatHistoryParams,
   validateChatSendParams,
+  validateChatSteerNowParams,
   validateModelsListParams,
   validateSessionsAbortParams,
   validateSessionsCreateParams,
@@ -128,6 +131,8 @@ const MODELS = [
   { id: "gpt-5", name: "GPT-5", provider: "openai" },
 ] as const
 const LOST_CLOSE_CODE = 1006
+/** The most pending inputs one `chat.history` lists. */
+const PENDING_PAGE = 20
 /** The native tool a run spawns a child Session with. */
 const SPAWN_TOOL = "sessions_spawn"
 
@@ -170,6 +175,19 @@ type FakeSession = {
   createdVia?: "operator" | "spawn"
   /** The run in progress, and the next agent sequence its events carry. */
   run?: { id: string; seq: number }
+  /** What OpenClaw took while a run works, oldest first. */
+  readonly pending: PendingInput[]
+}
+
+/** One `chat.send` OpenClaw holds behind a run, or ended without one. */
+type PendingInput = {
+  runId: string
+  message: Row
+  state: "queued" | "cancelled" | "interrupted"
+  /** A run opened with it, and its row is not stored yet. */
+  begun?: true
+  /** The stored row that took it in; it is no pending input any more. */
+  consumedBy?: string
 }
 
 /** An approval a run blocks on: where it was pushed, who raised it, its wait. */
@@ -279,13 +297,14 @@ export function fakeOpenClaw() {
   }>()
 
   function addSession(
-    session: Omit<FakeSession, "sessionId" | "offPath" | "rows"> &
+    session: Omit<FakeSession, "sessionId" | "offPath" | "rows" | "pending"> &
       Partial<Pick<FakeSession, "rows">>
   ) {
     const added: FakeSession = {
       sessionId: `transcript-${nextTranscript++}`,
       rows: [],
       offPath: [],
+      pending: [],
       ...session,
     }
     sessions.set(added.key, added)
@@ -681,15 +700,105 @@ export function fakeOpenClaw() {
     const limit = typeof params.limit === "number" ? params.limit : 200
     const offset = typeof params.offset === "number" ? params.offset : 0
     const end = Math.max(0, target.rows.length - offset)
+    const held = target.pending.filter((input) => !input.consumedBy)
+    const waits = ({ state, begun }: PendingInput) =>
+      state === "queued" && !begun
+    const queued = held.filter(waits)
+    // The newest first, each page naming where the next begins.
+    const from =
+      typeof params.pendingBefore === "number"
+        ? params.pendingBefore - 1
+        : held.length
+    const to = Math.max(0, from - Math.min(limit, PENDING_PAGE))
+    const active = [
+      ...(target.run ? [target.run.id] : []),
+      ...queued.map(({ runId }) => runId),
+    ]
     return {
       sessionKey: target.key,
-      sessionId: target.sessionId,
+      ...(target.deleted ? {} : { sessionId: target.sessionId }),
       messages: target.rows.slice(Math.max(0, end - limit), end),
+      pendingInputs: {
+        items: held
+          .slice(to, from)
+          .reverse()
+          .map((input) => ({
+            id: `input-${input.runId}`,
+            runId: input.runId,
+            message: input.message,
+            acceptedAt: 1_000,
+            state: input.state,
+            ...(waits(input) ? { queued: true } : {}),
+          })),
+        total: held.length,
+        queuedCount: queued.length,
+        ...(to > 0 ? { nextBefore: to + 1 } : {}),
+      },
+      ...(Array.isArray(params.inputRunIds)
+        ? {
+            inputReceipts: target.pending
+              .filter(({ runId }) =>
+                (params.inputRunIds as string[]).includes(runId)
+              )
+              .map((input) =>
+                input.consumedBy
+                  ? {
+                      runId: input.runId,
+                      state: "consumed",
+                      consumedByEventId: input.consumedBy,
+                    }
+                  : {
+                      runId: input.runId,
+                      state: "pending",
+                      ...(waits(input) ? { queued: true } : {}),
+                      ...(input.state === "cancelled"
+                        ? { cancelled: true }
+                        : {}),
+                    }
+              ),
+          }
+        : {}),
       sessionInfo: {
-        hasActiveRun: target.run !== undefined,
-        activeRunIds: target.run ? [target.run.id] : [],
+        hasActiveRun: active.length > 0,
+        activeRunIds: active,
       },
     }
+  }
+
+  /** `sessions.changed`, which reaches only a `sessions.subscribe`r. */
+  function changed(target: FakeSession, reason: string) {
+    if (connection?.sessionEvents)
+      push(target, "sessions.changed", { agentId: target.agentId, reason })
+  }
+
+  function pushStored(target: FakeSession, row: Row) {
+    const { id, seq: messageSeq } = row.__openclaw as Row
+    push(target, "session.message", {
+      agentId: target.agentId,
+      message: structuredClone(row),
+      messageId: id,
+      messageSeq,
+    })
+  }
+
+  /** The waiting input `runId` leaves the queue as `row` is stored. */
+  function consume(target: FakeSession, runIds: readonly string[], row: Row) {
+    const stored = store(target, row, row.__openclaw as Row)
+    for (const input of target.pending)
+      if (runIds.includes(input.runId))
+        input.consumedBy = String(stored.__openclaw.id)
+    pushStored(target, stored)
+    changed(target, "agent.input.settled")
+    return stored
+  }
+
+  function waitingInput(target: FakeSession, runId: string) {
+    const input = target.pending.find(
+      (held) =>
+        held.runId === runId && held.state === "queued" && !held.consumedBy
+    )
+    if (!input) throw new Error(`No input ${runId} waits`)
+    return input
   }
 
   /**
@@ -810,7 +919,21 @@ export function fakeOpenClaw() {
           throw invalidRequest("invalid sessions.messages.subscribe params")
         dialed.subscribed.add(String(params.key))
         queueMicrotask(wakeSubscribers)
-        return { key: params.key }
+        return {
+          key: params.key,
+          ...(params.includeApprovals
+            ? {
+                approvalReplay: {
+                  sessionKey: params.key,
+                  updatedAtMs: Date.now(),
+                  approvals: [...open.values()]
+                    .filter(({ sessionKey }) => sessionKey === params.key)
+                    .map(({ approval }) => approval),
+                  truncated: false,
+                },
+              }
+            : {}),
+        }
       case "sessions.messages.unsubscribe":
         if (!validateSessionsMessagesUnsubscribeParams(params))
           throw invalidRequest("invalid sessions.messages.unsubscribe params")
@@ -832,26 +955,49 @@ export function fakeOpenClaw() {
         // the prompt's row once it stored it.
         const target = session(params.sessionKey)
         const id = String(params.idempotencyKey)
+        const message = {
+          role: "user",
+          content: [{ type: "text", text: String(params.message) }],
+        }
         options?.onSent?.()
         current = target.key
+        // One sent while a run works is held, and answered `started` as well.
+        if (target.run) {
+          target.pending.push({ runId: id, message, state: "queued" })
+          queueMicrotask(() => changed(target, "agent.input.queued"))
+          return { runId: id, status: "started" }
+        }
         target.run = { id, seq: 0 }
-        const row = store(
-          target,
-          {
-            role: "user",
-            content: [{ type: "text", text: String(params.message) }],
-          },
-          { idempotencyKey: id }
-        )
-        queueMicrotask(() =>
-          emit(target, "session.message", {
-            message: row,
-            messageId: row.__openclaw.id,
-            messageSeq: row.__openclaw.seq,
-          })
-        )
+        const row = store(target, message, { idempotencyKey: `${id}:user` })
+        queueMicrotask(() => pushStored(target, row))
         return { runId: id, status: "started" }
       }
+      case "chat.abort": {
+        if (!validateChatAbortParams(params) || !params.discardPendingInput)
+          throw invalidRequest("invalid chat.abort params")
+        const target = session(params.sessionKey)
+        const input = target.pending.find(
+          ({ runId, state, consumedBy }) =>
+            runId === params.runId && state === "queued" && !consumedBy
+        )
+        if (!input) return { ok: true, aborted: false, runIds: [] }
+        input.state = "cancelled"
+        changed(target, "agent.input.settled")
+        return { ok: true, aborted: true, runIds: [input.runId] }
+      }
+      case "chat.steerNow": {
+        if (!validateChatSteerNowParams(params) || !params.retryQueued)
+          throw invalidRequest("invalid chat.steerNow params")
+        const target = session(params.sessionKey)
+        if (params.sessionId !== target.sessionId)
+          throw invalidRequest("stale session")
+        if (!target.run) return { status: "queued", reason: "no_active_run" }
+        queue.steer(params.runId)
+        return { status: "accepted" }
+      }
+      // No run here asks a question: see `questions` below.
+      case "question.list":
+        return { questions: [] }
       case "approval.get": {
         const waiting = open.get(String(params.id))
         if (!waiting)
@@ -906,6 +1052,67 @@ export function fakeOpenClaw() {
           message: `unknown method ${method}`,
         })
     }
+  }
+
+  /** What OpenClaw does with the prompts it holds behind the played run. */
+  const queue = {
+    /**
+     * The running run takes the prompt in. The release pushes its row twice:
+     * as it stores it, then marked with the run that took it.
+     */
+    steer(runId: string) {
+      const target = playing()
+      const { message } = waitingInput(target, runId)
+      const row = consume(target, [runId], {
+        ...message,
+        __openclaw: { idempotencyKey: `${runId}:user` },
+      })
+      Object.assign(row.__openclaw, { steerTargetRunId: target.run!.id })
+      pushStored(target, row)
+    },
+    /**
+     * The prompts open the next run once the running one ended: as the last
+     * of them, and as one joined message where they are several. `store`
+     * then stores that message.
+     */
+    begin(...runIds: string[]) {
+      const target = playing()
+      const inputs = runIds.map((runId) => waitingInput(target, runId))
+      for (const input of inputs) input.begun = true
+      target.run = { id: runIds.at(-1)!, seq: 0 }
+      agentEvent(target, "lifecycle", { phase: "start" })
+      const idempotencyKey =
+        inputs.length === 1
+          ? `${runIds[0]}:user`
+          : "followup-collect:transcript:hash"
+      const text = inputs.map(({ message }) => textOf(message)).join("\n")
+      return {
+        store: () =>
+          consume(target, runIds, {
+            role: "user",
+            content: [{ type: "text", text }],
+            __openclaw: { idempotencyKey },
+          }),
+      }
+    },
+    /** OpenClaw gives a waiting prompt up, as a restart it cannot resume. */
+    interrupt(runId: string) {
+      waitingInput(playing(), runId).state = "interrupted"
+      changed(playing(), "agent.input.settled")
+    },
+    /** Another client's prompt waits, or a row of `fields` in its place. */
+    add(runId: string, text: string, fields: Row = {}) {
+      playing().pending.push({
+        runId,
+        message: {
+          role: "user",
+          content: [{ type: "text", text }],
+          ...fields,
+        },
+        state: "queued",
+      })
+      changed(playing(), "agent.input.queued")
+    },
   }
 
   /** The Session whose turn the harness plays. */
@@ -986,6 +1193,8 @@ export function fakeOpenClaw() {
         },
       }
     },
+
+    queue,
 
     async progress() {
       agentEvent(playing(), "assistant", { delta: "Contract reply" })
@@ -1113,6 +1322,7 @@ export function fakeOpenClaw() {
 
     deleteSession() {
       session(SESSION_KEY).deleted = true
+      changed(session(SESSION_KEY), "delete")
     },
 
     failNative() {

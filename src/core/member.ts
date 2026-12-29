@@ -19,7 +19,7 @@ import type {
   TurnEvent,
 } from "./events"
 import type { ProviderSessionId } from "./ids"
-import type { SessionPatch, SessionScope } from "./runtime"
+import type { SessionPatch, SessionScope, WaitingPrompt } from "./runtime"
 import type { SessionExecutionState, TurnQuota } from "./session-coordinator"
 import type { SessionRow } from "./session-rows"
 
@@ -222,6 +222,11 @@ export type SessionEvent =
   /** The Session's row, whose status is the one its live execution overlays. */
   | { kind: "session-info"; row: SessionRow }
   | { kind: "commands"; capabilities: WorkspaceCapabilities }
+  /** Every prompt the runtime holds behind running work, whoever sent it. */
+  | {
+      kind: "waiting"
+      waiting: readonly (WaitingPrompt & { clientId?: string })[]
+    }
   /** A status the runtime announced. Live only: never stored or replayed. */
   | { kind: "notice"; notice: SessionNotice }
   /** A failure that has no request to answer. */
@@ -342,6 +347,10 @@ export type MemberCommands = {
     requestId: string
     text: string
   }
+  /** Takes back one waiting prompt, whoever sent it. */
+  withdraw: { sessionId: string; promptId: string }
+  /** Hands one waiting prompt to the running work. */
+  "steer-waiting": { sessionId: string; promptId: string }
   stop: { sessionId: string }
   /**
    * `stopsBackground` stops the Session's background work beside its turn, as
@@ -397,6 +406,8 @@ export type CommandResults = {
   "older-page": { page: SessionHistoryResponse; setup: MemberSetup }
   send: { messageId: string }
   steer: TurnSteerResponse
+  withdraw: { status: "withdrawn" | "inserted" }
+  "steer-waiting": void
   stop: void
   close: void
   answer: void

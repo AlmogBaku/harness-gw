@@ -38,6 +38,7 @@ import {
   HgwSessionSearchMetaSchema,
   HgwSessionUpdateRequestSchema,
   HgwSteerRequestSchema,
+  HgwWaitingPromptRequestSchema,
   type HgwExtensions,
 } from "../../protocol/acp"
 import type { Catalog } from "../core/catalog"
@@ -120,6 +121,7 @@ function operatorExtensions(catalog: Catalog): HgwExtensions {
     steer: true,
     rewind: true,
     composerPrefill: true,
+    waitingPrompts: true,
     agents: true,
     invalidation: catalog.invalidation.signaled,
     activity: true,
@@ -128,6 +130,23 @@ function operatorExtensions(catalog: Catalog): HgwExtensions {
     guestProjection: false,
     historyPages: true,
   }
+}
+
+/**
+ * Aborts when the sender cancels its request, and not when its connection
+ * closes, which aborts `signal` too: a waiting prompt outlives its sender.
+ */
+function cancelledBy(signal: AbortSignal) {
+  const cancelled = new AbortController()
+  const { code } = RequestError.requestCancelled()
+  const forward = () => {
+    const { reason } = signal
+    if (reason instanceof RequestError && reason.code === code)
+      cancelled.abort(reason)
+  }
+  if (signal.aborted) forward()
+  else signal.addEventListener("abort", forward, { once: true })
+  return cancelled.signal
 }
 
 /**
@@ -564,7 +583,7 @@ export const createHgwAcpAgent = ((context: AcpConnectionContext): AgentApp => {
           ...echoedParts(command.content, stage?.artifactIds?.() ?? []),
           ...resentParts(resent),
         ],
-        { quota: command.quota, signal }
+        { quota: command.quota, signal, cancelled: cancelledBy(signal) }
       )
       readState?.reexpose(scope.agentId, scope.sessionId)
       return sent
@@ -843,6 +862,9 @@ export const createHgwAcpAgent = ((context: AcpConnectionContext): AgentApp => {
     }
   )
 
+  /** The prompts still passing the stack, which a cancel sent later covers. */
+  const passing = new Set<{ sessionId: string; passed: Promise<void> }>()
+
   app.onRequest(
     methods.agent.session.prompt,
     async ({ params, client, signal, requestId }) => {
@@ -869,18 +891,30 @@ export const createHgwAcpAgent = ((context: AcpConnectionContext): AgentApp => {
       // is inserted: the admission is aborted until the provider has it, and
       // from then on the prompt is answered as it stands, and only
       // session/cancel stops its turn.
-      const { messageId } = await perform(
-        "send",
-        {
-          sessionId: params.sessionId,
-          content: promptParts(blocks),
-          text,
-          ...meta,
-        },
-        (command) => send(command, client, signal),
-        requestId
-      )
-      return { messageId }
+      const { promise: passed, resolve: pass } = Promise.withResolvers<void>()
+      const prompt = { sessionId: params.sessionId, passed }
+      passing.add(prompt)
+      try {
+        const { messageId } = await perform(
+          "send",
+          {
+            sessionId: params.sessionId,
+            content: promptParts(blocks),
+            text,
+            ...meta,
+          },
+          (command) => {
+            const sent = send(command, client, signal)
+            pass()
+            return sent
+          },
+          requestId
+        )
+        return { messageId }
+      } finally {
+        passing.delete(prompt)
+        pass()
+      }
     }
   )
 
@@ -904,6 +938,12 @@ export const createHgwAcpAgent = ((context: AcpConnectionContext): AgentApp => {
       })
       return
     }
+    // The stack looks up an invited Session for a prompt and not for a Stop.
+    await Promise.all(
+      [...passing]
+        .filter(({ sessionId }) => sessionId === params.sessionId)
+        .map(({ passed }) => passed)
+    )
     await perform("stop", { sessionId: params.sessionId }, async (command) => {
       // Only a joined Session has a member.
       const membership = sessions.membership(command.sessionId)
@@ -1142,6 +1182,43 @@ export const createHgwAcpAgent = ((context: AcpConnectionContext): AgentApp => {
         },
         requestId
       )
+    }
+  )
+
+  app.onRequest(
+    HGW_METHODS.session.withdraw,
+    undecoded,
+    async ({ params: raw, requestId }) => {
+      admit(HGW_METHODS.session.withdraw, "withdraw", raw)
+      return await perform(
+        "withdraw",
+        HgwWaitingPromptRequestSchema.parse(raw),
+        async ({ sessionId, promptId }) => {
+          const membership = sessions.membership(sessionId)
+          if (!membership) throw sessionNotFound(sessionId)
+          return { status: await membership.withdraw(promptId) }
+        },
+        requestId
+      )
+    }
+  )
+
+  app.onRequest(
+    HGW_METHODS.session.steerWaiting,
+    undecoded,
+    async ({ params: raw, requestId }) => {
+      admit(HGW_METHODS.session.steerWaiting, "steer-waiting", raw)
+      await perform(
+        "steer-waiting",
+        HgwWaitingPromptRequestSchema.parse(raw),
+        async ({ sessionId, promptId }) => {
+          const membership = sessions.membership(sessionId)
+          if (!membership) throw sessionNotFound(sessionId)
+          await membership.steerWaiting(promptId)
+        },
+        requestId
+      )
+      return {}
     }
   )
 

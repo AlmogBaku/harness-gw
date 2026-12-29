@@ -25,6 +25,8 @@ const GUEST_COMMANDS: Readonly<Record<CommandKind, boolean>> = {
   answer: true,
   focus: true,
   steer: true,
+  withdraw: true,
+  "steer-waiting": true,
   list: false,
   new: false,
   fork: false,

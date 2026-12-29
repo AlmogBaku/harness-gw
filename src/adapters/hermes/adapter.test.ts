@@ -2226,6 +2226,35 @@ describe("Hermes server adapter", () => {
     }
   )
 
+  it("lets go of what waited in a Session once it is deleted", async () => {
+    const router = rpcRouter({
+      "session.resume": async () =>
+        gatewaySession("stored", {
+          pending: [{ admission_id: "a1", text: "Later", status: "queued" }],
+        }),
+    })
+    const adapter = new HermesServerAdapter({
+      ...router,
+      http: async (path: string) =>
+        path.includes("/mutation-snapshot?")
+          ? { exists: true, runtime_revision: 0, runtime_generation: 0 }
+          : { id: "stored", profile: "researcher", title: "Owned" },
+    })
+    const scope = researcherScope("stored")
+    const waiting = () => {
+      const seen: string[][] = []
+      adapter.turns.queue!.watch(scope, (list) =>
+        seen.push(list.map(({ id }) => id))
+      )()
+      return seen
+    }
+
+    await adapter.native.resume(scope)
+    expect(waiting()).toEqual([["a1"]])
+    await adapter.deleteSession("researcher", "stored")
+    expect(waiting()).toEqual([[]])
+  })
+
   it("finds a Session Hermes holds no record of gone when it is deleted, writing nothing", async () => {
     const router = rpcRouter({
       "session.resume": async () => {
@@ -4611,6 +4640,35 @@ describe("Hermes server adapter", () => {
       expect(adapter.publicError(failure)?.kind).toBe(kind)
     }
   )
+
+  it("reads what waits in a Session from its resume, then from each frame of it", async () => {
+    const waits = (id: string) => ({
+      admission_id: id,
+      text: id,
+      status: "queued",
+      controls: ["steer", "replace"],
+    })
+    const router = rpcRouter({
+      "session.resume": async () =>
+        gatewaySession("stored", { running: true, pending: [waits("a1")] }),
+    })
+    const adapter = new HermesServerAdapter(router)
+    const scope = researcherScope("stored")
+    const seen: string[][] = []
+    adapter.turns.queue!.watch(scope, (waiting) =>
+      seen.push(waiting.map(({ id }) => id))
+    )
+
+    await adapter.native.resume(scope)
+    router.publish({
+      type: "session.info",
+      session_id: "stored",
+      seq: 1,
+      replay_epoch: "e1",
+      payload: { running: true, pending: [waits("a1"), waits("a2")] },
+    })
+    expect(seen).toEqual([[], ["a1"], ["a1", "a2"]])
+  })
 
   it("releases an idle Session with session.detach and the subscription its resume answered, once no pending prompt retains it", async () => {
     vi.useFakeTimers()

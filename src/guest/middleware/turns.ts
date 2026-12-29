@@ -142,6 +142,11 @@ export function createTurnProjector(
       // A correction is the conversation's own text, whoever steered.
       case TurnEventKind.SteerAccepted:
         return candidate
+      // As another member's prompt: its text alone, whole.
+      case TurnEventKind.PromptInserted: {
+        const { kind, promptId, messageId, text } = candidate
+        return { kind, promptId, messageId, text }
+      }
       // Reasoning, a call's input, any other call's output, terminals,
       // compaction, the model and child Sessions are never a guest's.
       case TurnEventKind.ThoughtChunk:
@@ -213,6 +218,7 @@ export function createTurnsMiddleware({
           return event.child ? undefined : event
         // What is not a turn's passes: the feeds layer chose the readings and
         // the commands layer projects the command list.
+        case "waiting":
         case "history":
         case "request-withdrawn":
         case "execution":

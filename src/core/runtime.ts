@@ -2,6 +2,7 @@ import type {
   ChildTurnEvent,
   ExecutionEvent,
   PendingRequest,
+  PromptTurnInput,
   RequestReply,
   TerminalTurnEvent,
   TurnEvent,
@@ -116,6 +117,57 @@ export type ServerResentAttachment =
   | { type: "image"; artifactId: string; filename: string; mimeType?: string }
   | { type: "file"; name: string; contentType?: string }
 
+/** A message the runtime took while other work runs, and has not begun on. */
+export type WaitingPrompt = {
+  /** The runtime's own id for the waiting message. */
+  id: string
+  text: string
+  /** The runtime can take this one back. */
+  withdrawable?: true
+  /** The runtime can hand this one to the running work as it stands. */
+  steerable?: true
+}
+
+/**
+ * A prompt the runtime took during a turn, to run or join as it does itself.
+ * Its insertion is a `PromptInserted` event of the turn that took it in.
+ */
+export type HandedPrompt = {
+  id: string
+  /**
+   * Resolves with the message id the runtime stored the prompt under once it
+   * entered the conversation, and rejects with a `ServerTurnEndedError` marked
+   * `unstored` once it never will.
+   */
+  inserted: Promise<string>
+}
+
+/**
+ * The runtime's own handling of a prompt sent while the Session works: it may
+ * queue it, join it with others, or steer with it. The gateway relays and
+ * never holds, orders, or resends one. What a runtime cannot do is absent.
+ */
+export type ServerPromptQueue = {
+  /** Hands the prompt over; settles once the runtime took it. */
+  send(
+    scope: SessionScope,
+    input: PromptTurnInput,
+    attachments?: ServerAttachmentStage,
+    signal?: AbortSignal
+  ): Promise<HandedPrompt>
+  /** Takes one waiting message back; `inserted` when it had already entered. */
+  withdraw?(scope: SessionScope, id: string): Promise<"withdrawn" | "inserted">
+  /** Takes back every message waiting now, whoever sent it. */
+  withdrawAll?(scope: SessionScope): Promise<void>
+  /** Hands one waiting message to the running work. */
+  steer?(scope: SessionScope, id: string): Promise<void>
+  /** Reports the whole waiting list at once, and again on every change. */
+  watch(
+    scope: SessionScope,
+    listener: (waiting: readonly WaitingPrompt[]) => void
+  ): () => void
+}
+
 export type RecoveryRequest = {
   sessionId: string
   turnId: string
@@ -123,6 +175,8 @@ export type RecoveryRequest = {
 }
 
 export type ServerTurnEngine = {
+  /** Absent where the runtime takes no prompt while the Session works. */
+  queue?: ServerPromptQueue
   /**
    * Admits a turn. `signal` aborts once the coordinator gives up, and the
    * turn is then uncertain: the provider may have admitted it.
@@ -305,6 +359,14 @@ export class ServerTurnSteerUnavailableError extends Error {
   constructor() {
     super("Active-turn steering is unavailable")
     this.name = "ServerTurnSteerUnavailableError"
+  }
+}
+
+/** The runtime cannot do this to a prompt it holds. */
+export class ServerPromptQueueUnsupportedError extends Error {
+  constructor() {
+    super("The runtime cannot change a waiting prompt this way")
+    this.name = "ServerPromptQueueUnsupportedError"
   }
 }
 

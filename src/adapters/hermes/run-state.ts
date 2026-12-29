@@ -144,6 +144,8 @@ export type ActiveTurn = {
   /** The turn ended, and its children at work report to the Session. */
   background?: true
   terminal: boolean
+  /** The waiting prompts Hermes put into this turn that the run has shown. */
+  inserted: Set<string>
   /**
    * Hermes admitted this turn but has not started it yet: every prompt its
    * gateway takes is queued until its execution's `message.start`.
@@ -360,6 +362,7 @@ export function createActiveTurn(
     turn: "open",
     errorObserved: false,
     redirect: { chain: false, pending: false },
+    inserted: new Set(),
     stopping: false,
     uncertain: false,
     detached: false,

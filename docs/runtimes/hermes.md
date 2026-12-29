@@ -419,6 +419,22 @@ the roster.
   `prompt.submit` with a `submission_id`, answered with the `admission_id` the
   turn is followed by. Edit and Retry are `session.mutate` `rewind` followed by
   a plain send.
+- A prompt sent while a turn runs is Hermes' own to hold: the gateway submits it
+  at once, and Hermes runs it after the turn, joining the plain messages that
+  wait together into one turn. The waiting list is the `pending` rows Hermes
+  publishes, so it is the same for every client, survives a gateway restart, and
+  includes what a Hermes client queued. A row offers a steer
+  (`prompt.steer_queued`) where Hermes lists that control, and can be withdrawn
+  (`prompt.cancel`) until its turn starts. Stop withdraws every waiting prompt
+  and then the running one. Three limits are Hermes' own:
+  - A withdrawal that reaches Hermes just as the message starts stops the turn
+    it started.
+  - The list carries a message's text, not its attachments.
+  - Messages joined into one turn are stored as one message, so they show as
+    one, under the first one's id.
+- A slash command sent while a turn runs waits when it is a skill, which is a
+  prompt. A built-in command is refused as busy: Hermes runs it at once, outside
+  any turn, so there would be no turn to show its answer in.
 - Stop cancels the turn's admission with `prompt.cancel` when the gateway knows
   it, so a Stop sent before the turn's first frame names no older execution, and
   sends `session.interrupt` with the execution generation the turn runs in

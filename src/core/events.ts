@@ -10,6 +10,7 @@ import {
   SessionTodosResponseSchema,
 } from "../../protocol"
 import { publicFailure, TURN_FAILURES } from "./failures"
+import type { PromptPart } from "./member"
 
 // The facts a stored Session message also carries live in the protocol, so a
 // reload replays them; adapters keep reaching them through this vocabulary.
@@ -66,6 +67,8 @@ export const TurnEventKind = {
   PlanUpdated: "plan-updated",
   ArtifactPublished: "artifact-published",
   SteerAccepted: "steer-accepted",
+  /** A prompt that waited behind running work entered the conversation. */
+  PromptInserted: "prompt-inserted",
 } as const
 export type TurnEventKind = (typeof TurnEventKind)[keyof typeof TurnEventKind]
 
@@ -419,6 +422,18 @@ export const OwnTurnEventSchema = z.discriminatedUnion("kind", [
     requestId: z.string(),
     text: z.string(),
     delivery: TurnSteerResponseSchema.shape.status,
+  }),
+  /**
+   * A waiting prompt the runtime inserted here, under the message id its
+   * history gives it: that of an earlier one where the runtime joined the two
+   * into one message, whose whole text so far `text` then is. `promptId` is the id it waited under; the coordinator
+   * adds `content`, what its sender sent, where the gateway handed it over.
+   */
+  turnEvent(TurnEventKind.PromptInserted, {
+    promptId: z.string(),
+    messageId: z.string(),
+    text: z.string(),
+    content: z.array(z.custom<PromptPart>()).readonly().optional(),
   }),
   /**
    * A child Session the turn spawned, as a patch: the first report of an id

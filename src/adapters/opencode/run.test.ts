@@ -40,9 +40,9 @@ const scope: SessionScope = {
 }
 const admission = {
   "run-1":
-    "aos_05d71f07f383373fe7777c8bcf8282cb6cd66f15ea7d45671d26279c7c5ef561",
+    "msg_05d71f07f383373fe7777c8bcf8282cb6cd66f15ea7d45671d26279c7c5ef561",
   "run-recovered":
-    "aos_957d880ef3fdbdf4c7672021817c07ee7a619ed7e18b557da7e9b07adad0b12c",
+    "msg_957d880ef3fdbdf4c7672021817c07ee7a619ed7e18b557da7e9b07adad0b12c",
 }
 
 function input(overrides: Partial<PromptTurnInput> = {}): PromptTurnInput {
@@ -72,7 +72,17 @@ function admitted(seq: number, id: string, timestamp = seq) {
     timestamp,
     messageID: id,
     prompt: { text: "prompt" },
-    delivery: "queue",
+    delivery: "steer",
+  })
+}
+
+/** OpenCode inserts a prompt, under the time it was admitted. */
+function prompted(seq: number, id: string, timestamp = seq) {
+  return historyEvent(seq, "session.next.prompted", {
+    timestamp,
+    messageID: id,
+    prompt: { text: "prompt" },
+    delivery: "steer",
   })
 }
 
@@ -145,7 +155,7 @@ function promptAdmission(request: PromptRequest, admittedSeq = 0) {
       id: request.id,
       sessionID: scope.providerSessionId,
       prompt: request.prompt,
-      delivery: "queue",
+      delivery: "steer",
       timeCreated: 1,
     },
   }
@@ -579,6 +589,22 @@ describe("OpenCodeRunEngine", () => {
     expect(state.sessions.prompt).not.toHaveBeenCalled()
   })
 
+  it("leaves to the queue a prompt another client's overtook as it started", async () => {
+    const log = nativeLog()
+    const state = client({
+      history: log.history,
+      events: vi.fn(async () => {
+        log.events.push(admitted(0, "msg-tui"))
+        return controlledStream().source
+      }),
+    })
+
+    await expect(
+      new OpenCodeTurnEngine(state.native, { logger }).start(scope, input())
+    ).rejects.toBeInstanceOf(ServerTurnConflictError)
+    expect(state.sessions.prompt).not.toHaveBeenCalled()
+  })
+
   it("validates bound replies before bypassing active conflict, subscribes before its void mutation, and invents no cursor", async () => {
     const order: string[] = []
     const state = client({
@@ -617,14 +643,16 @@ describe("OpenCodeRunEngine", () => {
     await handle.stop()
   })
 
-  it("recovers only the verified stable admission interval and never resends", async () => {
+  it("recovers from its own prompt on, with what entered since, and never resends", async () => {
     const all = [
-      admitted(0, "other-run"),
+      prompted(0, "other-run"),
       textEnded(1, "Other"),
       admitted(2, admission["run-recovered"]),
-      textEnded(3, "Recovered", "assistant-recovered"),
-      admitted(4, "newer-run"),
-      textEnded(5, "Newer"),
+      prompted(3, admission["run-recovered"]),
+      textEnded(4, "Recovered", "assistant-recovered"),
+      admitted(5, "newer"),
+      prompted(6, "newer"),
+      textEnded(7, "Newer"),
     ]
     const state = client({
       history: nativeLog(all).history,
@@ -639,10 +667,18 @@ describe("OpenCodeRunEngine", () => {
     const events = await collect(handle)
 
     expect(state.sessions.prompt).not.toHaveBeenCalled()
-    expect(JSON.stringify(events)).toContain("Recovered")
-    expect(JSON.stringify(events)).not.toContain("Other")
-    expect(JSON.stringify(events)).not.toContain("Newer")
-    expect(events.at(-1)).toMatchObject({ kind: TurnEventKind.TurnEnded })
+    expect(events).toEqual([
+      { kind: TurnEventKind.TurnStarted },
+      expect.objectContaining({ text: "Recovered" }),
+      {
+        kind: TurnEventKind.PromptInserted,
+        promptId: "newer",
+        messageId: "newer",
+        text: "prompt",
+      },
+      expect.objectContaining({ text: "Newer" }),
+      { kind: TurnEventKind.TurnEnded },
+    ])
   })
 
   it.each([
@@ -723,13 +759,7 @@ describe("OpenCodeRunEngine", () => {
   ])(
     "reconstructs the admitted $name lifecycle before emitting only a cursor suffix",
     async ({ prefix, suffix, expected }) => {
-      const nextAdmissionSeq = suffix.at(-1)!.durable.seq + 1
-      const all = [
-        admitted(0, admission["run-recovered"]),
-        prefix,
-        ...suffix,
-        admitted(nextAdmissionSeq, "newer-run"),
-      ]
+      const all = [admitted(0, admission["run-recovered"]), prefix, ...suffix]
       const state = client({
         history: nativeLog(all).history,
       })
@@ -969,14 +999,15 @@ describe("OpenCodeRunEngine", () => {
     const sources = [first.source, second.source]
     const durable: ReturnType<typeof historyEvent>[] = []
     let running = false
-    let nextAdmissionSeq = 0
     const state = client({
       events: vi.fn(async () => sources.shift()!),
       active: vi.fn(async () => activity(running)),
       history: nativeLog(durable).history,
       prompt: vi.fn(async (_id: string, request: PromptRequest) => {
         running = true
-        return promptAdmission(request, nextAdmissionSeq++)
+        const seq = durable.length
+        durable.push(admitted(seq, request.id), prompted(seq + 1, request.id))
+        return promptAdmission(request, seq)
       }),
       wait: vi.fn(async () => new Promise<void>(() => {})),
     })
@@ -1012,14 +1043,6 @@ describe("OpenCodeRunEngine", () => {
       for await (const value of subscription.events) events.push(value.event)
       return events
     })()
-    const firstAdmission = historyEvent(0, "session.next.prompt.admitted", {
-      timestamp: 0,
-      messageID: admission["run-1"],
-      prompt: { text: "Hello OpenCode" },
-      delivery: "queue",
-    })
-    durable.push(firstAdmission)
-    first.publish({ id: "0", event: "session", data: firstAdmission })
 
     await expect(sessions.stop(scope)).resolves.toBe("stopping")
     running = false
@@ -1342,8 +1365,8 @@ describe("OpenCodeRunEngine foreign turns", () => {
     }).subscribeTurns(scope, observer)
     await until(() => expect(state.sessions.events).toHaveBeenCalledOnce())
 
-    state.observation.publish(live(admitted(0, "msg-tui")))
-    state.observation.publish(live(admitted(0, "msg-tui")))
+    state.observation.publish(live(prompted(0, "msg-tui")))
+    state.observation.publish(live(prompted(0, "msg-tui")))
     state.observation.publish(live(textEnded(1, "From the TUI")))
     await until(() => expect(state.observation.delivered).toBe(3))
 
@@ -1353,7 +1376,7 @@ describe("OpenCodeRunEngine foreign turns", () => {
   })
 
   it("announces once a foreign turn already running at setup", async () => {
-    const log = nativeLog([admitted(0, "msg-tui"), textEnded(1, "Working")])
+    const log = nativeLog([prompted(0, "msg-tui"), textEnded(1, "Working")])
     const state = client({
       history: log.history,
       active: vi.fn(async () => activity(true)),
@@ -1397,7 +1420,7 @@ describe("OpenCodeRunEngine foreign turns", () => {
     expect(state.sessions.events).toHaveBeenCalledOnce()
 
     // The foreign turn starts while the stream is down.
-    log.events.push(admitted(0, "msg-tui"))
+    log.events.push(prompted(0, "msg-tui"))
     running = true
     first.fail()
     await clock.advance(0)
@@ -1548,7 +1571,7 @@ describe("OpenCodeRunEngine foreign turns", () => {
   })
 
   it("adopts a running foreign turn whose admission names no real date without a start", async () => {
-    const log = nativeLog([admitted(0, "msg-tui", 9e15)])
+    const log = nativeLog([prompted(0, "msg-tui", 9e15)])
     const state = client({
       history: log.history,
       events: vi.fn(async () => controlledStream().source),
@@ -1569,7 +1592,7 @@ describe("OpenCodeRunEngine foreign turns", () => {
   it("adopts a running foreign turn from its first event, and recovers the same admission on a redial", async () => {
     const admittedAt = Date.parse("2026-09-24T08:00:00.000Z")
     const log = nativeLog([
-      admitted(0, "msg-tui", admittedAt),
+      prompted(0, "msg-tui", admittedAt),
       textEnded(1, "From the TUI"),
     ])
     let running = true
@@ -1599,6 +1622,12 @@ describe("OpenCodeRunEngine foreign turns", () => {
     expect(await collect(recovered)).toEqual([
       { kind: TurnEventKind.TurnStarted },
       {
+        kind: TurnEventKind.PromptInserted,
+        promptId: "msg-tui",
+        messageId: "msg-tui",
+        text: "prompt",
+      },
+      {
         kind: TurnEventKind.MessageChunk,
         messageId: "assistant-1",
         text: "From the TUI",
@@ -1612,7 +1641,7 @@ describe("OpenCodeRunEngine foreign turns", () => {
   it("frees an adopted foreign turn's records once it settles", async () => {
     // A turn the TUI started, adopted while it runs.
     const log = nativeLog([
-      admitted(0, "msg-tui"),
+      prompted(0, "msg-tui"),
       textEnded(1, "From the TUI"),
     ])
     const state = client({
@@ -1736,7 +1765,7 @@ describe("OpenCodeRunEngine uncertain sends", () => {
       events: vi.fn(async () => controlledStream().source),
       active: vi.fn(async () => activity(running)),
       prompt: vi.fn(async (_id: string, request: PromptRequest) => {
-        log.events.push(admitted(0, request.id), textEnded(1, "Landed"))
+        log.events.push(prompted(0, request.id), textEnded(1, "Landed"))
         running = true
         throw new OpenCodeMutationUncertainError()
       }),

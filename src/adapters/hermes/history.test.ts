@@ -1190,6 +1190,35 @@ describe("server-side Hermes history projection", () => {
     expect(messages[0]?.metadata).toBeUndefined()
   })
 
+  it("gives a correction the id it was shown under live, telling equal ones apart", () => {
+    const steer = (rowId: number, text: string) =>
+      userRow(`u${rowId}`, text, { rowId, displayKind: "steer" })
+    const messages = projectedMessages(
+      [
+        {
+          ...userRow("u1", "Summarize", { rowId: 1 }),
+          platform_message_id: "adm-1",
+        },
+        steer(2, "Shorter"),
+        steer(3, "In French"),
+        steer(4, "Shorter"),
+      ],
+      undefined,
+      {},
+      {
+        steeredId: (turn, text, occurrence) =>
+          text === "Shorter" ? `${turn}/live-${occurrence}` : undefined,
+      }
+    )
+
+    expect(messages.map(({ id }) => id)).toEqual([
+      "hermes-admission-adm-1",
+      "hermes-admission-adm-1/live-0",
+      "hermes-admission-adm-1:correction:2",
+      "hermes-admission-adm-1/live-1",
+    ])
+  })
+
   it("leaves an ordinary prompt unflagged whatever its api_content carries", () => {
     const messages = projectedMessages([
       userRow("u1", "Summarize the notes", { rowId: 1 }),

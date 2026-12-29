@@ -47,7 +47,8 @@ import {
 } from "./history"
 import { OpenClawInteractionPublicError } from "./interactions"
 import { createOpenClawMcpApps } from "./mcp-apps"
-import { OpenClawRewindRefusedError, OpenClawTurnPublicError } from "./run"
+import { OpenClawRewindRefusedError } from "./run"
+import { OpenClawTurnPublicError } from "./run-errors"
 import {
   createOpenClawMcpToolNames,
   type OpenClawMcpToolNames,
