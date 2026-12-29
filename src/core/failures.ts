@@ -16,6 +16,7 @@ import {
   ServerSessionNotFoundError,
   ServerTurnCapacityError,
   ServerTurnEndedError,
+  ServerPromptQueueUnsupportedError,
   ServerTurnSteerUnavailableError,
   ServerTurnSteerUncertainError,
   ServerTurnUncertainError,
@@ -94,6 +95,7 @@ export function coreFailure(cause: unknown): PublicFailure | undefined {
     return failureOf("unsupported", cause)
   if (
     cause instanceof ServerTurnCapacityError ||
+    cause instanceof ServerPromptQueueUnsupportedError ||
     cause instanceof ServerTurnSteerUnavailableError ||
     // A bare deadline: its adapter left it a call that changed nothing.
     (cause instanceof DOMException && cause.name === "TimeoutError")
