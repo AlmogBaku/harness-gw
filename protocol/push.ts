@@ -85,6 +85,16 @@ export const PushMessageSchema = z.strictObject({
 })
 export type PushMessage = z.infer<typeof PushMessageSchema>
 
+/**
+ * `POST /push/mac-question`: an agent asks to use a Mac, and nobody answered
+ * there yet. The gateway cuts each name to one masked line.
+ */
+export const MacQuestionSchema = z.strictObject({
+  agentName: pushText(256),
+  macName: pushText(256),
+})
+export type MacQuestion = z.infer<typeof MacQuestionSchema>
+
 export const PushCategoriesSchema = z.strictObject({
   input: z.boolean(),
   failure: z.boolean(),

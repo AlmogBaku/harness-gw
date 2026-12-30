@@ -34,6 +34,7 @@ import { createGuestAttachmentStages } from "./guest/context"
 import { createAgentFacts } from "./push/agent-facts"
 import { createApnsSender } from "./push/apns-sender"
 import { createPushDispatcher } from "./push/dispatcher"
+import { createMacQuestionPush } from "./push/mac-question"
 import { createPresenceRegistry } from "./push/presence"
 import { openPushRegistrations } from "./push/registrations"
 import { createPushSender } from "./push/sender"
@@ -185,6 +186,17 @@ async function createPushDelivery(
   })
   const publicKey = vapidKey && deriveVapidPublicKey(vapidKey)
   const presence = createPresenceRegistry(clock)
+  const apnsSender =
+    apns &&
+    apnsKey &&
+    createApnsSender({
+      key: apnsKey,
+      keyId: apns.keyId,
+      teamId: apns.teamId,
+      topic: apns.topic,
+      logger: dependencies.logger,
+      ...clock,
+    })
   const dispatcher = createPushDispatcher({
     runtimeInstance,
     sessionRows,
@@ -202,18 +214,7 @@ async function createPushDelivery(
             }),
           }
         : {}),
-      ...(apns && apnsKey
-        ? {
-            apns: createApnsSender({
-              key: apnsKey,
-              keyId: apns.keyId,
-              teamId: apns.teamId,
-              topic: apns.topic,
-              logger: dependencies.logger,
-              ...clock,
-            }),
-          }
-        : {}),
+      ...(apnsSender ? { apns: apnsSender } : {}),
     },
     agentFacts: createAgentFacts({
       catalog,
@@ -227,6 +228,16 @@ async function createPushDelivery(
     ...(publicKey ? { publicKey } : {}),
     apns: apns !== undefined,
     registrations,
+    ...(apnsSender
+      ? {
+          macQuestion: createMacQuestionPush({
+            registrations,
+            sender: apnsSender,
+            logger: dependencies.logger,
+            ...clock,
+          }),
+        }
+      : {}),
     presence,
     dispatcher,
   }
@@ -488,6 +499,7 @@ export async function createConfiguredGateway(
             ...(push.publicKey ? { publicKey: push.publicKey } : {}),
             apns: push.apns,
             registrations: push.registrations,
+            ...(push.macQuestion ? { macQuestion: push.macQuestion } : {}),
           },
         }
       : {}),

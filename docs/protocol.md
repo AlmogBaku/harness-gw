@@ -1553,6 +1553,7 @@ Session.
 | `GET`    | `/api/v1/push`                                                      | operator | Push configuration, per transport                      |
 | `PUT`    | `/api/v1/push/subscriptions`                                        | operator | Register a push device                                 |
 | `DELETE` | `/api/v1/push/subscriptions`                                        | operator | Remove a push device                                   |
+| `POST`   | `/api/v1/push/mac-question`                                         | operator | Alert Apple devices that an agent asks to use a Mac    |
 | `GET`    | `/api/v1/tailscale`                                                 | operator | The embedded Tailscale node's state                    |
 
 On the guest listener the operator-only routes answer 404.
@@ -1939,6 +1940,23 @@ category, which named no Session when it counted several.
   without learning which Session it is. A Session is not sent a message
   whose newest event is no newer than one it was already sent.
 
+### A Mac's question
+
+The Mac app lets an agent use the Mac once a person allows it. When nobody
+answered at the Mac, it calls `POST /push/mac-question` with
+`{agentName, macName}` (`MacQuestionSchema`), and the gateway alerts the same
+operator's APNs devices that asked for `input`. The route only alerts. The
+question and its answer go between the iPhone and the Mac, never through the
+gateway.
+
+It answers 204 whether or not a device was reached, 404 without push, and 400
+with `unsupported` without APNs. No window or presence holds the alert back.
+The payload names no Session, so a tap only opens the app. Its title key is
+`push.mac.title.agent`, with the Agent's and the Mac's names as arguments, or
+`push.mac.title.none` for a device registered more than 30 days ago; its body
+key is `push.mac.body`. It expires after 100 seconds, before the Mac stops
+waiting, and a newer question replaces an older one.
+
 ### APNs payload
 
 An APNs device is sent the same notifications a Web Push device is: the same
@@ -1985,7 +2003,8 @@ texts as their arguments, and the app ships the strings:
   | `push.input.body.<names>.request`      | the names present, then `requestText`                                                                              |
   | `push.input.body.<names>.request-more` | the names present, `requestText`, then `requestMore`, the number of questions after the one previewed, as a string |
 
-  A request preview travels on `input` alone, so the full list is 32 keys:
+  A request preview travels on `input` alone, so the list for Sessions is 32
+  keys ([a Mac's question](#a-macs-question) has three more):
 
   ```text
   push.input.title.none                  push.input.body.none

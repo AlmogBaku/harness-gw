@@ -20,6 +20,7 @@ import {
   type ServerRuntime,
 } from "./core/runtime"
 import type { SessionCoordinator } from "./core/session-coordinator"
+import type { MacQuestionPush } from "./push/mac-question"
 import type { PushRegistrations } from "./push/registrations"
 import type { AppFileOptions } from "./routes/app-files"
 import { registerContentRoutes } from "./routes/content"
@@ -82,6 +83,8 @@ export type GatewayAppOptions = {
     /** Whether this deployment sends through APNs. */
     apns: boolean
     registrations: PushRegistrations
+    /** Alerts about a Mac's question; absent without APNs. */
+    macQuestion?: MacQuestionPush
   }
   /** Absent means this listener serves no MCP App files. */
   files?: AppFileOptions

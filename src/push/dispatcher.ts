@@ -38,7 +38,7 @@ const URGENCY: Readonly<Record<PushCategory, PushUrgency>> = {
 }
 
 /** A device registered this recently is told what a Session is about. */
-const CONTENT_FRESH_MS = 30 * 86_400_000
+export const CONTENT_FRESH_MS = 30 * 86_400_000
 
 /**
  * How long a Session's last push guards it against an older one: no window
