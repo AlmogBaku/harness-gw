@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.1](https://github.com/AlmogBaku/harness-gw/compare/v1.4.0...v1.4.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **mcp-apps:** try a server's views without the credentials its runtime holds ([aa342bf](https://github.com/AlmogBaku/harness-gw/commit/aa342bf6e080054b4ca66a12bf46f837f717942c))
+* **mcp-apps:** try a server's views without the credentials its runtime holds ([a70de35](https://github.com/AlmogBaku/harness-gw/commit/a70de35ba862d47c552338160ff61093c67a2c2c))
+
 ## [1.4.0](https://github.com/AlmogBaku/harness-gw/compare/v1.3.2...v1.4.0) (2026-12-29)
 
 
