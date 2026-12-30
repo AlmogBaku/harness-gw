@@ -1,5 +1,12 @@
-import type { PushCategory, PushMessage } from "../../protocol/push"
+import type {
+  MacQuestion,
+  PushCategory,
+  PushMessage,
+} from "../../protocol/push"
 import { fitPushMessage } from "./sender"
+
+/** Groups the questions of Macs, and lets a newer one replace an older. */
+export const MAC_QUESTION_ID = "mac-question"
 
 /** The most a regular APNs notification's payload may be, in bytes. */
 export const APNS_MAX_PAYLOAD_BYTES = 4_096
@@ -92,4 +99,24 @@ export function apnsBody(message: PushMessage): string {
         encoder.encode(body(fitted)).byteLength <= APNS_MAX_PAYLOAD_BYTES
     )
   )
+}
+
+/**
+ * The request body for a Mac's question. It names no Session, so a tap only
+ * opens the app, which asks the Mac what waits. Without `names` the text
+ * names neither the Agent nor the Mac.
+ */
+export function apnsMacQuestionBody(names?: MacQuestion): string {
+  return JSON.stringify({
+    aps: {
+      alert: {
+        "title-loc-key": `push.mac.title.${names ? "agent" : "none"}`,
+        "title-loc-args": names ? [names.agentName, names.macName] : [],
+        "loc-key": "push.mac.body",
+        "loc-args": [],
+      },
+      sound: "default",
+      "thread-id": MAC_QUESTION_ID,
+    },
+  })
 }

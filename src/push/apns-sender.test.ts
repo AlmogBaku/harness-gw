@@ -128,6 +128,33 @@ describe("APNs sender", () => {
     }
   )
 
+  it("alerts about a Mac's question without a Session, and only while the Mac waits", async () => {
+    const test = sender()
+
+    await test.sender.sendMacQuestion(DEVICE, {
+      agentName: "Research",
+      macName: "Studio",
+    })
+
+    const { headers, body } = test.transport.mock.calls[0]![0]
+    expect(headers).toMatchObject({
+      "apns-priority": "10",
+      "apns-expiration": `${START / 1000 + 100}`,
+    })
+    expect(JSON.parse(body)).toEqual({
+      aps: {
+        alert: {
+          "title-loc-key": "push.mac.title.agent",
+          "title-loc-args": ["Research", "Studio"],
+          "loc-key": "push.mac.body",
+          "loc-args": [],
+        },
+        sound: "default",
+        "thread-id": expect.any(String),
+      },
+    })
+  })
+
   it("signs a provider token the key's public half verifies, reuses it for 50 minutes, and signs anew after", async () => {
     const test = sender()
     const send = () => test.sender.send(DEVICE, MESSAGE, "high")

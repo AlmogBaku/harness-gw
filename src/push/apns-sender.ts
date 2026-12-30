@@ -3,13 +3,15 @@ import { connect, type ClientHttp2Session } from "node:http2"
 import { SignJWT } from "jose"
 
 import type { Logger } from "../../lifecycle"
-import type { ApnsRegistration } from "../../protocol/push"
-import { apnsBody } from "./apns-payload"
+import type { ApnsRegistration, MacQuestion } from "../../protocol/push"
+import { apnsBody, apnsMacQuestionBody, MAC_QUESTION_ID } from "./apns-payload"
 import {
   deriveTopicKey,
   topicFor,
   TTL_SECONDS,
   type PushSender,
+  type PushSendResult,
+  type PushUrgency,
 } from "./sender"
 
 /** Where each APNs environment is reached; nothing else names a host. */
@@ -87,6 +89,28 @@ function privateScalar(key: KeyObject) {
   )
 }
 
+/**
+ * How long APNs keeps a Mac's question for a device it cannot reach: the Mac
+ * waits 110 seconds for an answer and calls after 10 of them.
+ */
+const MAC_QUESTION_TTL_SECONDS = 100
+
+/** What one notification is sent with, besides its device. */
+type ApnsNotification = {
+  body: string
+  urgency: PushUrgency
+  ttlSeconds: number
+  collapseId: () => Promise<string>
+}
+
+export interface ApnsSender extends PushSender<ApnsTarget> {
+  /** Alerts one device about a Mac's question, naming both when it may. */
+  sendMacQuestion(
+    target: ApnsTarget,
+    names?: MacQuestion
+  ): Promise<PushSendResult>
+}
+
 export type ApnsSenderOptions = {
   /** The `.p8` token-signing key, P-256. */
   key: KeyObject
@@ -117,7 +141,7 @@ export function createApnsSender({
   transport = createHttp2Transport(),
   logger,
   now = Date.now,
-}: ApnsSenderOptions): PushSender<ApnsTarget> {
+}: ApnsSenderOptions): ApnsSender {
   let providerToken: { issuedAtMs: number; value: Promise<string> } | undefined
   /** Derived once, by the first send, so a failure is a result and never a throw. */
   let collapseKey: Promise<CryptoKey> | undefined
@@ -143,49 +167,63 @@ export function createApnsSender({
     return providerToken.value
   }
 
+  const post = async (
+    { token, environment }: ApnsTarget,
+    { body, urgency, ttlSeconds, collapseId }: ApnsNotification
+  ): Promise<PushSendResult> => {
+    let response: ApnsResponse
+    try {
+      response = await transport({
+        origin: APNS_ORIGINS[environment],
+        path: `/3/device/${encodeURIComponent(token)}`,
+        headers: {
+          authorization: `bearer ${await bearer()}`,
+          "apns-push-type": "alert",
+          "apns-topic": topic,
+          "apns-priority": urgency === "high" ? "10" : "5",
+          "apns-expiration": `${Math.floor(now() / 1000) + ttlSeconds}`,
+          "apns-collapse-id": await collapseId(),
+          "content-type": "application/json",
+        },
+        body,
+      })
+    } catch (error) {
+      logger?.warn({ code: codeOf(error) }, "push.apns.failed")
+      return { result: "failed" }
+    }
+    const { status } = response
+    if (status === 200) return { result: "sent" }
+    const reason = reasonOf(response.body)
+    if (isGone(status, reason)) return { result: "gone", status }
+    // An expired token is signed anew by the next send. One APNs cannot
+    // verify would fail the same way re-signed, so it stays a fault of the
+    // configuration, and renewing it would only near Apple's refresh limit.
+    if (status === 403 && reason === "ExpiredProviderToken")
+      providerToken = undefined
+    if (reason && CONFIGURATION_REASONS.has(reason))
+      logger?.error({ reason }, "push.apns.misconfigured")
+    else logger?.warn({ status, ...(reason && { reason }) }, "push.apns.failed")
+    return { result: "failed", status }
+  }
+
   return {
-    async send({ token, environment }, message, urgency) {
-      let response: ApnsResponse
-      try {
-        collapseKey ??= deriveTopicKey(privateScalar(key))
-        const collapseId = await topicFor(
-          await collapseKey,
-          message.agentId,
-          message.sessionId
-        )
-        response = await transport({
-          origin: APNS_ORIGINS[environment],
-          path: `/3/device/${encodeURIComponent(token)}`,
-          headers: {
-            authorization: `bearer ${await bearer()}`,
-            "apns-push-type": "alert",
-            "apns-topic": topic,
-            "apns-priority": urgency === "high" ? "10" : "5",
-            "apns-expiration": `${Math.floor(now() / 1000) + TTL_SECONDS}`,
-            "apns-collapse-id": collapseId,
-            "content-type": "application/json",
-          },
-          body: apnsBody(message),
-        })
-      } catch (error) {
-        logger?.warn({ code: codeOf(error) }, "push.apns.failed")
-        return { result: "failed" }
-      }
-      const { status } = response
-      if (status === 200) return { result: "sent" }
-      const reason = reasonOf(response.body)
-      if (isGone(status, reason)) return { result: "gone", status }
-      // An expired token is signed anew by the next send. One APNs cannot
-      // verify would fail the same way re-signed, so it stays a fault of the
-      // configuration, and renewing it would only near Apple's refresh limit.
-      if (status === 403 && reason === "ExpiredProviderToken")
-        providerToken = undefined
-      if (reason && CONFIGURATION_REASONS.has(reason))
-        logger?.error({ reason }, "push.apns.misconfigured")
-      else
-        logger?.warn({ status, ...(reason && { reason }) }, "push.apns.failed")
-      return { result: "failed", status }
-    },
+    send: (target, message, urgency) =>
+      post(target, {
+        body: apnsBody(message),
+        urgency,
+        ttlSeconds: TTL_SECONDS,
+        collapseId: async () => {
+          collapseKey ??= deriveTopicKey(privateScalar(key))
+          return topicFor(await collapseKey, message.agentId, message.sessionId)
+        },
+      }),
+    sendMacQuestion: (target, names) =>
+      post(target, {
+        body: apnsMacQuestionBody(names),
+        urgency: "high",
+        ttlSeconds: MAC_QUESTION_TTL_SECONDS,
+        collapseId: async () => MAC_QUESTION_ID,
+      }),
   }
 }
 

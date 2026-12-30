@@ -3,12 +3,14 @@
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { captureLogs } from "../../test/support/log-capture"
 import type { WebPushRegistration } from "../../protocol/push"
 import { createGatewayApp } from "../app"
 import type { RuntimeInstance } from "../core/runtime"
+import type { ApnsSender } from "../push/apns-sender"
+import { createMacQuestionPush } from "../push/mac-question"
 import { openPushRegistrations } from "../push/registrations"
 
 const ORIGIN = "https://aos.example.test"
@@ -74,6 +76,15 @@ async function harness(
       ? {}
       : { maxPerPrincipal: options.maxDevices }),
   })
+  let now = Date.now()
+  const alert = vi.fn<ApnsSender["sendMacQuestion"]>(async () => ({
+    result: "sent",
+  }))
+  const macQuestion = createMacQuestionPush({
+    registrations,
+    sender: { send: vi.fn(), sendMacQuestion: alert },
+    now: () => now,
+  })
   const app = createGatewayApp({
     runtimeInstance,
     logger: logs.logger,
@@ -95,6 +106,7 @@ async function harness(
             ...(webPush ? { publicKey: PUBLIC_KEY } : {}),
             apns,
             registrations,
+            ...(apns ? { macQuestion } : {}),
           },
         }),
   })
@@ -102,6 +114,16 @@ async function harness(
     app,
     logs,
     registrations,
+    alert,
+    advanceDays: (days: number) => {
+      now += days * 86_400_000
+    },
+    askAboutMac: (body: unknown) =>
+      app.request(`${ORIGIN}/api/v1/push/mac-question`, {
+        method: "POST",
+        headers: { origin: ORIGIN, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
     info: () => app.request(`${ORIGIN}/api/v1/push`),
     put: (body: unknown, origin = ORIGIN) =>
       app.request(`${ORIGIN}/api/v1/push/subscriptions`, {
@@ -258,5 +280,53 @@ describe("push routes", () => {
     expect(logged).toContain("/api/v1/push/subscriptions")
     expect(logged).not.toContain("push.example")
     expect(logged).not.toContain("p256dh")
+  })
+
+  describe("a Mac's question", () => {
+    const QUESTION = { agentName: "Research", macName: "Studio" }
+    const BOTH = { transports: { webPush: true, apns: true } }
+
+    it("alerts only the Apple devices that asked for input, and forgets one that is gone", async () => {
+      const test = await harness(BOTH)
+      const silent = { ...APNS, token: "1a".repeat(32) }
+      await test.put(registration())
+      await test.put(APNS)
+      await test.put({
+        ...silent,
+        categories: { ...APNS.categories, input: false },
+      })
+      test.alert.mockResolvedValueOnce({ result: "gone", status: 410 })
+
+      expect((await test.askAboutMac(QUESTION)).status).toBe(204)
+
+      expect(test.alert.mock.calls).toEqual([
+        [expect.objectContaining({ token: APNS.token }), QUESTION],
+      ])
+      const left = test.registrations.list("operator")
+      expect(left).toHaveLength(2)
+      expect(left).not.toContainEqual(
+        expect.objectContaining({ token: APNS.token })
+      )
+    })
+
+    it("names nobody to a device registered over 30 days ago", async () => {
+      const test = await harness(BOTH)
+      await test.put(APNS)
+      test.advanceDays(31)
+
+      await test.askAboutMac(QUESTION)
+
+      expect(test.alert.mock.calls).toEqual([[expect.anything(), undefined]])
+    })
+
+    it("is refused without APNs, and with anything but two names", async () => {
+      const without = await harness()
+      expect((await without.askAboutMac(QUESTION)).status).toBe(400)
+      const test = await harness(BOTH)
+      await test.put(APNS)
+      for (const body of [{ agentName: "Research" }, { ...QUESTION, url: "x" }])
+        expect((await test.askAboutMac(body)).status).toBe(400)
+      expect(test.alert).not.toHaveBeenCalled()
+    })
   })
 })

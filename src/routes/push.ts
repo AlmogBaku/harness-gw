@@ -1,4 +1,5 @@
 import {
+  MacQuestionSchema,
   PushInfoSchema,
   PushRegistrationSchema,
   PushUnregistrationSchema,
@@ -12,6 +13,7 @@ import type { GatewayRouteApp } from "./types"
 
 const PUSH_PATH = "/api/v1/push"
 const SUBSCRIPTIONS_PATH = `${PUSH_PATH}/subscriptions`
+const MAC_QUESTION_PATH = `${PUSH_PATH}/mac-question`
 
 /**
  * The operator's own push subscriptions. A deployment without push answers the
@@ -75,6 +77,16 @@ export function registerPushRoutes(
         return errorResponse("registration_limit_exceeded", 409)
       throw cause
     }
+    return new Response(null, { status: 204 })
+  })
+
+  app.post(MAC_QUESTION_PATH, async (context) => {
+    if (!push) return errorResponse("not_found", 404)
+    const refusal = unavailable({ transport: "apns" })
+    if (refusal) return refusal
+    const body = MacQuestionSchema.safeParse(await boundedJson(context.req.raw))
+    if (!body.success) return errorResponse("invalid_request", 400)
+    await push.macQuestion?.(resolvePrincipal(context.req.raw), body.data)
     return new Response(null, { status: 204 })
   })
 
