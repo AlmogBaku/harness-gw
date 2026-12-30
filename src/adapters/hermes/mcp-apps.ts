@@ -55,7 +55,7 @@ import { projectHermesToolCall, unwrapToolCall } from "./tool-data"
  * NousResearch/hermes-agent#132426) serves them over its own MCP connection,
  * so a view reaches whatever server the call ran on. An older one answers
  * those methods unknown, and the gateway then reaches a profile's MCP servers
- * itself, only those it can reach without credentials or with headers the
+ * itself, without credentials or with headers the
  * operator configured. Names are keyed by profile, which is the Agent id.
  */
 
@@ -86,7 +86,6 @@ const HermesMcpServerSchema = z.object({
   name: z.string().min(1),
   transport: z.string(),
   url: z.string().nullish(),
-  auth: z.unknown(),
   enabled: z.boolean(),
 })
 
@@ -99,29 +98,21 @@ const HermesMcpServersSchema = z.object({ servers: z.array(z.unknown()) })
 export type HermesMcpAppServer = McpAppServer & { registered?: string }
 
 /**
- * Every readable entry, dialable when it is on and on Streamable HTTP, and
- * credentialed when it carries `auth` of its own.
+ * Every readable entry, dialable when it is on and on Streamable HTTP.
  */
-export function hermesMcpServers(
-  payload: unknown,
-  credentialed: (name: string) => boolean = () => false
-): HermesMcpAppServer[] {
+export function hermesMcpServers(payload: unknown): HermesMcpAppServer[] {
   const { servers } = HermesMcpServersSchema.parse(payload)
   return servers.flatMap((entry) => {
     const server = HermesMcpServerSchema.safeParse(entry)
     if (!server.success) return []
-    const { name, transport, url: listed, auth, enabled } = server.data
+    const { name, transport, url: listed, enabled } = server.data
     const native = {
       name,
       dialable: enabled && transport === "http",
       url: listed,
-      credentials: Boolean(auth),
     }
-    const url = reachableUrl(native, credentialed)
-    const registered = reachableUrl(
-      { ...native, dialable: true, credentials: false },
-      () => false
-    )
+    const url = reachableUrl(native)
+    const registered = reachableUrl({ ...native, dialable: true })
     return [
       { name, ...(url ? { url } : {}), ...(registered ? { registered } : {}) },
     ]
@@ -257,7 +248,7 @@ export function createHermesMcpApps(input: {
   host: HermesMcpAppHost
 }): HermesMcpApps {
   const servers = createMcpServerCache<HermesMcpAppServer>(async (profile) =>
-    hermesMcpServers(await input.servers(profile), input.client.credentialed)
+    hermesMcpServers(await input.servers(profile))
   )
   const names = createMcpToolNames(
     HERMES_MCP_TOOL_NAMES,

@@ -105,9 +105,9 @@ itself needs no entry:
 OpenCode keeps no App views, so the gateway reads the server list from
 `GET /config` and connects to each view's server with its own MCP client:
 
-- It reaches only enabled remote servers without `headers` or OAuth. A local
-  server, or one that needs credentials the gateway does not hold, shows the
-  tool call's textual details.
+- It reaches only enabled remote servers, and never sends them the `headers` or
+  OAuth tokens OpenCode holds. A local server, or one that refuses the gateway
+  without credentials, shows the tool call's textual details.
 - For a server that needs headers, give the gateway its own copy under
   `mcpApps.fallback.servers.NAME.headers` in the gateway configuration
   (`src/config.ts`). Its URL must then be `https:` or loopback.

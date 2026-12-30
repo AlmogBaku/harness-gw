@@ -21,8 +21,8 @@ import {
 /**
  * The gateway-side MCP Apps host for a runtime that keeps no UI resources of its
  * own. It reaches the MCP server itself, so it serves only servers the gateway
- * can connect to: one that asks for no credentials, or one the operator
- * configured headers for. An adapter sets `url` for exactly those.
+ * can connect to: one that serves its views without credentials, or one the
+ * operator configured headers for. An adapter sets `url` for each it may try.
  */
 
 /** One MCP server the runtime's native config registers. */
