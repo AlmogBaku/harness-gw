@@ -25,36 +25,30 @@ const OpenCodeMcpEntrySchema = z.object({
   type: z.string().optional(),
   url: z.string().optional(),
   enabled: z.boolean().optional(),
-  headers: z.record(z.string(), z.unknown()).optional(),
-  oauth: z.unknown().optional(),
 })
 
 /**
  * The `mcp` map of `GET /config`, one server per key. A remote server that is
- * on is dialable; headers or OAuth of its own are credentials.
+ * on is dialable.
  */
 export function openCodeMcpServers(
-  config: Record<string, unknown>,
-  credentialed?: (name: string) => boolean
+  config: Record<string, unknown>
 ): McpAppServer[] {
   const mcp = z.record(z.string(), z.unknown()).safeParse(config.mcp ?? {})
   if (!mcp.success) return []
   const servers = Object.entries(mcp.data).flatMap(([name, value]) => {
     const entry = OpenCodeMcpEntrySchema.safeParse(value)
     if (!name || !entry.success) return []
-    const { type, url, enabled, headers, oauth } = entry.data
+    const { type, url, enabled } = entry.data
     return [
       {
         name,
         dialable: type === "remote" && enabled !== false,
         url,
-        credentials:
-          (headers !== undefined && Object.keys(headers).length > 0) ||
-          (oauth !== undefined && oauth !== false),
       },
     ]
   })
-  return mcpServersFromNative(servers, credentialed)
+  return mcpServersFromNative(servers)
 }
 
 /**
@@ -100,7 +94,7 @@ export function createOpenCodeMcpCatalog(
   logger: Logger
 ) {
   const servers = createMcpServerCache<McpAppServer>(async () =>
-    openCodeMcpServers(await config(), client.credentialed)
+    openCodeMcpServers(await config())
   )
   const names = createMcpToolNames(
     OPENCODE_MCP_TOOL_NAMES,

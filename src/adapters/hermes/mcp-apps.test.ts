@@ -209,7 +209,7 @@ const OLDER: Record<string, RpcHandler> = Object.fromEntries(
  * Hermes' MCP Apps over a fake socket answering `answers`, its Session bound
  * to this socket as `attached` says, bound by default; the gateway's own
  * client reaches the weather server over HTTP and serves a view of its own,
- * unless `oauth` has the server sign in, which the gateway cannot. The
+ * unless `off` has the profile switch it off. The
  * Session's raw rows are `pages`, newest page first, as the adapter pages
  * back through them.
  */
@@ -218,12 +218,12 @@ function hermesApps(
   {
     attach = async () => undefined,
     attached = () => true,
-    oauth = false,
+    off = false,
     pages = [ROWS],
   }: {
     attach?: () => Promise<void>
     attached?: () => boolean
-    oauth?: boolean
+    off?: boolean
     pages?: readonly (readonly unknown[])[]
   } = {}
 ) {
@@ -246,8 +246,8 @@ function hermesApps(
           name: "weather",
           transport: "http",
           url: "https://weather.example.com/mcp",
-          auth: oauth ? "oauth" : null,
-          enabled: true,
+          auth: "header",
+          enabled: !off,
         },
         {
           name: "aos-ui",
@@ -329,7 +329,7 @@ describe("the Hermes MCP App host", () => {
   })
 
   it("flags a completed call's view from Hermes, on a server the gateway cannot reach", async () => {
-    const { mcpApps, asked } = hermesApps(HOSTING, { oauth: true })
+    const { mcpApps, asked } = hermesApps(HOSTING, { off: true })
 
     await expect(mcpApps.describe(scope, completed)).resolves.toBe(true)
     expect(asked("mcp.app.view")).toEqual([

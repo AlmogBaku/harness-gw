@@ -68,8 +68,6 @@ export type McpServerOverrides = ReadonlyMap<string, McpServerOverride>
 
 /** The gateway's own MCP client, one pooled connection per server and URL. */
 export type McpAppClient = {
-  /** Whether the operator configured headers for this server name. */
-  credentialed(server: string): boolean
   /** `tools/list`, cached per server. */
   tools(server: McpAppEndpoint): Promise<readonly Tool[]>
   /** `tools/list` after a lookup miss, refetched at most once per window. */
@@ -399,7 +397,6 @@ export function createMcpAppClient(
   }
 
   return {
-    credentialed: (server) => overrides.get(server)?.headers !== undefined,
     tools: (server) => toolCache.get(keyOf(server)),
     refreshTools: (server) => toolCache.refresh(keyOf(server)),
     readResource,

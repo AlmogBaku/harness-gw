@@ -264,9 +264,10 @@ gateway lists the profile's servers through
 `GET /api/mcp/servers?profile=PROFILE` and connects to their URLs with its own
 MCP client:
 
-- It reaches only enabled Streamable HTTP servers. A stdio server, or one that
-  needs credentials the gateway does not hold, shows the tool call's textual
-  details instead.
+- It reaches only enabled Streamable HTTP servers, and never sends them the
+  credentials Hermes holds. A stdio server, or one that refuses the gateway
+  without credentials, shows the tool call's textual details instead. A server
+  can keep its key for the agent and still serve its views to the gateway.
 - For a server that needs headers, give the gateway its own copy under
   `mcpApps.fallback.servers.NAME.headers` in the gateway configuration
   (`src/config.ts`). Its URL must then be `https:` or loopback.
