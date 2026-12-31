@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.5.0](https://github.com/AlmogBaku/harness-gw/compare/v1.4.1...v1.5.0) (2026-12-30)
+
+
+### Features
+
+* **push:** alert Apple devices about a Mac question ([71ace6e](https://github.com/AlmogBaku/harness-gw/commit/71ace6eee302b560fdcf288bd69ac010e62bb45d))
+* **push:** alert Apple devices about a Mac question ([7108ec6](https://github.com/AlmogBaku/harness-gw/commit/7108ec65561f05fd5ae1ec3623328266e386c18f))
+
 ## [1.4.1](https://github.com/AlmogBaku/harness-gw/compare/v1.4.0...v1.4.1) (2026-12-30)
 
 
