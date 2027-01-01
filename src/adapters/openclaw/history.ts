@@ -35,6 +35,7 @@ import {
   parseOpenClawSessions,
   type OpenClawSession,
 } from "./native-schemas"
+import { storedReplies } from "./reply-names"
 import {
   OpenClawWorkspaceOwnershipError,
   type OpenClawWorkspaceClient,
@@ -251,20 +252,40 @@ function projectMessages(
   resolve: McpToolNameResolver,
   /** Whether a media block of this role's message becomes an Artifact. */
   media: (role: "user" | "assistant") => boolean,
-  activity: readonly PlacedRow[] = []
+  activity: readonly PlacedRow[] = [],
+  /** Each row's id as a reply of its run, where it is one. */
+  replies: readonly (string | undefined)[] = storedReplies(rows).ids
 ): HistoryRow[] {
   const outcomes = toolOutcomes(rows)
   const messages: PlacedRow[] = [...activity]
+  const named = new Map<string, SessionMessage>()
   for (const [index, raw] of rows.entries()) {
     if (!record(raw)) continue
     if (raw.role !== "user" && raw.role !== "assistant") continue
-    const id = nativeMessageId(raw)
+    const id = replies[index] ?? nativeMessageId(raw)
     if (!id) continue
+    const content = messageParts(
+      raw.content,
+      outcomes,
+      resolve,
+      media(raw.role)
+    )
+    // A row of calls alone belongs to the reply before it, as it does live.
+    const reply = named.get(id)
+    if (reply) {
+      reply.content.push(...content)
+      continue
+    }
     const message: SessionMessage = {
       id,
       role: raw.role,
-      content: messageParts(raw.content, outcomes, resolve, media(raw.role)),
+      content,
       createdAt: timestamp(raw, index),
+    }
+    if (replies[index]) {
+      // One with nothing to show is no message live either.
+      if (content.length === 0) continue
+      named.set(id, message)
     }
     messages.push({ message, sequence: nativeSequence(raw, index), index })
   }
@@ -572,6 +593,29 @@ export function createOpenClawHistory(input: {
     }
     return placed
   }
+  /**
+   * The rows from the turn start before `offset` up to it: a turn longer than
+   * a page has its replies counted from there.
+   */
+  const turnBefore = async (
+    agentId: string,
+    sessionKey: string,
+    offset: number
+  ) => {
+    const before: unknown[] = []
+    while (before.length < HISTORY_SCAN_MAX_ROWS) {
+      const { messages } = await authoritativeHistory(
+        agentId,
+        sessionKey,
+        HISTORY_MAX_PAGE,
+        offset + before.length
+      )
+      const start = openClawTurnStart(messages)
+      before.unshift(...messages.slice(Math.max(start, 0)))
+      if (start >= 0 || messages.length < HISTORY_MAX_PAGE) break
+    }
+    return before
+  }
   /** The first match `find` reports, reading this Session's history a page at a time. */
   const scanHistory = async <T>(
     agentId: string,
@@ -617,6 +661,10 @@ export function createOpenClawHistory(input: {
       const turnStart = reachedStart ? 0 : openClawTurnStart(native.messages)
       const rows =
         turnStart > 0 ? native.messages.slice(turnStart) : native.messages
+      const before =
+        turnStart < 0
+          ? await turnBefore(agentId, sessionKey, offset + rawCount)
+          : []
       const unresolved = unresolvedToolNames(rows)
       if (unresolved.length > 0)
         await input.mcpToolNames?.load(agentId, sessionKey, unresolved)
@@ -627,7 +675,8 @@ export function createOpenClawHistory(input: {
         // `mediaArtifacts` governs only assistant media: a user's own upload
         // stays an Artifact even when it is off.
         (role) => role === "user" || media,
-        await childRows(agentId, sessionKey, rows, 1)
+        await childRows(agentId, sessionKey, rows, 1),
+        storedReplies([...before, ...rows]).ids.slice(before.length)
       )
       return {
         sessionId: sessionKey,

@@ -707,7 +707,7 @@ describe("OpenClaw run engine", () => {
 
     expect(answeredEvents).toContainEqual({
       kind: TurnEventKind.MessageChunk,
-      messageId: "question-continuation:assistant",
+      messageId: "native-original:assistant",
       text: " after",
     })
     expect(answeredEvents.at(-1)).toEqual({ kind: TurnEventKind.TurnEnded })
@@ -1254,7 +1254,7 @@ describe("OpenClaw run engine", () => {
     expect(serialized).not.toContain("old-tool")
     expect(events).toContainEqual({
       kind: TurnEventKind.MessageChunk,
-      messageId: "turn-replies:assistant",
+      messageId: "native-original:assistant:after:msg-steer",
       text: " after answer",
     })
     expect(events).toContainEqual(
@@ -1452,7 +1452,7 @@ describe("OpenClaw run engine", () => {
       },
       {
         kind: TurnEventKind.MessageChunk,
-        messageId: "run-a:assistant",
+        messageId: "run-a:assistant:2",
         text: " tail",
       },
       {
@@ -2152,12 +2152,12 @@ describe("OpenClaw run engine runtime-started turns", () => {
       { kind: TurnEventKind.TurnStarted },
       {
         kind: TurnEventKind.MessageChunk,
-        messageId: "aos-recovered-a:assistant",
+        messageId: "foreign-run:assistant",
         text: "Working",
       },
       {
         kind: TurnEventKind.MessageChunk,
-        messageId: "aos-recovered-a:assistant",
+        messageId: "foreign-run:assistant",
         text: ", done",
       },
       { kind: TurnEventKind.TurnEnded },

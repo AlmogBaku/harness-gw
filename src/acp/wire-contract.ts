@@ -1920,7 +1920,8 @@ export function runWireContract(
             "session_info_update",
           ])
         },
-        { historyReach: { pageSize: 1, maxOffset: 1_000 } }
+        // A page of one row can be a stored row no view shows.
+        { historyReach: { pageSize: 2, maxOffset: 1_000 } }
       )
 
       row(

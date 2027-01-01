@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it, onTestFinished, vi } from "vitest"
 
 import { captureLogs } from "../../../test/support/log-capture"
 import { runWireContract } from "../../acp/wire-contract"
+import { TurnEventKind, type TurnEvent } from "../../core/events"
 import { openClawInviteSessionKey } from "../../core/invite-key"
 import { coordinatedRuntime } from "../create-coordinator"
 import { composeOpenClawRuntime } from "./factory"
@@ -18,14 +19,11 @@ vi.mock("@openclaw/gateway-client", async (importOriginal) =>
 )
 
 /**
- * OpenClaw's push names no assistant message: an agent event carries its run
- * and sequence alone (`AgentEventSchema`, and each `ChatEventSchema` state, in
- * `@openclaw/gateway-protocol` 2026.10.2), and only a stored transcript row has
- * an id (`readSessionMessageIdentity` in `@openclaw/gateway-client`). The
- * adapter names its live messages itself, so a reload cannot give them back.
+ * OpenClaw's history leaves out thoughts and the native tools' calls, which
+ * stream live. The replies themselves keep their ids: see "OpenClaw replies".
  */
-const LIVE_IDS_ADAPTER_MADE =
-  "OpenClaw's push names no assistant message, so live ids are the adapter's and history's are the transcript's"
+const HISTORY_WITHOUT_THOUGHTS =
+  "OpenClaw's history shows no thought and no native tool call"
 
 runWireContract(
   "OpenClaw",
@@ -74,10 +72,10 @@ runWireContract(
       // The adapter maps no OpenClaw tool call to a terminal.
       terminalListedUntilExit: "the adapter shows no OpenClaw terminal",
       backgroundTerminalMasked: "the adapter shows no OpenClaw terminal",
-      sameIdsLiveAndAfterReload: LIVE_IDS_ADAPTER_MADE,
-      historyAndLiveJoinedById: LIVE_IDS_ADAPTER_MADE,
-      oneTurnThroughQuestion: LIVE_IDS_ADAPTER_MADE,
-      catchUpWithStandardUpdates: LIVE_IDS_ADAPTER_MADE,
+      sameIdsLiveAndAfterReload: HISTORY_WITHOUT_THOUGHTS,
+      historyAndLiveJoinedById: HISTORY_WITHOUT_THOUGHTS,
+      oneTurnThroughQuestion: HISTORY_WITHOUT_THOUGHTS,
+      catchUpWithStandardUpdates: HISTORY_WITHOUT_THOUGHTS,
       // Every approval carries a reviewer-safe presentation, so the adapter
       // holds none back, and `sessions.messages.subscribe` replays each
       // pending one (`SessionApprovalReplaySchema`), so a restarted gateway
@@ -132,5 +130,104 @@ describe("OpenClaw invitation", () => {
     } finally {
       await close()
     }
+  })
+})
+
+/** A reply is its run and its place in it, so a reload never renames one. */
+describe("OpenClaw replies", () => {
+  /** A turn of the fake's, its replies by the ids they streamed under. */
+  async function playedTurn() {
+    const openclaw = fakeOpenClaw()
+    const { scope } = openclaw
+    const { runtime, close } = composeOpenClawRuntime({
+      ...fakeOpenClawClient(openclaw),
+      baseUrl: "ws://127.0.0.1:18789",
+      logger: captureLogs().logger,
+    })
+    onTestFinished(close)
+    // The first read brings the link up.
+    await runtime.listAgents()
+    const live = new Map<string, string>()
+    const follow = async ({ events }: { events: AsyncIterable<TurnEvent> }) => {
+      for await (const event of events)
+        if (event.kind === TurnEventKind.MessageChunk)
+          live.set(
+            event.messageId,
+            (live.get(event.messageId) ?? "") + event.text
+          )
+    }
+    const handle = await runtime.turns.start(scope, {
+      turnId: "run-1",
+      messageId: "user-1",
+      prompt: "List the files",
+    })
+    const ended = follow(handle)
+    const recover = async () =>
+      follow(
+        await runtime.turns.recover(scope, {
+          turnId: "run-1",
+          sessionId: scope.sessionId,
+          position: handle.recoveryPosition() ?? "",
+        })
+      )
+    const stored = async (limit: number) => {
+      const { messages } = await runtime.history(
+        scope.agentId,
+        scope.providerSessionId,
+        limit,
+        0
+      )
+      return messages.flatMap((message) =>
+        message.role === "assistant"
+          ? [
+              [
+                message.id,
+                message.content
+                  .map((part) => (part.type === "text" ? part.text : ""))
+                  .join(""),
+              ],
+            ]
+          : []
+      )
+    }
+    return { openclaw, live, ended, recover, stored }
+  }
+
+  it("keep the ids they streamed under once stored, past a prompt the run took in and on a page that misses the turn's start", async () => {
+    const { openclaw, live, ended, stored } = await playedTurn()
+    const { turn, queue } = openclaw
+    await turn.firstResponse()
+    await turn.firstResponse()
+    queue.add("steer-1", "And their sizes")
+    queue.steer("steer-1")
+    await turn.firstResponse()
+    await turn.secondResponse()
+    await ended
+
+    expect([...live.values()]).toEqual([
+      "Reading the file.",
+      "Reading the file.",
+      "Reading the file.",
+      "The file lists three names.",
+    ])
+    expect(await stored(200)).toEqual([...live])
+    expect(await stored(1)).toEqual([...live].slice(-1))
+    expect(await stored(7)).toEqual([...live].slice(-2))
+  })
+
+  it("name the last one as stored when the link missed the ones before it", async () => {
+    const { openclaw, live, ended, recover, stored } = await playedTurn()
+    const { turn } = openclaw
+    await turn.firstResponse()
+    await openclaw.dropLink()
+    await turn.firstResponse()
+    await turn.secondResponse()
+    await openclaw.restoreLink()
+    await ended
+    await recover()
+
+    const replies = await stored(200)
+    expect(replies).toHaveLength(3)
+    expect([...live]).toEqual([replies[0], replies[2]])
   })
 })

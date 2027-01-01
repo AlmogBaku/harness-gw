@@ -275,6 +275,8 @@ export function fakeOpenClaw() {
   const historyKeys: unknown[] = []
   let catalogSubscriptions = 0
   let seq = 0
+  /** The release's id of each reply it streams, which it never stores. */
+  let nextItem = 1
   let nextRow = 1
   let nextSession = 1
   let nextTranscript = 1
@@ -1269,7 +1271,10 @@ export function fakeOpenClaw() {
         const target = playing()
         const call = { toolCallId: "call-read", name: "read_file" }
         agentEvent(target, "thinking", { delta: "I should read the file." })
-        agentEvent(target, "assistant", { delta: "Reading the file." })
+        agentEvent(target, "assistant", {
+          delta: "Reading the file.",
+          itemId: `item-${nextItem++}`,
+        })
         agentEvent(target, "tool", {
           ...call,
           phase: "start",
@@ -1281,10 +1286,43 @@ export function fakeOpenClaw() {
           result: "alpha\nbeta\ngamma",
           isError: false,
         })
+        // Every assistant and result row names its run
+        // (`attachSessionTranscriptRunId`).
+        const runId = target.run?.id
+        store(
+          target,
+          {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "I should read the file." },
+              { type: "text", text: "Reading the file." },
+              {
+                type: "toolCall",
+                id: call.toolCallId,
+                name: call.name,
+                arguments: { path: "/tmp/demo.txt" },
+              },
+            ],
+          },
+          { runId }
+        )
+        store(
+          target,
+          {
+            role: "toolResult",
+            toolCallId: call.toolCallId,
+            toolName: call.name,
+            content: [{ type: "text", text: "alpha\nbeta\ngamma" }],
+          },
+          { runId }
+        )
       },
       async secondResponse(text = "The file lists three names.") {
         const target = playing()
-        agentEvent(target, "assistant", { delta: text })
+        agentEvent(target, "assistant", {
+          delta: text,
+          itemId: `item-${nextItem++}`,
+        })
         complete(target, text)
       },
       spawnChild,
