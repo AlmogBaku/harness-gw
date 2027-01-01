@@ -71,7 +71,9 @@ runtime reports itself unavailable.
   events and the `prompts` a resume answer lists: it validates them, presents
   normalized pending requests, and answers with `clarify.respond` or
   `approval.respond` on the prompt's execution generation. `clarify.settled` and
-  `approval.settled` expire pending requests. The prompts Hermes still sends
+  `approval.settled` expire pending requests. A `connection.request` card is
+  asked as an approval when a yes or no is all it needs, else declined at once.
+  The prompts Hermes still sends
   as server-to-client requests (`sudo`, `secret`, `vault.*`) are held, never
   answered.
 - `guest-setup.ts` runs a guest invitation's setup turn (the instruction sent

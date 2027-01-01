@@ -42,7 +42,12 @@ const APPROVAL_CHOICES = ["once", "deny", "session", "always"]
  * handing every resume answer to `reconcile`.
  */
 function harness(
-  options: { running?: boolean; log?: HermesLog; answerRetryMs?: number } = {}
+  options: {
+    running?: boolean
+    log?: HermesLog
+    answerRetryMs?: number
+    answerCard?: () => Promise<unknown>
+  } = {}
 ) {
   const open = new Map<string, Array<Record<string, unknown>>>()
   let seq = 0
@@ -88,6 +93,7 @@ function harness(
   const router = rpcRouter({
     "clarify.respond": respond,
     "approval.respond": respond,
+    ...(options.answerCard ? { "connection.respond": options.answerCard } : {}),
   })
   const bound = new Map([
     [STORED, scope],
@@ -206,6 +212,190 @@ function harness(
     heal: (fields: Record<string, unknown> = {}) => resumed(scope, fields),
   }
 }
+
+/** A `manage_connections` card as Hermes opens it (`request_payload`). */
+function connectionCard(
+  target: Record<string, unknown> = {},
+  targets: unknown[] = [
+    {
+      name: "my-mac",
+      kind: "mcp",
+      action: "enable",
+      state: "pending",
+      resolved: false,
+      launch: { kind: "remote", target: "http://my-mac:4180/mcp" },
+      ...target,
+    },
+  ]
+) {
+  return {
+    op_id: "op-1",
+    seq: 0,
+    deadline_at: 1_800_000_600,
+    timeout_seconds: 600,
+    targets,
+  }
+}
+
+describe("HermesInteractions connection cards", () => {
+  function cardHarness() {
+    const answer = vi.fn(async (): Promise<unknown> => ({
+      status: "ok",
+      settled: true,
+    }))
+    const held = harness({ running: true, answerCard: answer })
+    const notified = vi.fn()
+    held.interactions.subscribePendingRequests(scope, notified)
+    const publish = (type: string, payload: Record<string, unknown>) =>
+      held.router.publish({
+        type,
+        session_id: STORED,
+        seq: 1,
+        replay_epoch: EPOCH,
+        payload,
+      })
+    return {
+      ...held,
+      answer,
+      notified,
+      publish,
+      answers: () =>
+        held.router.calls("connection.respond").map(({ params }) => params),
+    }
+  }
+
+  const named = {
+    owner: { type: "session", session_id: STORED },
+    op_id: "op-1",
+    profile: scope.agentId,
+  }
+
+  it.each([
+    { reply: "once", status: "approved" },
+    { reply: "deny", status: "skipped" },
+  ])(
+    "asks to turn on an MCP server as an approval, and answers $reply as $status",
+    async ({ reply, status }) => {
+      const { interactions, publish, notified, answers } = cardHarness()
+
+      publish("connection.request", connectionCard())
+
+      const request = {
+        requestId: "op-1",
+        kind: PendingRequestKind.Permission,
+        message: "Connects to: http://my-mac:4180/mcp",
+        responseSchema: {
+          type: "string",
+          enum: ["once", "deny"],
+          title: "Turn on MCP server: my-mac",
+        },
+      }
+      expect(notified).toHaveBeenCalledExactlyOnceWith(request)
+      expect(answers()).toEqual([])
+      await expect(
+        interactions.respond(scope, {
+          requestId: "op-1",
+          status: "resolved",
+          payload: reply,
+        })
+      ).resolves.toEqual({ status: "resolved" })
+      expect(answers()).toEqual([
+        {
+          ...named,
+          result: {
+            targets: [{ name: "my-mac", status }],
+            settled_by: "continue",
+          },
+        },
+      ])
+    }
+  )
+
+  it("shows all a local MCP server would run before it is added", () => {
+    const { interactions, publish } = cardHarness()
+
+    publish(
+      "connection.request",
+      connectionCard({
+        action: "install",
+        launch: {
+          kind: "stdio",
+          target: "npx evil --now",
+          cwd: "/srv",
+          env: ["TOKEN"],
+          previous_target: "npx good",
+        },
+      })
+    )
+
+    expect(interactions.pending(scope)).toMatchObject([
+      {
+        message:
+          "Runs: npx evil --now\nInstead of: npx good\nIn: /srv\nWith the variables: TOKEN",
+        responseSchema: { title: "Add MCP server: my-mac" },
+      },
+    ])
+  })
+
+  it.each([
+    { card: "a sign-in", value: connectionCard({ action: "authorize" }) },
+    {
+      card: "an API key",
+      value: connectionCard({
+        action: "install",
+        required_env: [{ name: "KEY", required: true, secret: true }],
+      }),
+    },
+    { card: "an app", value: connectionCard({ kind: "connector" }) },
+    { card: "an app to choose", value: connectionCard({}, []) },
+    {
+      card: "a launch it cannot show",
+      value: connectionCard({ launch: { kind: "stdio", target: 7 } }),
+    },
+  ])("declines $card at once and asks no one", ({ value }) => {
+    const { interactions, publish, notified, answers } = cardHarness()
+
+    publish("connection.request", value)
+
+    expect(answers()).toEqual([
+      { ...named, result: { targets: [], settled_by: "continue" } },
+    ])
+    expect(interactions.pending(scope)).toEqual([])
+    expect(notified).not.toHaveBeenCalled()
+  })
+
+  it("asks again after a reload until the card settles, and never while Hermes carries the answer out", () => {
+    const { interactions, publish, heal, answers } = cardHarness()
+    const ids = () =>
+      interactions.pending(scope).map(({ requestId }) => requestId)
+
+    heal({ pending_connection: connectionCard({ state: "initiated" }) })
+    expect(ids()).toEqual([])
+    heal({ pending_connection: connectionCard() })
+    heal({ pending_connection: connectionCard() })
+    expect(ids()).toEqual(["op-1"])
+    publish("connection.update", { ...connectionCard(), settled: false })
+    expect(ids()).toEqual(["op-1"])
+    publish("connection.update", { ...connectionCard(), settled: true })
+    expect(ids()).toEqual([])
+    expect(answers()).toEqual([])
+  })
+
+  it("expires a card Hermes settled before the answer reached it", async () => {
+    const { interactions, publish, answer } = cardHarness()
+    publish("connection.request", connectionCard())
+    answer.mockRejectedValueOnce(gatewayRefusal("UNKNOWN_OPERATION"))
+
+    await expect(
+      interactions.respond(scope, {
+        requestId: "op-1",
+        status: "resolved",
+        payload: "once",
+      })
+    ).resolves.toEqual({ status: "expired" })
+    expect(interactions.pending(scope)).toEqual([])
+  })
+})
 
 describe("HermesInteractions prompts", () => {
   it("presents a clarify.request event as the question interrupt and answers it once with clarify.respond on the prompt's own generation", async () => {

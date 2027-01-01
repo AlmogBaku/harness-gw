@@ -90,6 +90,7 @@ export type FakeSetupTurn =
   | "hangs"
   | "asks"
   | "approves"
+  | "connects"
 /** The gateway's refusal of a call's params, naming the fields it refused. */
 function invalidParams(fields: readonly string[]) {
   return {
@@ -568,7 +569,8 @@ export function fakeHermes({
     last_sequence: latestSeq(),
     replay_epoch: epoch,
     pending: pendingAdmissions(),
-    prompts: waiting ? [waiting.prompt] : [],
+    prompts: waiting && !waiting.prompt.op_id ? [waiting.prompt] : [],
+    pending_connection: waiting?.prompt.op_id ? waiting.prompt : null,
     ...(inflight ? { inflight } : {}),
     open_requests: openRequests(),
     // The surface that owns the Session, and its stored title, ride its info
@@ -642,10 +644,12 @@ export function fakeHermes({
     const { prompt, settle } = waiting
     waiting = undefined
     emit(
-      turn.frame(`${String(prompt.kind)}.settled`, {
-        prompt_id: prompt.prompt_id,
-        execution_generation: prompt.execution_generation,
-      })
+      prompt.op_id
+        ? turn.frame("connection.update", { ...prompt, settled: true })
+        : turn.frame(`${String(prompt.kind)}.settled`, {
+            prompt_id: prompt.prompt_id,
+            execution_generation: prompt.execution_generation,
+          })
     )
     settle()
   }
@@ -692,6 +696,48 @@ export function fakeHermes({
     if (waiting.prompt.kind !== kind) return invalidParams([])
     settlePrompt()
     return { result: { status: "resolved", prompt_id: params.prompt_id } }
+  }
+
+  /** The `manage_connections` card the turn waits on (`request_payload`). */
+  function connectionCard() {
+    return {
+      op_id: `op-${nextPrompt++}`,
+      seq: 0,
+      deadline_at: 1_800_000_600,
+      timeout_seconds: 600,
+      targets: [
+        {
+          name: "my-mac",
+          kind: "mcp",
+          action: "enable",
+          state: "pending",
+          resolved: false,
+          launch: { kind: "remote", target: "http://my-mac:4180/mcp" },
+        },
+      ],
+    }
+  }
+
+  /** `connection.respond` (`gateway/session_connections.py`), a closed contract. */
+  function respondConnection(params: Record<string, unknown>): Reply {
+    responses.push({ method: "connection.respond", params })
+    const unknown = Object.keys(params).filter(
+      (key) => !["owner", "op_id", "profile", "result"].includes(key)
+    )
+    const owner = params.owner as Record<string, unknown> | undefined
+    if (unknown.length > 0 || owner?.type !== "session")
+      return invalidParams(unknown)
+    if (owner.session_id !== STORED_ID) return refusal("permission_denied")
+    if (!waiting?.prompt.op_id || waiting.prompt.op_id !== params.op_id)
+      return {
+        error: {
+          code: 4004,
+          message: "No open operation with that op_id.",
+          data: { reason: "UNKNOWN_OPERATION" },
+        },
+      }
+    settlePrompt()
+    return { result: { status: "ok", settled: true } }
   }
 
   /**
@@ -1138,6 +1184,11 @@ export function fakeHermes({
     }
     if (mode === "cut-short") return endWithoutReply("cancelled", "interrupted")
     if (mode === "hangs") return hang()
+    if (mode === "connects") {
+      const card = connectionCard()
+      waiting = { prompt: card, settle: reply }
+      return emit(turn.frame("connection.request", card))
+    }
     const prompt =
       mode === "asks"
         ? {
@@ -1419,6 +1470,8 @@ export function fakeHermes({
         return respond("clarify", params)
       case "approval.respond":
         return respond("approval", params)
+      case "connection.respond":
+        return respondConnection(params)
       // `_session_processes`: the registry's rows the live Session's key owns,
       // running and recently ended (`tui_gateway/server.py:1884`).
       case "process.list":
@@ -2571,7 +2624,15 @@ export function fakeHermes({
           waiting = { prompt, settle }
           emit(turn.frame("clarify.request", prompt))
         }),
-      /** The clarify wait timed out: the tool returns and the turn runs on. */
+      /** A `manage_connections` call opens its card and waits on it. */
+      askConnection: () =>
+        new Promise<void>((settle) => {
+          startStreaming()
+          const card = connectionCard()
+          waiting = { prompt: card, settle }
+          emit(turn.frame("connection.request", card))
+        }),
+      /** The wait timed out: the tool returns and the turn runs on. */
       async withdraw() {
         settlePrompt()
       },

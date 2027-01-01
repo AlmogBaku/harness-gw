@@ -1041,7 +1041,8 @@ export class HermesServerAdapter implements ServerRuntime {
         // Only the gateway knows its socket; a transport that cannot say is
         // taken at its word when a write does not throw.
         connected: () => transport.connected?.() ?? true,
-        request: (method, params) => transport.request(method, params),
+        request: (method, params, options) =>
+          transport.request(method, params, options),
       },
       {
         ensure: ensureResumed,
@@ -1437,7 +1438,11 @@ export class HermesServerAdapter implements ServerRuntime {
               scope,
               await this.transport.request(method, {
                 ...params,
-                ...sessionParams(scope),
+                // A connection card names its Session as its owner, and Hermes
+                // refuses any other key.
+                ...(method === "connection.respond"
+                  ? { profile: scope.agentId }
+                  : sessionParams(scope)),
               })
             ),
           hold: (lost) =>
