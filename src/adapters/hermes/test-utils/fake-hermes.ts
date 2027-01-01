@@ -467,10 +467,15 @@ export function fakeHermes({
   const responses: { method: string; params: Record<string, unknown> }[] = []
   /**
    * `display.tool_progress` is not "off": Hermes streams an ordinary tool
-   * call only then (`tui_gateway/tool_progress.py:253` and `:319`), and its
-   * thoughts either way (`tui_gateway/agent_callbacks.py:139`).
+   * call only then (`tui_gateway/tool_progress.py:253` and `:319`).
    */
   let toolProgress = true
+  /**
+   * A viewer asked for the live Session's thoughts: an `acp` Session streams
+   * none before, though it stores them (`gateway/local_viewer_events.py`
+   * `show_reasoning`).
+   */
+  let showsThoughts = false
   let running = false
   let streaming = false
   let calls = 0
@@ -1295,6 +1300,20 @@ export function fakeHermes({
         return params.key === "project" && params.profile === PROFILE
           ? { result: { cwd: PROJECT_FOLDER, branch: null } }
           : { error: NATIVE_FAILURE }
+      // `gateway/session_busy_controls.py` `show_reasoning_config`: the live
+      // Session's own, never a settings write.
+      case "config.set":
+        if (params.key !== "show_reasoning" || !params.session_id)
+          return invalidParams(["key"])
+        if (params.session_id === STORED_ID)
+          showsThoughts = params.value === "1"
+        return {
+          result: {
+            key: "show_reasoning",
+            value: String(params.value),
+            scope: "session",
+          },
+        }
       case "session.resume": {
         const other = others.get(String(params.session_id))
         // A fork is resumed as any Session Hermes' gateway holds, under its
@@ -2225,7 +2244,7 @@ export function fakeHermes({
       const args = { path: "/tmp/demo.txt" }
       const result = "alpha\nbeta\ngamma"
       startStreaming()
-      emit(turn.frame("reasoning.delta", { text: thought }))
+      if (showsThoughts) emit(turn.frame("reasoning.delta", { text: thought }))
       emit(turn.delta(text))
       // The model's text beside its tool call is sealed as interim commentary.
       emit(turn.interim(text, true))
@@ -2297,9 +2316,7 @@ export function fakeHermes({
 
     /**
      * `config.set` of `verbose` to "off", which sets the Session's tool
-     * progress (`tui_gateway/methods_config_set.py:214`). Hermes' "show
-     * reasoning" is no such setting: it only records a display choice
-     * (`:308`) that nothing streaming reads.
+     * progress (`tui_gateway/methods_config_set.py:214`).
      */
     async quiet() {
       toolProgress = false
@@ -2643,6 +2660,7 @@ export function fakeHermes({
       lostTurn = { admission_id: admission, execution_generation: generation }
       // The process that comes back streams in an epoch of its own.
       epoch = `${FIRST_EPOCH}-restarted`
+      showsThoughts = false
       running = false
       streaming = false
       execution = undefined

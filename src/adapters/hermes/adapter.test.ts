@@ -5005,7 +5005,9 @@ describe("Hermes server adapter", () => {
         const history = await adapter.history("researcher", "stored", 200, 0)
 
         expect(history.messages.map(({ role }) => role)).toEqual(roles)
-        expect(request).toHaveBeenCalledTimes(resumes)
+        expect(
+          request.mock.calls.filter(([method]) => method === "session.resume")
+        ).toHaveLength(resumes)
       }
     )
 

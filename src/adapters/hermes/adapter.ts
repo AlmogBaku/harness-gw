@@ -2330,10 +2330,39 @@ export class HermesServerAdapter implements ServerRuntime {
     // What a setup turn asks is the setup's to decline, never a prompt here.
     if (!this.#concealed.running(payload.session_id))
       this.interactions.reconcile(scope, payload)
+    this.#showThoughts(scope)
     return {
       liveSessionId: payload.session_id,
       numbers: sessionNumbers(payload),
     }
+  }
+
+  /**
+   * Asks Hermes to stream the Session's thoughts, as its own ACP client does
+   * on every attach (`_request_live_reasoning`, `acp_adapter/gateway_server.py`):
+   * it streams none of an `acp` Session's until a viewer asks, and forgets it
+   * was asked when it restarts. History always holds them, and a thought can
+   * open a response, so a turn streamed without them would number its replies
+   * otherwise than a reload does. The flag is the live Session's, no setting,
+   * and nothing waits on it: a refusal is only logged.
+   */
+  #showThoughts(scope: HermesAttachmentScope) {
+    this.transport
+      .request("config.set", {
+        key: "show_reasoning",
+        value: "1",
+        ...sessionParams(scope),
+      })
+      .catch((error: unknown) =>
+        this.#log?.warn(
+          {
+            profile: scope.agentId,
+            sessionId: scope.providerSessionId,
+            reason: publicReason(error),
+          },
+          "hermes.session.thoughts_hidden"
+        )
+      )
   }
 
   /**
