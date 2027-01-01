@@ -81,6 +81,7 @@ import {
   storedPrompt,
   type InsertedPrompt,
 } from "./prompt-queue"
+import { OpenClawReplyNames, storedReplies } from "./reply-names"
 import { OpenClawTurnPublicError, sendUncertain } from "./run-errors"
 import {
   OpenClawSessionSubscriptions,
@@ -325,8 +326,9 @@ type ActiveRun = {
   text: string
   textBaseline?: string
   projectedText: string
-  textGeneration: number
-  textStarted: boolean
+  names: OpenClawReplyNames
+  /** The reply OpenClaw last streamed text of, by its id for the stream alone. */
+  streamedItem?: string
   reasoning: string
   tools: Map<string, OpenTool>
   /** The last Todo list published, so an unchanged plan is not restated. */
@@ -604,6 +606,14 @@ function progressRunId(event: EventFrame) {
 }
 
 /** The prompts a run took in so far, which an earlier segment has shown. */
+/**
+ * The names of `runId`'s replies after the ones already shown: those stored,
+ * and the one in progress is the next.
+ */
+function shownNames(history: HistorySnapshot, runId: string) {
+  return storedReplies(history.messages).names(runId)
+}
+
 function steeredInto(history: HistorySnapshot, runId: string) {
   return new Set(
     history.messages.flatMap((message) => {
@@ -929,6 +939,7 @@ class ChildStream {
   readonly #sink: ChildSink
   readonly #tools = new Map<string, ChildTool>()
   #text = ""
+  #names?: OpenClawReplyNames
   #reasoning = ""
   #lastAgentSeq = -1
   #lastChatSeq = -1
@@ -991,8 +1002,9 @@ class ChildStream {
     this.#end()
   }
 
-  get #messageId() {
-    return `${this.runId ?? "child"}:assistant`
+  get #replies() {
+    this.#names ??= new OpenClawReplyNames(this.runId ?? "child")
+    return this.#names
   }
 
   #agent(
@@ -1016,7 +1028,7 @@ class ChildStream {
       this.#reasoning += delta
       this.#sink.emit({
         kind: TurnEventKind.ThoughtChunk,
-        messageId: `${this.#messageId}:thought`,
+        messageId: this.#replies.thought(),
         text: delta,
       })
       return
@@ -1081,7 +1093,7 @@ class ChildStream {
     const startedAt = isoTime(startedMs)
     const tool: ChildTool = {
       name,
-      messageId: this.#messageId,
+      messageId: this.#replies.call(),
       ended: false,
       ...(startedMs === undefined ? {} : { startedAt: startedMs }),
     }
@@ -1175,7 +1187,7 @@ class ChildStream {
     this.#text += delta
     this.#sink.emit({
       kind: TurnEventKind.MessageChunk,
-      messageId: this.#messageId,
+      messageId: this.#replies.text(),
       text: delta,
     })
   }
@@ -1458,8 +1470,9 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
           ? { planFingerprint: JSON.stringify(repliesSnapshot.todos) }
           : {}),
         projectedText: "",
-        textGeneration: 0,
-        textStarted: false,
+        names: replies
+          ? shownNames(baseline, repliesBinding!.runId)
+          : new OpenClawReplyNames(input.turnId),
         reasoning: "",
         tools: new Map(),
         approvalKeys: new Map(),
@@ -2236,8 +2249,9 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
       ...(shown ? { textBaseline: shown.text } : {}),
       ...(shown?.todos ? { planFingerprint: JSON.stringify(shown.todos) } : {}),
       projectedText: "",
-      textGeneration: 0,
-      textStarted: false,
+      names: shown
+        ? shownNames(baseline, shown.runId)
+        : new OpenClawReplyNames(options.nativeRunId),
       reasoning: "",
       tools: new Map(),
       approvalKeys: new Map(),
@@ -2321,15 +2335,18 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
       (prompt.steered === active.nativeRunId ||
         (active.adopted && prompt.promptId === active.nativeRunId))
     )
-      this.#showInserted(active, prompt)
+      this.#showInserted(active, prompt, prompt.steered === active.nativeRunId)
   }
 
   #showInserted(
     active: ActiveRun,
-    { promptId, messageId, text }: InsertedPrompt
+    { promptId, messageId, text }: InsertedPrompt,
+    steered = false
   ) {
     if (active.terminal || active.inserted.has(promptId)) return
     active.inserted.add(promptId)
+    // One that opened the run has no reply of it before it.
+    if (steered) active.names.prompt(messageId)
     active.queue.push({
       kind: TurnEventKind.PromptInserted,
       promptId,
@@ -2714,7 +2731,7 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
   #flushTerminalText(active: ActiveRun, message: unknown) {
     const finalText = messageText(message)
     if (finalText === undefined) return
-    const remaining = this.#remaining(active.text, finalText)
+    const remaining = this.#unsaid(active, finalText)
     if (remaining === undefined) this.#replaceText(active, finalText)
     else this.#appendText(active, remaining)
   }
@@ -2735,10 +2752,11 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
     if (stream === "assistant") {
       const delta = boundedText(data.delta)
       const cumulative = boundedText(data.text)
-      this.#appendText(
-        active,
-        delta ?? this.#remaining(active.text, cumulative)
-      )
+      if (validId(data.itemId) && data.itemId !== active.streamedItem) {
+        if (active.streamedItem !== undefined) active.names.end()
+        active.streamedItem = data.itemId
+      }
+      this.#appendText(active, delta ?? this.#unsaid(active, cumulative))
       return
     }
     if (stream === "usage") {
@@ -2767,6 +2785,19 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
     return cumulative.slice(previous.length)
   }
 
+  /**
+   * What `cumulative` adds to the text shown. OpenClaw restates the whole run's
+   * text, or its last reply's alone.
+   */
+  #unsaid(active: ActiveRun, cumulative: string | undefined) {
+    return (
+      this.#remaining(active.text, cumulative) ??
+      (active.names.open || active.projectedText
+        ? this.#remaining(active.projectedText, cumulative)
+        : undefined)
+    )
+  }
+
   #appendReasoning(active: ActiveRun, delta: string | undefined) {
     if (!delta) return
     if (encoder.encode(active.reasoning + delta).byteLength > MAX_TEXT_BYTES) {
@@ -2781,7 +2812,7 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
     active.queue.push({
       kind: TurnEventKind.ThoughtChunk,
       // A thought is its own message, named after the response it leads to.
-      messageId: `${this.#messageId(active)}:thought`,
+      messageId: active.names.thought(),
       text: delta,
     })
   }
@@ -2801,11 +2832,11 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
   }
 
   #appendProjectedText(active: ActiveRun, delta: string) {
-    active.textStarted = true
+    if (!active.names.open) active.projectedText = ""
     active.projectedText += delta
     active.queue.push({
       kind: TurnEventKind.MessageChunk,
-      messageId: this.#messageId(active),
+      messageId: active.names.text(),
       text: delta,
     })
   }
@@ -2818,16 +2849,9 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
         : text
     active.text = text
     if (projected === active.projectedText) return
-    if (active.textStarted) active.textGeneration += 1
-    active.textStarted = false
+    active.names.end()
     active.projectedText = ""
     if (projected) this.#appendProjectedText(active, projected)
-  }
-
-  #messageId(active: ActiveRun) {
-    return active.textGeneration === 0
-      ? `${active.turnId}:assistant`
-      : `${active.turnId}:assistant:${active.textGeneration + 1}`
   }
 
   #acceptTool(active: ActiveRun, data: Record<string, unknown>, ts: unknown) {
@@ -2906,7 +2930,7 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
     const startedAt = isoTime(startedMs)
     const tool: OpenTool = {
       name,
-      messageId: this.#messageId(active),
+      messageId: active.names.call(),
       ended: false,
       ...(startedMs === undefined ? {} : { startedAt: startedMs }),
       output: "",
@@ -3509,13 +3533,13 @@ export class OpenClawTurnEngine implements ServerTurnEngine {
       return
     }
     if (history.hasActiveRun === false || history.activeRunIds !== undefined) {
-      this.#appendText(
-        active,
-        this.#remaining(
-          active.text,
-          completedHistoryText(history, active.nativeRunId)
-        )
-      )
+      const last = completedHistoryText(history, active.nativeRunId)
+      const unsaid = this.#unsaid(active, last)
+      const missed =
+        last !== undefined &&
+        active.names.catchUp(shownNames(history, active.nativeRunId))
+      if (missed) active.projectedText = ""
+      this.#appendText(active, missed ? (unsaid ?? last) : unsaid)
       this.#finish(active)
       return
     }
