@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.5.1](https://github.com/AlmogBaku/harness-gw/compare/v1.5.0...v1.5.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **hermes:** stream thoughts live so message ids match a reload ([474a91c](https://github.com/AlmogBaku/harness-gw/commit/474a91ce875a6913b482fc575cbc0c97bdc3cc03))
+* **hermes:** stream thoughts live so message ids match a reload ([14f5173](https://github.com/AlmogBaku/harness-gw/commit/14f5173c917c20bba250061b89a22e929d00564d))
+* **openclaw:** name replies the same live and in history ([097318d](https://github.com/AlmogBaku/harness-gw/commit/097318d923437f9c153cb377669284889584f203))
+* **openclaw:** name replies the same live and in history ([feaa61d](https://github.com/AlmogBaku/harness-gw/commit/feaa61d94d59ace0092361794b9497180c821bee))
+
 ## [1.5.0](https://github.com/AlmogBaku/harness-gw/compare/v1.4.1...v1.5.0) (2026-12-30)
 
 
