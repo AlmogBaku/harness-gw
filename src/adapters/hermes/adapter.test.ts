@@ -1427,6 +1427,24 @@ describe("Hermes server adapter", () => {
           policy: "session",
         },
       ],
+      [
+        "a setup turn that opens a connection card: declined at once, and the setup completes",
+        {
+          arrange: (hermes) => hermes.setupTurn("connects"),
+          first: created,
+          afterFirst: {
+            ...setUpOnce,
+            declines: ["connection.respond:continue"],
+          },
+          rows: setUpRows,
+          second: reused,
+          afterSecond: {
+            ...setUpOnce,
+            declines: ["connection.respond:continue"],
+          },
+          policy: "session",
+        },
+      ],
       ...(["fails", "cut-short"] as const).map(
         (mode): [string, never] =>
           [
@@ -1748,7 +1766,7 @@ describe("Hermes server adapter", () => {
           .responses()
           .map(
             ({ method, params }) =>
-              `${method}:${String(params.answer ?? params.choice)}`
+              `${method}:${String(params.answer ?? params.choice ?? (params.result as { settled_by?: string } | undefined)?.settled_by)}`
           ),
         rowReads: hermes.httpRequests("/api/sessions/stored-1/messages").length,
         envelopeUnread: logs

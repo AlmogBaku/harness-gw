@@ -16,6 +16,14 @@
  * prompt AOS cannot show is not answered either: the turn is told it waits on
  * it, as on a held request, until Hermes ends it. A prompt reaches the one
  * asked in the words Hermes wrote.
+ *
+ * A `manage_connections` call asks through a card of Hermes' own instead: a
+ * `connection.request` event opens it, a resume answer lists it as
+ * `pending_connection`, `connection.respond` answers it, and the settled
+ * `connection.update` ends it. A change to an MCP server that only needs a yes
+ * or no is asked as an approval. Any other card (a sign-in, an API key, an app
+ * to choose) is declined at once, since Hermes would hold the turn for its ten
+ * minutes on a card no one here can see.
  */
 import { createHash } from "node:crypto"
 
@@ -76,7 +84,8 @@ export type HermesInteractionTransport = {
   connected(): boolean
   request(
     method: string,
-    params: Readonly<Record<string, unknown>>
+    params: Readonly<Record<string, unknown>>,
+    options?: { timeoutMs?: number }
   ): Promise<unknown>
 }
 
@@ -139,6 +148,16 @@ type NativePrompt = { [Field in keyof GatewayPrompt]?: unknown }
  */
 type RespondAnswer = { answer: string } | { choice: ApprovalChoice }
 
+/** The `result` of a `connection.respond` (`ConnectionAnswer`). */
+type ConnectionAnswer = {
+  targets: Array<{ name: string; status: "approved" | "skipped" }>
+  /**
+   * Ends the card whatever its targets came to: one that failed would
+   * otherwise wait for a Try again this gateway does not offer.
+   */
+  settled_by: "continue"
+}
+
 // ---------------------------------------------------------------------------
 // Public surface
 // ---------------------------------------------------------------------------
@@ -153,6 +172,29 @@ const PROMPT_EVENTS = new Set([
   "clarify.settled",
   "approval.settled",
 ])
+
+/** The events that open a connection card and report on it. */
+const CONNECTION_EVENTS = new Set(["connection.request", "connection.update"])
+
+/** Ends a connection card with nothing connected. */
+export const DECLINED_CONNECTION: ConnectionAnswer = {
+  targets: [],
+  settled_by: "continue",
+}
+
+/** What each change to an MCP server that needs only a yes or no is called. */
+const CONNECTION_CHANGES: ReadonlyMap<unknown, string> = new Map([
+  ["install", "Add"],
+  ["enable", "Turn on"],
+  ["disable", "Turn off"],
+  ["remove", "Remove"],
+])
+
+/**
+ * Hermes answers a `connection.respond` once it has connected to the server and
+ * listed its tools, for which it waits up to 30 seconds itself.
+ */
+const CONNECTION_ANSWER_MS = 60_000
 
 /**
  * The prompts Hermes still sends as server→client requests and blocks its
@@ -236,22 +278,26 @@ type PendingInteraction = {
   /** Hermes' `prompt_id`, which is also the public request id. */
   id: string
   sequence: number
-  /** The execution the prompt was raised in, which its respond names. */
-  executionGeneration: number
   pendingRequest: PendingRequest
   listed: Listing
   delivery?: Delivery
-} & (
-  | { kind: "approval"; choices: ApprovalChoice[] }
-  | { kind: "clarify"; question: Question }
-)
+} & NativeKind
+
+/** What answering each kind of prompt takes. */
+type NativeKind =
+  | ({ kind: "approval"; choices: ApprovalChoice[] } & Raised)
+  | ({ kind: "clarify"; question: Question } & Raised)
+  | { kind: "connection"; targets: string[] }
+
+/** The execution a prompt was raised in, which its respond names. */
+type Raised = { executionGeneration: number }
 
 /**
  * An answer given and not yet taken by Hermes. From then on its prompt is
  * answered for every reader, so nothing asks it again.
  */
 type Delivery = {
-  answer: RespondAnswer
+  answer: RespondAnswer | { result: ConnectionAnswer }
   /** A digest of the reply, telling a repeat from a changed answer. */
   fingerprint: string
   /** A send is in progress, its binding check included. */
@@ -265,13 +311,7 @@ type Delivery = {
 }
 
 /** A projected prompt, before it is remembered. */
-type ProjectedInteraction = {
-  executionGeneration: number
-  pendingRequest: PendingRequest
-} & (
-  | { kind: "approval"; choices: ApprovalChoice[] }
-  | { kind: "clarify"; question: Question }
-)
+type ProjectedInteraction = { pendingRequest: PendingRequest } & NativeKind
 
 /**
  * What one send learnt: Hermes took the answer, no longer holds the prompt,
@@ -443,7 +483,7 @@ function promptInteraction(
   return invalidNative()
 }
 
-type Projection<Kind extends PendingInteraction["kind"]> = Omit<
+type Projection<Kind extends "approval" | "clarify"> = Omit<
   Extract<ProjectedInteraction, { kind: Kind }>,
   "executionGeneration"
 >
@@ -534,6 +574,71 @@ function approvalInteraction(
         enum: choices,
         ...(title !== undefined && title !== words ? { title } : {}),
       },
+    },
+  }
+}
+
+/** One line per thing a change to an MCP server runs, reaches or replaces. */
+function connectionDetails(target: Record<string, unknown>) {
+  const launch = target.launch ?? {}
+  if (!isRecord(launch)) invalidNative()
+  const address = approvalText(launch.target)
+  const previous = approvalText(launch.previous_target)
+  const folder = approvalText(launch.cwd)
+  const variables = launch.env ?? []
+  if (!Array.isArray(variables)) invalidNative()
+  const names = variables.map((name) => approvalText(name) ?? invalidNative())
+  return [
+    approvalText(target.detail),
+    address &&
+      `${launch.kind === "stdio" ? "Runs" : "Connects to"}: ${address}`,
+    previous && `Instead of: ${previous}`,
+    folder && `In: ${folder}`,
+    names.length > 0 && `With the variables: ${names.join(", ")}`,
+  ].filter((line) => typeof line === "string" && line)
+}
+
+/** Whether an open card's one remaining question is a yes or no. */
+function needsOnlyConsent(target: unknown): target is Record<string, unknown> {
+  return (
+    isRecord(target) &&
+    target.kind === "mcp" &&
+    CONNECTION_CHANGES.has(target.action) &&
+    !(
+      Array.isArray(target.required_env) &&
+      target.required_env.some((field) => !isRecord(field) || field.required)
+    )
+  )
+}
+
+/** A connection card as an approval; `undefined` for one that needs more. */
+function connectionInteraction(
+  id: string,
+  card: Record<string, unknown>
+): ProjectedInteraction | undefined {
+  const { targets } = card
+  if (
+    !Array.isArray(targets) ||
+    targets.length === 0 ||
+    !boundedJson(targets) ||
+    !targets.every(needsOnlyConsent)
+  )
+    return undefined
+  const names = targets.map(({ name }) => validString(name) ?? invalidNative())
+  const title = targets
+    .map(
+      ({ action }, index) =>
+        `${CONNECTION_CHANGES.get(action)} MCP server: ${names[index]}`
+    )
+    .join("\n")
+  return {
+    kind: "connection",
+    targets: names,
+    pendingRequest: {
+      requestId: id,
+      kind: PendingRequestKind.Permission,
+      message: targets.flatMap(connectionDetails).join("\n") || title,
+      responseSchema: { type: "string", enum: ["once", "deny"], title },
     },
   }
 }
@@ -670,6 +775,48 @@ function approvalAnswer(
   return { choice: choice as ApprovalChoice }
 }
 
+/** The `connection.respond` result for one validated public choice. */
+function connectionAnswer(
+  interaction: Extract<PendingInteraction, { kind: "connection" }>,
+  reply: ValidReply
+): { result: ConnectionAnswer } {
+  const choice = reply.status === ReplyStatus.Cancelled ? "deny" : reply.payload
+  if (choice !== "once" && choice !== "deny")
+    throw new HermesInteractionPublicError("HGW_INVALID_INTERACTION")
+  const status = choice === "once" ? "approved" : "skipped"
+  return {
+    result: {
+      targets: interaction.targets.map((name) => ({ name, status })),
+      settled_by: "continue",
+    },
+  }
+}
+
+function nativeAnswer(interaction: PendingInteraction, reply: ValidReply) {
+  switch (interaction.kind) {
+    case "approval":
+      return approvalAnswer(interaction, reply)
+    case "clarify":
+      return questionAnswer(interaction, reply)
+    case "connection":
+      return connectionAnswer(interaction, reply)
+  }
+}
+
+/** Hermes holds no such card any more (`ConnectorErrorReason`). */
+function isCardGone(error: unknown) {
+  return (
+    error instanceof HermesRpcRejectedError &&
+    error.reason === "UNKNOWN_OPERATION"
+  )
+}
+
+/** The params that name a connection card: its Session owns it. */
+function connectionParams(scope: HermesInteractionScope, id: string) {
+  const { session_id, profile } = sessionParams(scope)
+  return { owner: { type: "session", session_id }, op_id: id, profile }
+}
+
 // ---------------------------------------------------------------------------
 // HermesInteractions
 // ---------------------------------------------------------------------------
@@ -804,10 +951,7 @@ export class HermesInteractions {
     )
       throw new HermesInteractionPublicError("HGW_INVALID_INTERACTION")
     interaction.delivery ??= {
-      answer:
-        interaction.kind === "approval"
-          ? approvalAnswer(interaction, reply)
-          : questionAnswer(interaction, reply),
+      answer: nativeAnswer(interaction, reply),
       fingerprint,
       sending: false,
       dispatched: false,
@@ -850,6 +994,12 @@ export class HermesInteractions {
       const id = isRecord(prompt) ? nativeId(prompt.prompt_id, 256) : undefined
       if (id) listed.add(id)
       this.#present(scope, prompt, snapshot)
+    }
+    const card = answer.pending_connection
+    if (isRecord(card)) {
+      const id = nativeId(card.op_id, 256)
+      if (id) listed.add(id)
+      this.#presentConnection(scope, card, snapshot)
     }
     for (const [key, interaction] of [...this.#pending])
       if (
@@ -995,17 +1145,21 @@ export class HermesInteractions {
     let receipt: unknown
     delivery.dispatched = true
     try {
-      receipt = await this.transport.request(
-        interaction.kind === "approval"
-          ? "approval.respond"
-          : "clarify.respond",
-        {
-          execution_generation: interaction.executionGeneration,
-          prompt_id: interaction.id,
-          ...delivery.answer,
-          ...sessionParams(scope),
-        }
-      )
+      receipt = await (interaction.kind === "connection"
+        ? this.transport.request(
+            "connection.respond",
+            {
+              ...connectionParams(scope, interaction.id),
+              ...delivery.answer,
+            },
+            { timeoutMs: CONNECTION_ANSWER_MS }
+          )
+        : this.transport.request(`${interaction.kind}.respond`, {
+            execution_generation: interaction.executionGeneration,
+            prompt_id: interaction.id,
+            ...delivery.answer,
+            ...sessionParams(scope),
+          }))
     } catch (error) {
       return this.#refused(key, interaction, error)
     } finally {
@@ -1013,7 +1167,8 @@ export class HermesInteractions {
     }
     this.attachments.updateNumbers(scope, receipt)
     const status = isRecord(receipt) ? receipt.status : undefined
-    if (status === "resolved") return "ok"
+    if (status === (interaction.kind === "connection" ? "ok" : "resolved"))
+      return "ok"
     if (status === "already_resolved") return "expired"
     // A result the contract does not describe says nothing about the answer.
     return this.#unacknowledge(key)
@@ -1036,6 +1191,8 @@ export class HermesInteractions {
       return error instanceof HermesUnavailableError
         ? "unsent"
         : this.#unacknowledge(key)
+    // The card settled before the answer reached it.
+    if (interaction.kind === "connection" && isCardGone(error)) return "expired"
     if (isFenceRefusal(error)) {
       this.attachments.updateNumbers(scope, error.data)
       return "expired"
@@ -1139,7 +1296,7 @@ export class HermesInteractions {
     if (
       !isRecord(event) ||
       typeof event.type !== "string" ||
-      !PROMPT_EVENTS.has(event.type) ||
+      !(PROMPT_EVENTS.has(event.type) || CONNECTION_EVENTS.has(event.type)) ||
       !isRecord(event.payload)
     )
       return
@@ -1147,8 +1304,16 @@ export class HermesInteractions {
     const scope = sessionId ? this.attachments.scopeFor(sessionId) : undefined
     if (!scope) return
     if (event.type.endsWith(".settled"))
-      return this.#settled(scope, event.payload)
-    this.#present(scope, event.payload, listing(event.replay_epoch, event.seq))
+      return this.#settled(scope, event.payload.prompt_id)
+    if (event.type === "connection.update") {
+      if (event.payload.settled === true)
+        this.#settled(scope, event.payload.op_id)
+      return
+    }
+    const listed = listing(event.replay_epoch, event.seq)
+    if (event.type === "connection.request")
+      return this.#presentConnection(scope, event.payload, listed)
+    this.#present(scope, event.payload, listed)
   }
 
   /** Remember one prompt Hermes lists and raise it exactly once. */
@@ -1160,6 +1325,69 @@ export class HermesInteractions {
         : "prompt"
     const id = isRecord(prompt) ? nativeId(prompt.prompt_id, 256) : undefined
     if (!isRecord(prompt) || !id) return this.#unusable(scope, kind)
+    this.#raise(scope, id, kind, listed, () => promptInteraction(id, prompt))
+  }
+
+  /**
+   * Ask for the one yes or no a connection card waits on, or decline a card
+   * that needs more. A card whose targets all left `pending` was answered, and
+   * Hermes is carrying the answer out.
+   */
+  #presentConnection(
+    scope: HermesInteractionScope,
+    card: Record<string, unknown>,
+    listed: Listing
+  ) {
+    const id = nativeId(card.op_id, 256)
+    if (!id) return this.#unusable(scope, "connection")
+    let projected: ProjectedInteraction | undefined
+    try {
+      projected = connectionInteraction(id, card)
+    } catch {
+      projected = undefined
+    }
+    if (!projected) {
+      this.#declineConnection(scope, id)
+      return
+    }
+    const asked = projected
+    const { targets } = card
+    if (
+      Array.isArray(targets) &&
+      targets.some((target) => isRecord(target) && target.state === "pending")
+    )
+      this.#raise(scope, id, "connection", listed, () => asked)
+  }
+
+  /** End a card no one here can see, so the Agent hears of it at once. */
+  #declineConnection(scope: HermesInteractionScope, id: string) {
+    this.#logMethod(
+      "hermes.interactions.connection_declined",
+      "connection",
+      "kind"
+    )
+    this.transport
+      .request("connection.respond", {
+        ...connectionParams(scope, id),
+        result: DECLINED_CONNECTION,
+      })
+      .catch((error: unknown) => {
+        if (isCardGone(error)) return
+        this.#log?.warn(
+          { reason: interactionReason(error) },
+          "hermes.interactions.connection_decline_failed"
+        )
+        this.#each(scope, ({ held }) => held?.())
+      })
+  }
+
+  #raise(
+    scope: HermesInteractionScope,
+    id: string,
+    kind: string,
+    listed: Listing,
+    project: () => ProjectedInteraction
+  ) {
     const key = interactionKey(scope, id)
     const existing = this.#pending.get(key)
     if (existing) {
@@ -1181,7 +1409,7 @@ export class HermesInteractions {
     }
     let projected: ProjectedInteraction
     try {
-      projected = promptInteraction(id, prompt)
+      projected = project()
     } catch {
       // Ended here at once, so a later listing does not hold the turn twice.
       this.#complete(key, { status: "expired" })
@@ -1200,8 +1428,8 @@ export class HermesInteractions {
   }
 
   /** Hermes ended a prompt, whoever answered it. */
-  #settled(scope: HermesInteractionScope, payload: Record<string, unknown>) {
-    const id = nativeId(payload.prompt_id, 256)
+  #settled(scope: HermesInteractionScope, promptId: unknown) {
+    const id = nativeId(promptId, 256)
     const key = id && interactionKey(scope, id)
     const interaction = key ? this.#pending.get(key) : undefined
     // An answer of this gateway's own in flight learns its own outcome.

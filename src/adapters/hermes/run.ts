@@ -1224,6 +1224,9 @@ export class HermesTurnEngine {
       case "clarify.settled":
       case "approval.settled":
         return this.#withdrawn(active, stableNativeId(payload.prompt_id))
+      case "connection.update":
+        if (payload.settled !== true) return
+        return this.#withdrawn(active, stableNativeId(payload.op_id))
     }
   }
 

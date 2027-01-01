@@ -17,6 +17,7 @@ import type { Clock } from "../../../lifecycle"
 import { isFirstTurnEnvelopeText } from "../../auth/guest-runtime-projection"
 import { isInviteSessionKey } from "../../core/invite-key"
 import type { HermesLog } from "./gateway"
+import { DECLINED_CONNECTION } from "./interactions"
 import { isRecord, nativeId, parseJson, publicReason, rowText } from "./native"
 import {
   nativeEvent,
@@ -410,8 +411,8 @@ function completion(payload: Record<string, unknown>): SetupEnd {
 /**
  * Sends the invitation's envelope as a hidden message to the Session Hermes
  * addresses as `sessionId` and waits for the Agent's reply, at most
- * `timeoutMs`. Every question or approval the turn raises is declined at
- * once (Hermes' own skip, and `deny`), and the turn carries on, so the Agent
+ * `timeoutMs`. Every question, approval or connection card the turn raises is
+ * declined at once (Hermes' own skip, and `deny`), and the turn carries on, so the Agent
  * cannot act for a guest who has not written yet. Resolves whether the Agent
  * replied; when it did not, the turn has been stopped first, if it may still
  * run.
@@ -433,25 +434,31 @@ export async function runGuestSetup(
 
   const decline = (event: HermesNativeEvent) => {
     const prompt = payloadOf(event)
-    const promptId = nativeId(prompt.prompt_id, 256)
+    const card = event.type === "connection.request"
+    const promptId = nativeId(card ? prompt.op_id : prompt.prompt_id, 256)
     if (!promptId || declined.has(promptId)) return
     declined.add(promptId)
     const approval = event.type === "approval.request"
-    host
-      .respond(approval ? "approval.respond" : "clarify.respond", {
-        session_id: sessionId,
-        execution_generation:
-          prompt.execution_generation ?? event.execution_generation,
-        prompt_id: promptId,
-        // Hermes' own skip of a question is an empty answer.
-        ...(approval ? { choice: "deny" } : { answer: "" }),
-      })
-      .catch((error: unknown) =>
-        host.log?.warn(
-          { reason: publicReason(error) },
-          "hermes.invite.setup_decline_failed"
-        )
+    const answered = card
+      ? host.respond("connection.respond", {
+          owner: { type: "session", session_id: sessionId },
+          op_id: promptId,
+          result: DECLINED_CONNECTION,
+        })
+      : host.respond(approval ? "approval.respond" : "clarify.respond", {
+          session_id: sessionId,
+          execution_generation:
+            prompt.execution_generation ?? event.execution_generation,
+          prompt_id: promptId,
+          // Hermes' own skip of a question is an empty answer.
+          ...(approval ? { choice: "deny" } : { answer: "" }),
+        })
+    answered.catch((error: unknown) =>
+      host.log?.warn(
+        { reason: publicReason(error) },
+        "hermes.invite.setup_decline_failed"
       )
+    )
   }
   const concealment = host.concealed.begin(sessionId, (event) => {
     if (admission !== undefined && event.admission_id !== admission) return
@@ -461,7 +468,11 @@ export async function runGuestSetup(
       concealment.admit(event.admission_id)
     if (event.execution_generation !== undefined)
       generation = event.execution_generation
-    if (event.type === "clarify.request" || event.type === "approval.request")
+    if (
+      event.type === "clarify.request" ||
+      event.type === "approval.request" ||
+      event.type === "connection.request"
+    )
       decline(event)
     else if (event.type === "message.complete" && event.admission_id) {
       const end = completion(payloadOf(event))
