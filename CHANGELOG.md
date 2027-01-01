@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.5.2](https://github.com/AlmogBaku/harness-gw/compare/v1.5.1...v1.5.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* **hermes:** ask about an MCP server change as an approval ([dbaa9e3](https://github.com/AlmogBaku/harness-gw/commit/dbaa9e3ee8beb975b98c24522d58b7c15ca20fc9))
+* **hermes:** ask about an MCP server change as an approval ([b293fc5](https://github.com/AlmogBaku/harness-gw/commit/b293fc54d68f1724a06da9ec02e25b80ea97dece))
+
 ## [1.5.1](https://github.com/AlmogBaku/harness-gw/compare/v1.5.0...v1.5.1) (2027-01-01)
 
 
