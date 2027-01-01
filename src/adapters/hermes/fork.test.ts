@@ -609,6 +609,7 @@ describe("Hermes over its fake, a Session of a profile its socket was not opened
     expect(new Set(named.map(({ method }) => method))).toEqual(
       new Set([
         "session.resume",
+        "config.set",
         "session.active_list",
         "session.events.since",
         "prompt.submit",
