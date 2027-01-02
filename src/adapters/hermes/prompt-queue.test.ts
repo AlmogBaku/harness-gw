@@ -323,6 +323,51 @@ describe("the turn that takes a waiting prompt in", () => {
     )
   })
 
+  it("shows the calls made after a steer below it, and those before it above", async () => {
+    const { events, list, publish } = await adopted()
+    const emit = (type: string, payload: Record<string, unknown>) =>
+      publish(type, { payload })
+    const call = (tool_id: string) => {
+      emit("tool.start", { tool_id, name: "terminal", args: {} })
+      emit("tool.complete", { tool_id, name: "terminal", result: {} })
+    }
+    emit("message.delta", { text: "Checking" })
+    // One response makes two calls, and is steered between them.
+    emit("tool.generating", { name: "terminal" })
+    emit("tool.generating", { name: "terminal" })
+    emit("tool.start", { tool_id: "c1", name: "terminal", args: {} })
+    list([
+      row("a1", { status: "started", execution_generation: 4 }),
+      row("a2", {
+        status: "started",
+        execution_generation: 4,
+        steering: true,
+      }),
+    ])
+    emit("tool.complete", { tool_id: "c1", name: "terminal", result: {} })
+    call("c2")
+    // The next responses are calls alone, as history joins them.
+    emit("tool.generating", { name: "terminal" })
+    call("c3")
+    emit("tool.generating", { name: "terminal" })
+    call("c4")
+
+    const parents = () =>
+      events.flatMap((event) =>
+        event.kind === TurnEventKind.ToolCallStarted
+          ? [[event.toolCallId, event.parentMessageId]]
+          : []
+      )
+    await vi.waitFor(() =>
+      expect(parents()).toEqual([
+        ["c1", "hermes-admission-a1-1"],
+        ["c2", "hermes-admission-a1-1"],
+        ["c3", "hermes-admission-a1-2"],
+        ["c4", "hermes-admission-a1-2"],
+      ])
+    )
+  })
+
   it("shows nothing of another client's turn that its own prompt waits behind", async () => {
     const { engine, read, submit, start, list } = live(false)
     const others = [

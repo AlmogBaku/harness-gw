@@ -1064,6 +1064,7 @@ export class HermesTurnEngine {
           ...correction,
           delivery: "steered",
         })
+        active.steered = true
       } else
         this.#emit(active, {
           kind: TurnEventKind.PromptInserted,
@@ -1182,6 +1183,14 @@ export class HermesTurnEngine {
         this.#appendReasoning(active, messageId, delta)
         return
       }
+      // The model starts writing a call. Calls alone never open a response,
+      // save after a steer: history splits the reply there, so live does too.
+      case "tool.generating": {
+        const next = !active.callsOpen && active.toolsDone
+        active.callsOpen = true
+        if (next && active.steered) this.#responseId(active)
+        return
+      }
       case "tool.start":
       case "tool.progress":
         this.#startTool(active, payload)
@@ -1235,6 +1244,7 @@ export class HermesTurnEngine {
     if (!tool || tool.ended) return
     tool.ended = true
     active.toolsDone = true
+    active.callsOpen = false
     const toolCallId = stableNativeId(payload.tool_id)
     if (!toolCallId) return
     const outcome = projectHermesToolOutcome(
@@ -1698,6 +1708,7 @@ export class HermesTurnEngine {
     if (active.messageId !== undefined && !active.toolsDone)
       return active.messageId
     active.toolsDone = false
+    active.steered = false
     if (active.messageId !== undefined) {
       // What the finished response held back lands in it before the next,
       // which still trusts the media its calls returned.
@@ -1778,6 +1789,7 @@ export class HermesTurnEngine {
     this.#closeGeneration(active, { media: true })
     active.messageId = undefined
     active.toolsDone = false
+    active.callsOpen = false
     active.generation += 1
     Object.assign(active, generationState(this.#media))
   }
