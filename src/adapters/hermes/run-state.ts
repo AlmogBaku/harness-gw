@@ -117,6 +117,16 @@ export type ActiveTurn = {
    * new text is a new response.
    */
   toolsDone: boolean
+  /**
+   * The model is writing a response's calls, from its first one
+   * (`tool.generating`) until one of them finishes.
+   */
+  callsOpen: boolean
+  /**
+   * A waiting prompt was steered in since the current response opened, so the
+   * next one shows below it even where it is all calls.
+   */
+  steered: boolean
   /** How many times the run sealed its streaming message. */
   generation: number
   textStarted: boolean
@@ -356,6 +366,8 @@ export function createActiveTurn(
     lastSeen: 0,
     responses: 0,
     toolsDone: false,
+    callsOpen: false,
+    steered: false,
     generation: 0,
     ...generationState(media),
     tools: new Map(),
