@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.5.3](https://github.com/AlmogBaku/harness-gw/compare/v1.5.2...v1.5.3) (2027-01-02)
+
+
+### Bug Fixes
+
+* **hermes:** show a queue batch without the notifications Hermes joined to it ([2e1ba91](https://github.com/AlmogBaku/harness-gw/commit/2e1ba91dbdc9c7e186317805e17430ecc7d2b969))
+* **hermes:** show a queue batch without the notifications Hermes joined to it ([633c09d](https://github.com/AlmogBaku/harness-gw/commit/633c09dfc4acec1a9b2cb84ef2751ae76072c402))
+
 ## [1.5.2](https://github.com/AlmogBaku/harness-gw/compare/v1.5.1...v1.5.2) (2027-01-01)
 
 
