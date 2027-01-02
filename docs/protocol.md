@@ -1765,16 +1765,14 @@ spec's empty result, `{}`. The SDK client's
   asks. On Hermes that turn is the next user prompt, and any other turn leaves
   it waiting; on OpenClaw it is the next turn but a heartbeat. It stays out of
   the visible transcript.
-- **Who keeps it:** the runtime, never the gateway. Hermes keeps it when it
-  hosts the view itself (`mcp.app.update_model_context`), and hands it to the
-  model as the MCP server's untrusted output. OpenClaw keeps it
+- **Who keeps it:** the runtime, never the gateway. OpenClaw keeps it
   (`mcp.app.updateModelContext`) for a view whose `mcp.app.view` reports
   `updateModelContextSupported`.
 - **Unsupported:** a runtime with nowhere to put it out of sight answers `400`
   with code `unsupported`, and the SDK client rejects with an `HgwClientError`
   carrying that `code`, which the host returns to the view as its error. That
-  is OpenCode, whose prompt API takes no text its transcript leaves out, a
-  Hermes that does not host views itself, and an OpenClaw view that may send
+  is OpenCode, whose prompt API takes no text its transcript leaves out,
+  Hermes, whose view API has no such method, and an OpenClaw view that may send
   none.
 - **Guests:** the guest listener takes it under the invitation's message
   permission, as a view's tool call, and answers `unsupported` the same way.

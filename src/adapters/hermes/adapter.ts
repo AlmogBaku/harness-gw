@@ -856,7 +856,6 @@ export class HermesServerAdapter implements ServerRuntime {
           attach: async (scope) => {
             await this.#attachments.ensure(scope)
           },
-          attached: (scope) => this.#attachments.bound(scope) !== undefined,
           invalidate: (scope) =>
             this.#attachments.invalidate(scope.providerSessionId),
         },

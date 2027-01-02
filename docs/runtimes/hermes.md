@@ -203,8 +203,8 @@ authentication. Check the connection with `hermes -p PROFILE mcp test aos-ui`.
 
 The tools reach the model as `mcp__aos_ui__render_chart` and so on; the gateway
 canonicalizes those names, so the client renders them as AOS tools. Hermes
-keeps no App views, so the gateway reads the chart, map, and stats views from
-the URL the profile registers ([MCP Apps](#mcp-apps)). A gateway running in a
+serves their App views; the gateway reads only published Artifacts and the files
+in a view from the URL the profile registers ([MCP Apps](#mcp-apps)). A gateway running in a
 separate process from Hermes must override that URL with its own address for the
 server under `mcpApps.fallback.servers.aos-ui.url` in `src/config.ts`; the
 example config sets `http://tools-mcp:4110/mcp` when running alongside a
@@ -245,41 +245,34 @@ hermes -p PROFILE config set mcp_servers.NAME.url https://apps.example.test/mcp
 hermes -p PROFILE mcp test NAME
 ```
 
-A Hermes that hosts views itself (`mcp.app.view`, `mcp.app.read_resource`,
-`mcp.app.call_tool` and `mcp.app.update_model_context`, from
-NousResearch/hermes-agent#132426, unreleased) serves each view and its requests
-over its own MCP connection, on the Session's live binding. The gateway asks it
-first on every connection. Such a Hermes holds a call's view once it stores
-the call's result, so the App card opens when the call completes, on any server
-the call ran on. A view keeps the `_meta.ui.domain` it declares only when the
-URL the gateway would dial its server at keys it (see
-[Stable origins](../protocol.md#stable-origins)). A view's `ui/update-model-context` then reaches the model with
-the Session's next user prompt, wrapped as the server's untrusted output and
-out of the transcript.
+Hermes hosts the views itself (NousResearch/hermes-agent#172057 or later). It
+sends a token for each view when its call completes, and the gateway relays the
+view and its requests over Hermes's own MCP connection, on any server the call
+ran on. An older Hermes shows no views. A view keeps the `_meta.ui.domain` it
+declares only when the URL the gateway would dial its server at keys it (see
+[Stable origins](../protocol.md#stable-origins)).
 
-An older Hermes answers those methods unknown (`-32601`), and the gateway reads
-that connection's views itself. A view's `ui/update-model-context` then answers
-`unsupported`: such a Hermes takes no prompt text its transcript leaves out. The
-gateway lists the profile's servers through
-`GET /api/mcp/servers?profile=PROFILE` and connects to their URLs with its own
-MCP client:
+Hermes holds its views in memory, and the gateway holds their tokens in memory.
+After either restarts, or once Hermes drops a view, the call shows its textual
+details instead. A view's `ui/update-model-context` is not supported.
+
+Hermes reads only a call's own `ui://` resources. The gateway therefore reads
+two things from the server itself: the view a published Artifact opens in, and
+the files a view reads by address. For these it lists the profile's servers
+through `GET /api/mcp/servers?profile=PROFILE` and connects with its own MCP
+client:
 
 - It reaches only enabled Streamable HTTP servers, and never sends them the
-  credentials Hermes holds. A stdio server, or one that refuses the gateway
-  without credentials, shows the tool call's textual details instead. A server
-  can keep its key for the agent and still serve its views to the gateway.
-- For a server that needs headers, give the gateway its own copy under
+  credentials Hermes holds.
+- For a server that needs headers, set
   `mcpApps.fallback.servers.NAME.headers` in the gateway configuration
   (`src/config.ts`). Its URL must then be `https:` or loopback.
 - When the gateway reaches a server at another address than Hermes does, set
-  `mcpApps.fallback.servers.NAME.url`; the gateway connects there instead of the
-  URL the profile registers.
+  `mcpApps.fallback.servers.NAME.url`.
 - The tool shows as `mcp__NAME__TOOL` with the server's original name, even
   where Hermes sanitizes or shortens it.
 - The server list is cached for about 5 minutes; a tool from a server added
   since is picked up within 30 seconds.
-
-This fallback is temporary and goes away once Hermes serves MCP Apps itself.
 
 ## Sessions and Artifacts
 
