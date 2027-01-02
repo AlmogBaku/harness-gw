@@ -9,7 +9,6 @@ import type {
   ServerMcpAppView,
   SessionScope,
 } from "../../core/runtime"
-import { DESCRIBE_TIMEOUT_MS } from "../../mcp-apps/annotate"
 import { logViewOpened } from "../../mcp-apps/audit"
 import {
   relayedResource,
@@ -35,7 +34,6 @@ import { bindingRefused } from "./attachment-registry"
 import {
   HermesRpcRejectedError,
   HermesUnavailableError,
-  JSON_RPC_METHOD_NOT_FOUND,
   type HermesRpcOptions,
   type HermesRpcTransport,
 } from "./gateway"
@@ -48,38 +46,44 @@ import {
   trimmedText,
   unwrappedToolText,
 } from "./native"
+import { stableNativeId } from "./run-frames"
 import { projectHermesToolCall, unwrapToolCall } from "./tool-data"
 
 /**
- * MCP Apps for Hermes. A Hermes that hosts views itself (`mcp.app.*`,
- * NousResearch/hermes-agent#132426) serves them over its own MCP connection,
- * so a view reaches whatever server the call ran on. An older one answers
- * those methods unknown, and the gateway then reaches a profile's MCP servers
- * itself, without credentials or with headers the
- * operator configured. Names are keyed by profile, which is the Agent id.
+ * MCP Apps for Hermes. A Hermes that hosts views itself
+ * (NousResearch/hermes-agent#172057) hands out a token per view on the call's
+ * `tool.complete`, and serves `mcp.app.*` for that token over its own MCP
+ * connection, so a view reaches whatever server the call ran on. For a call
+ * with no token, the gateway reaches a profile's MCP servers itself, without
+ * credentials or with headers the operator configured. Names are keyed by
+ * profile, which is the Agent id.
  */
 
-/** Hermes' answer to a view whose call has no view, or none committed yet. */
+/** Hermes' answer to a token it holds no view for: dropped, or never issued. */
 const NO_VIEW = 4064
 /** Hermes' answer to a view's call of a tool that is not app-visible. */
 const NOT_CALLABLE_BY_VIEW = 4030
+/** Tokens kept, oldest dropped first; a call past it is the fallback's. */
+const MAX_VIEW_TOKENS = 1024
 
 /** `mcp.app.view`'s answer (`tui_gateway/contracts/mcp_apps.py`). */
 const HermesMcpAppViewSchema = z.object({
-  status: z.enum(["result", "cancelled"]),
+  status: z.enum(["pending", "result", "cancelled"]),
   arguments: z.record(z.string(), z.unknown()),
   result: CallToolResultSchema.nullish(),
   /** The live MCP `Tool`, whose `_meta.ui.resourceUri` names the view. */
   tool: z.looseObject({ name: z.string() }),
 })
 
-/** Whether Hermes has no such method: one older than its own MCP Apps host. */
-function isUnknownMethod(error: unknown) {
-  return (
-    error instanceof HermesRpcRejectedError &&
-    error.code === JSON_RPC_METHOD_NOT_FOUND
-  )
-}
+/** The part of `tool.complete` that hands out a view's token. */
+const ViewTokenEventSchema = z.object({
+  type: z.literal("tool.complete"),
+  session_id: z.string().min(1),
+  payload: z.object({
+    tool_id: z.string(),
+    mcp_app: z.object({ view_token: z.string().min(1) }),
+  }),
+})
 
 /** One `/api/mcp/servers` entry, reduced to what decides reachability. */
 const HermesMcpServerSchema = z.object({
@@ -219,11 +223,12 @@ export type HermesMcpApps = { mcpApps: ServerMcpApps; names: McpToolNames }
 
 /** The socket a view's `mcp.app.*` travel, on its Session's binding. */
 export type HermesMcpAppHost = {
-  transport: Pick<HermesRpcTransport, "request" | "subscribeConnection">
+  transport: Pick<
+    HermesRpcTransport,
+    "request" | "subscribeEvents" | "subscribeConnection"
+  >
   /** Binds the Session to this socket, resuming it where nothing is bound. */
   attach(scope: SessionScope): Promise<void>
-  /** Whether this socket holds the Session's binding now, never resuming it. */
-  attached(scope: SessionScope): boolean
   /** Hermes refused the binding: the next `attach` resumes the Session. */
   invalidate(scope: SessionScope): void
 }
@@ -311,10 +316,10 @@ export function createHermesMcpApps(input: {
 }
 
 /**
- * Views as Hermes hosts them, over its own MCP connection, on a socket whose
- * Hermes does; on one whose Hermes answers `mcp.app.*` unknown, as `gateway`
- * hosts them. Each new connection may reach another Hermes, so it asks again.
- * Every other operation is the gateway's.
+ * Views as Hermes hosts them, over its own MCP connection, for each call whose
+ * token this process saw; as `gateway` hosts them for any other: an older
+ * Hermes', or one Hermes no longer holds. Every other operation is the
+ * gateway's.
  */
 function hermesHostedMcpApps(
   host: HermesMcpAppHost,
@@ -322,36 +327,56 @@ function hermesHostedMcpApps(
   relayedView: RelayedView,
   logger: Logger
 ): ServerMcpApps {
-  let hostless = false
-  const askAgain = () => {
-    hostless = false
-  }
-  host.transport.subscribeConnection?.({
-    restored: askAgain,
-    epochChanged: askAgain,
+  const tokens = new Map<string, string>()
+  const key = (sessionId: string, toolCallId: string) =>
+    JSON.stringify([sessionId, toolCallId])
+  const keyOf = (scope: SessionScope, toolCallId: string) =>
+    key(scope.providerSessionId, toolCallId)
+  host.transport.subscribeEvents?.((event) => {
+    const complete = ViewTokenEventSchema.safeParse(event)
+    if (!complete.success) return
+    const { session_id, payload } = complete.data
+    const toolCallId = stableNativeId(payload.tool_id)
+    if (!toolCallId) return
+    tokens.set(key(session_id, toolCallId), payload.mcp_app.view_token)
+    if (tokens.size > MAX_VIEW_TOKENS)
+      tokens.delete(tokens.keys().next().value!)
   })
+  // Hermes keeps its views in memory: a restarted one holds none of these.
+  host.transport.subscribeConnection?.({ epochChanged: () => tokens.clear() })
 
-  /** Hermes' own host first; the gateway's, on a socket whose Hermes has none. */
-  async function hosted<T>(native: () => Promise<T>, own: () => Promise<T>) {
-    if (!hostless)
+  /** Hermes' own view of the call; the gateway's, where Hermes holds none. */
+  async function hosted<T>(
+    scope: SessionScope,
+    toolCallId: string,
+    native: (token: string) => Promise<T>,
+    own: () => Promise<T>
+  ) {
+    const token = tokens.get(keyOf(scope, toolCallId))
+    if (token !== undefined)
       try {
-        return await native()
+        return await native(token)
       } catch (error) {
-        if (!isUnknownMethod(error)) throw error
-        hostless = true
-        logger.info({}, "hermes.mcp_apps.gateway_hosted")
+        // Hermes looks the token up before it runs anything, so `own` repeats
+        // no call.
+        if (
+          !(error instanceof HermesRpcRejectedError) ||
+          error.code !== NO_VIEW
+        )
+          throw error
+        tokens.delete(keyOf(scope, toolCallId))
       }
     return own()
   }
 
   /**
-   * One `mcp.app.*` of the call's view, on its Session's binding. A binding
-   * Hermes no longer honours refused it before running anything, so the
-   * binding is renewed and the request sent once more.
+   * One `mcp.app.*` of the view `token` names, on its Session's binding. A
+   * binding Hermes no longer honours refused it before running anything, so
+   * the binding is renewed and the request sent once more.
    */
   async function request(
     scope: SessionScope,
-    toolCallId: string,
+    token: string,
     method: string,
     params: Record<string, unknown>,
     options?: HermesRpcOptions
@@ -361,16 +386,10 @@ function hermesHostedMcpApps(
       try {
         return await host.transport.request(
           method,
-          {
-            tool_call_id: toolCallId,
-            ...params,
-            ...sessionParams(scope),
-          },
+          { view_token: token, ...params, ...sessionParams(scope) },
           options
         )
       } catch (error) {
-        if (error instanceof HermesRpcRejectedError && error.code === NO_VIEW)
-          throw new McpAppNotFoundError()
         if (
           error instanceof HermesRpcRejectedError &&
           error.code === NOT_CALLABLE_BY_VIEW
@@ -386,13 +405,13 @@ function hermesHostedMcpApps(
   /** One `resources/read` on the call's server, held to the gateway's cap. */
   const read = async (
     scope: SessionScope,
-    toolCallId: string,
+    token: string,
     uri: string,
     signal?: AbortSignal
   ) =>
     request(
       scope,
-      toolCallId,
+      token,
       "mcp.app.read_resource",
       { uri },
       { signal, maxResponseBytes: MAX_SOCKET_FRAME_BYTES }
@@ -400,61 +419,27 @@ function hermesHostedMcpApps(
 
   return {
     ...gateway,
-    // Hermes holds a call's view once it commits the call's row, result and
-    // all, and the history that reads the row flags a stored view itself. A
-    // running call has none yet: `withMcpApps` asks again once its result
-    // arrives, so the view opens on a call Hermes can answer for. A Session
-    // nobody holds live is not attached just to ask about one of its calls.
-    describe: (scope, call) =>
-      hosted(
-        async () => {
-          if (call.result === undefined) return false
-          if (!host.attached(scope)) return gateway.describe(scope, call)
-          try {
-            await host.transport.request(
-              "mcp.app.view",
-              {
-                tool_call_id: call.toolCallId,
-                ...sessionParams(scope),
-              },
-              { timeoutMs: DESCRIBE_TIMEOUT_MS }
-            )
-            return true
-          } catch (error) {
-            if (isUnknownMethod(error)) throw error
-            // A binding Hermes no longer honours is renewed by whoever needs
-            // it next; the gateway's own answer stands meanwhile.
-            if (bindingRefused(error)) {
-              host.invalidate(scope)
-              return gateway.describe(scope, call)
-            }
-            if (
-              !(error instanceof HermesRpcRejectedError) ||
-              error.code !== NO_VIEW
-            )
-              logger.warn(
-                { toolCallId: call.toolCallId },
-                "hermes.mcp_apps.describe_failed"
-              )
-            return false
-          }
-        },
-        () => gateway.describe(scope, call)
-      ),
+    // Hermes issues a token only for a call whose tool declares a view.
+    describe: async (scope, call) =>
+      tokens.has(keyOf(scope, call.toolCallId)) ||
+      gateway.describe(scope, call),
     open: (scope, toolCallId, signal) =>
       hosted<ServerMcpAppView>(
-        async () => {
+        scope,
+        toolCallId,
+        async (token) => {
           const [answer, call] = await Promise.all([
-            request(scope, toolCallId, "mcp.app.view", {}, { signal }),
+            request(scope, token, "mcp.app.view", {}, { signal }),
             gateway.toolCall?.(scope, toolCallId).catch(() => undefined),
           ])
           const view = HermesMcpAppViewSchema.parse(answer)
           const uri = declaredResourceUri(view.tool)
           if (!uri) throw new McpAppNotFoundError()
+          // `mcp.app.view` carries the HTML without the policy it declares.
           const resource = await relayedView(
             scope,
             call?.server,
-            await read(scope, toolCallId, uri, signal),
+            await read(scope, token, uri, signal),
             uri
           )
           logViewOpened(logger, scope, {
@@ -473,9 +458,11 @@ function hermesHostedMcpApps(
       ),
     callTool: (scope, toolCallId, name, args) =>
       hosted(
-        async () =>
+        scope,
+        toolCallId,
+        async (token) =>
           CallToolResultSchema.parse(
-            await request(scope, toolCallId, "mcp.app.call_tool", {
+            await request(scope, token, "mcp.app.call_tool", {
               name,
               arguments: args,
             })
@@ -484,25 +471,16 @@ function hermesHostedMcpApps(
       ),
     readResource: (scope, toolCallId, uri) =>
       hosted(
-        async () => {
+        scope,
+        toolCallId,
+        async (token) => {
           // A view reads only its own server's views, as the gateway's own host.
           if (!isUiResourceUri(uri)) throw new McpAppRefusedError()
-          return relayedResource(await read(scope, toolCallId, uri))
+          return relayedResource(await read(scope, token, uri))
         },
         () => gateway.readResource(scope, toolCallId, uri)
       ),
-    updateModelContext: (scope, toolCallId, { content, structuredContent }) =>
-      hosted(
-        async () => {
-          await request(scope, toolCallId, "mcp.app.update_model_context", {
-            ...(content ? { content } : {}),
-            ...(structuredContent
-              ? { structured_content: structuredContent }
-              : {}),
-          })
-        },
-        // An older Hermes takes no prompt context its transcript leaves out.
-        () => Promise.reject(new McpAppUnsupportedError())
-      ),
+    // Hermes takes no prompt context its transcript leaves out.
+    updateModelContext: () => Promise.reject(new McpAppUnsupportedError()),
   }
 }

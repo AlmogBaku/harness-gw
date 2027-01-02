@@ -11,7 +11,7 @@ import {
 } from "../../mcp-apps/fallback"
 import { MCP_APP_MIME_TYPE } from "../../mcp-apps/policy"
 import { HermesServerAdapter } from "./adapter"
-import { HermesRpcRejectedError, JSON_RPC_METHOD_NOT_FOUND } from "./gateway"
+import { HermesRpcRejectedError } from "./gateway"
 import { createHermesMcpApps, storedHermesToolResult } from "./mcp-apps"
 import {
   fakeHermes,
@@ -194,20 +194,23 @@ const HOSTING: Record<string, RpcHandler> = {
     if (name === "refresh") return { content: [{ type: "text", text: "Rain" }] }
     throw new HermesRpcRejectedError(4030, "not callable by an MCP App view")
   },
-  "mcp.app.update_model_context": async () => ({}),
 }
 
-/** A Hermes older than its own host, which knows no `mcp.app.*`. */
-const unknown: RpcHandler = async () => {
-  throw new HermesRpcRejectedError(JSON_RPC_METHOD_NOT_FOUND, "unknown method")
-}
-const OLDER: Record<string, RpcHandler> = Object.fromEntries(
-  Object.keys(HOSTING).map((method) => [method, unknown])
-)
+/** A call's `tool.complete`, with its view's token where Hermes hosts one. */
+const completion = (toolCallId: string, token?: string) => ({
+  type: "tool.complete",
+  session_id: "stored-1",
+  payload: {
+    tool_id: toolCallId,
+    ...(token
+      ? { mcp_app: { view_token: token, resource_uri: VIEW_URI } }
+      : {}),
+  },
+})
 
 /**
- * Hermes' MCP Apps over a fake socket answering `answers`, its Session bound
- * to this socket as `attached` says, bound by default; the gateway's own
+ * Hermes' MCP Apps over a fake socket answering `answers`, which handed out
+ * both calls' view tokens unless `hosts` is off; the gateway's own
  * client reaches the weather server over HTTP and serves a view of its own,
  * unless `off` has the profile switch it off. The
  * Session's raw rows are `pages`, newest page first, as the adapter pages
@@ -217,12 +220,12 @@ function hermesApps(
   answers: Record<string, RpcHandler>,
   {
     attach = async () => undefined,
-    attached = () => true,
+    hosts = true,
     off = false,
     pages = [ROWS],
   }: {
     attach?: () => Promise<void>
-    attached?: () => boolean
+    hosts?: boolean
     off?: boolean
     pages?: readonly (readonly unknown[])[]
   } = {}
@@ -267,8 +270,10 @@ function hermesApps(
     },
     client,
     logger: logs.logger,
-    host: { transport: router, attach, attached, invalidate },
+    host: { transport: router, attach, invalidate },
   })
+  for (const id of ["call-1", "call-2"])
+    router.publish(completion(id, hosts ? `token-${id}` : undefined))
   /** The params of every `method` Hermes received. */
   const asked = (method: string) =>
     router.calls(method).map(({ params }) => params)
@@ -289,7 +294,7 @@ describe("the Hermes MCP App host", () => {
     const call = {
       session_id: "stored-1",
       profile: "researcher",
-      tool_call_id: "call-1",
+      view_token: "token-call-1",
     }
     expect(asked("mcp.app.view")).toEqual([call])
     expect(asked("mcp.app.read_resource")).toEqual([{ ...call, uri: VIEW_URI }])
@@ -321,84 +326,24 @@ describe("the Hermes MCP App host", () => {
     result: { content: [{ type: "text", text: "Sunny" }] },
   }
 
-  it("flags no view for a running call, which Hermes holds none for yet", async () => {
-    const { mcpApps, asked } = hermesApps(HOSTING)
-
-    await expect(mcpApps.describe(scope, forecast)).resolves.toBe(false)
-    expect(asked("mcp.app.view")).toEqual([])
-  })
-
-  it("flags a completed call's view from Hermes, on a server the gateway cannot reach", async () => {
-    const { mcpApps, asked } = hermesApps(HOSTING, { off: true })
+  it("flags a call Hermes gave a token, on a server the gateway cannot reach", async () => {
+    const { mcpApps } = hermesApps(HOSTING, { off: true })
 
     await expect(mcpApps.describe(scope, completed)).resolves.toBe(true)
-    expect(asked("mcp.app.view")).toEqual([
-      { session_id: "stored-1", profile: "researcher", tool_call_id: "call-1" },
-    ])
   })
 
-  it("flags no view for a completed call Hermes holds none for", async () => {
-    const { mcpApps } = hermesApps({
-      ...HOSTING,
-      "mcp.app.view": async () => {
-        throw new HermesRpcRejectedError(4064, "no MCP App view")
-      },
-    })
+  it.each([
+    ["reachable", false, true],
+    ["unreachable", true, false],
+  ])(
+    "flags a call without a token as the gateway does, its server %s",
+    async (_case, off, flagged) => {
+      const { mcpApps, router } = hermesApps({}, { hosts: false, off })
 
-    await expect(mcpApps.describe(scope, completed)).resolves.toBe(false)
-  })
-
-  it("flags a view as the gateway does for a Hermes without a host", async () => {
-    const { mcpApps, asked } = hermesApps(OLDER)
-
-    await expect(mcpApps.describe(scope, completed)).resolves.toBe(true)
-    expect(asked("mcp.app.view")).toHaveLength(1)
-  })
-
-  it("asks no Hermes about a Session nobody holds live, and never binds it", async () => {
-    const attach = vi.fn(async () => undefined)
-    const { mcpApps, asked } = hermesApps(HOSTING, {
-      attach,
-      attached: () => false,
-    })
-
-    // The gateway's own answer: its weather server's tool declares a view.
-    await expect(mcpApps.describe(scope, completed)).resolves.toBe(true)
-    expect(asked("mcp.app.view")).toEqual([])
-    expect(attach).not.toHaveBeenCalled()
-  })
-
-  it("lets go of a binding Hermes no longer honours, and answers as the gateway", async () => {
-    const { mcpApps, logs, invalidate } = hermesApps({
-      ...HOSTING,
-      "mcp.app.view": async () => {
-        throw gatewayRefusal("permission_denied")
-      },
-    })
-
-    // The gateway's own answer: its weather server's tool declares a view.
-    await expect(mcpApps.describe(scope, completed)).resolves.toBe(true)
-    expect(invalidate).toHaveBeenCalledWith(scope)
-    expect(logs.records().filter(({ level }) => level === "warn")).toEqual([])
-  })
-
-  it("logs a Hermes that fails to say, by the call alone", async () => {
-    const { mcpApps, logs } = hermesApps({
-      ...HOSTING,
-      "mcp.app.view": async () => {
-        throw new HermesRpcRejectedError(5034, "MCP App request failed")
-      },
-    })
-
-    await expect(mcpApps.describe(scope, completed)).resolves.toBe(false)
-    expect(logs.records().filter(({ level }) => level === "warn")).toEqual([
-      {
-        level: "warn",
-        message: "hermes.mcp_apps.describe_failed",
-        fields: { toolCallId: "call-1" },
-      },
-    ])
-  })
+      await expect(mcpApps.describe(scope, completed)).resolves.toBe(flagged)
+      expect(router.calls("mcp.app.view")).toEqual([])
+    }
+  )
 
   it("refuses a view's read of anything but a ui:// resource without asking Hermes", async () => {
     const { mcpApps, asked } = hermesApps(HOSTING)
@@ -460,17 +405,34 @@ describe("the Hermes MCP App host", () => {
     )
   })
 
-  it("reads a call Hermes holds no view for as no view", async () => {
-    const { mcpApps } = hermesApps({
+  it("hosts a view Hermes dropped itself, and asks for it no more", async () => {
+    const { mcpApps, client, asked } = hermesApps({
       ...HOSTING,
-      "mcp.app.view": async () => {
-        throw new HermesRpcRejectedError(4064, "no MCP App view")
+      "mcp.app.call_tool": async () => {
+        throw new HermesRpcRejectedError(4064, "unknown MCP App view")
       },
     })
 
-    await expect(mcpApps.open(scope, "call-1")).rejects.toBeInstanceOf(
-      McpAppNotFoundError
-    )
+    await mcpApps.callTool(scope, "call-1", "show_forecast", {})
+    await expect(mcpApps.open(scope, "call-1")).resolves.toMatchObject({
+      html: "<p>gateway view</p>",
+    })
+    expect(client.callTool).toHaveBeenCalledTimes(1)
+    expect(asked("mcp.app.view")).toEqual([])
+  })
+
+  it("runs no tool itself when Hermes fails a view's call", async () => {
+    const { mcpApps, client } = hermesApps({
+      ...HOSTING,
+      "mcp.app.call_tool": async () => {
+        throw new HermesRpcRejectedError(5034, "The user did not approve")
+      },
+    })
+
+    await expect(
+      mcpApps.callTool(scope, "call-1", "show_forecast", {})
+    ).rejects.toBeInstanceOf(HermesRpcRejectedError)
+    expect(client.callTool).not.toHaveBeenCalled()
   })
 
   it("passes a view's tool call through, and Hermes' refusal of a tool no view may call", async () => {
@@ -485,29 +447,10 @@ describe("the Hermes MCP App host", () => {
     expect(asked("mcp.app.call_tool")[0]).toEqual({
       session_id: "stored-1",
       profile: "researcher",
-      tool_call_id: "call-1",
+      view_token: "token-call-1",
       name: "refresh",
       arguments: { city: "Oslo" },
     })
-  })
-
-  it("hands Hermes a view's context for the model under its own names", async () => {
-    const { mcpApps, asked } = hermesApps(HOSTING)
-
-    await mcpApps.updateModelContext!(scope, "call-1", {
-      content: [{ type: "text", text: "Paris is selected" }],
-      structuredContent: { city: "Paris" },
-    })
-
-    expect(asked("mcp.app.update_model_context")).toEqual([
-      {
-        session_id: "stored-1",
-        profile: "researcher",
-        tool_call_id: "call-1",
-        content: [{ type: "text", text: "Paris is selected" }],
-        structured_content: { city: "Paris" },
-      },
-    ])
   })
 
   it("binds a Session whose binding Hermes refused again, and asks once more", async () => {
@@ -516,8 +459,8 @@ describe("the Hermes MCP App host", () => {
     const { mcpApps, asked, invalidate } = hermesApps(
       {
         ...HOSTING,
-        "mcp.app.update_model_context": async () => {
-          if (!refused) return {}
+        "mcp.app.call_tool": async () => {
+          if (!refused) return { content: [] }
           refused = false
           throw gatewayRefusal("permission_denied")
         },
@@ -525,44 +468,46 @@ describe("the Hermes MCP App host", () => {
       { attach }
     )
 
-    await mcpApps.updateModelContext!(scope, "call-1", {
-      structuredContent: {},
-    })
+    await mcpApps.callTool(scope, "call-1", "refresh", {})
 
     expect(invalidate).toHaveBeenCalledWith(scope)
     expect(attach).toHaveBeenCalledTimes(2)
-    expect(asked("mcp.app.update_model_context")).toHaveLength(2)
+    expect(asked("mcp.app.call_tool")).toHaveLength(2)
   })
 
-  it("hosts the views of a Hermes without a host itself, asking once per connection", async () => {
-    const { mcpApps, router, asked } = hermesApps(OLDER)
+  it("hosts every view itself once Hermes restarted, which drops them all", async () => {
+    const { mcpApps, router, asked } = hermesApps(HOSTING)
+
+    router.connection.epochChanged()
 
     await expect(mcpApps.open(scope, "call-1")).resolves.toMatchObject({
       html: "<p>gateway view</p>",
     })
-    await mcpApps.open(scope, "call-1")
-    // No context reaches an older Hermes' model unless its transcript shows it.
+    expect(asked("mcp.app.view")).toEqual([])
+  })
+
+  it("refuses a view's context for the model, which Hermes cannot take", async () => {
+    const { mcpApps } = hermesApps(HOSTING)
+
     await expect(
       mcpApps.updateModelContext!(scope, "call-1", { structuredContent: {} })
     ).rejects.toBeInstanceOf(McpAppUnsupportedError)
-    expect(asked("mcp.app.view")).toHaveLength(1)
-    expect(asked("mcp.app.update_model_context")).toEqual([])
-
-    await router.connection.restored()
-    await mcpApps.open(scope, "call-1")
-    expect(asked("mcp.app.view")).toHaveLength(2)
   })
 
   it("hosts the view of a call pages before the newest, with the result stored after it", async () => {
-    const { mcpApps } = hermesApps(OLDER, {
-      pages: [
-        [
-          { role: "tool", tool_call_id: "call-1", content: HANDLER_JSON },
-          { role: "user", content: "Thanks" },
+    const { mcpApps } = hermesApps(
+      {},
+      {
+        hosts: false,
+        pages: [
+          [
+            { role: "tool", tool_call_id: "call-1", content: HANDLER_JSON },
+            { role: "user", content: "Thanks" },
+          ],
+          ROWS,
         ],
-        ROWS,
-      ],
-    })
+      }
+    )
 
     await expect(mcpApps.open(scope, "call-1")).resolves.toMatchObject({
       html: "<p>gateway view</p>",
