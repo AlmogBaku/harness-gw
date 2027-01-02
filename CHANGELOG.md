@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.5.4](https://github.com/AlmogBaku/harness-gw/compare/v1.5.3...v1.5.4) (2027-01-02)
+
+
+### Bug Fixes
+
+* **hermes:** show what the agent does after a steer below it ([8808db4](https://github.com/AlmogBaku/harness-gw/commit/8808db4d46e4a0cf9427dd829966ab6671e05573))
+* **hermes:** show what the agent does after a steer below it ([cde1295](https://github.com/AlmogBaku/harness-gw/commit/cde12950e85a80dddaade1203287923a31a5ef71))
+
 ## [1.5.3](https://github.com/AlmogBaku/harness-gw/compare/v1.5.2...v1.5.3) (2027-01-02)
 
 
