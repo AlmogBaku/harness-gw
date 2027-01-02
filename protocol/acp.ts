@@ -495,7 +495,8 @@ export type HgwNoticeMeta = z.infer<typeof HgwNoticeMetaSchema>
  * `_meta.hgw` of a replayed `agent_message` upsert whose message opens a turn
  * of its own: one the provider started without a prompt, led by the notice
  * naming what started it when the provider stored one. Live, a run no prompt
- * opened says the same by its shape.
+ * opened says the same by its shape. The reply to a prompt the provider ran
+ * together with a notification of its own carries that notice the same way.
  */
 export const HgwMessageMetaSchema = readObject({
   opensTurn: z.literal(true),
