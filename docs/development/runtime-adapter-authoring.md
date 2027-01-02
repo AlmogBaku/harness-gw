@@ -666,27 +666,24 @@ the hook with `createMcpAppsFallback(source, client)`
 list and the stored call, and the gateway's own Streamable HTTP client reads the
 view. A view named in the stored result wins over the server's `tools/list`.
 
-Where a runtime hosts only some calls' views, ask the native API for those and
-fall back per call. Hermes does (`hermesHostedMcpApps`,
-`src/adapters/hermes/mcp-apps.ts`): it sends a view's token on the call's
-`tool.complete` (`payload.mcp_app.view_token`), and the adapter keeps it in
-memory. `describe` answers `true` for a call with a token. `open`, `callTool`
-and `readResource` go to `mcp.app.view`, `mcp.app.call_tool` and
-`mcp.app.read_resource` with that token, on the Session's live binding; `open`
-also reads the resource the view's tool names (`_meta.ui.resourceUri`), for the
-policy it declares. `readResource` refuses anything but a `ui://` URI before
-asking, as the fallback does. Hermes' `4030` reads as a refused tool. Its `4064`
-means it dropped the view, so the adapter forgets the token and the fallback
-answers, as it does for every call without one. Every other operation stays the
-fallback's.
+Hermes hands out a view's token on the call's `tool.complete`
+(`payload.mcp_app.view_token`), and its adapter keeps it in memory and relays
+(`hermesHostedMcpApps`, `src/adapters/hermes/mcp-apps.ts`). `describe` answers
+`true` for a call with a token. `open`, `callTool` and `readResource` go to
+`mcp.app.view`, `mcp.app.call_tool` and `mcp.app.read_resource` with that token,
+on the Session's live binding; `open` also reads the resource the view's tool
+names (`_meta.ui.resourceUri`), for the policy it declares. Hermes' `4064` means
+it dropped the view, so the adapter forgets the token and reports no view. Its
+`4030` reads as a refused tool. Hermes reads only a call's own `ui://`
+resources, so the adapter takes `serverView`, `serverResource` and
+`fileResource` from the fallback.
 
 A view's `ui/update-model-context` reaches the model only through the runtime:
 implement `updateModelContext` where the runtime keeps a view's context out of
 its transcript for the next turn, and leave it out, or throw
 `McpAppUnsupportedError`, where it has nowhere to. Never put the context into a
 prompt's visible text. The fallback implements none: OpenCode's prompt API
-takes no text its transcript leaves out, and neither
-does Hermes.
+takes no text its transcript leaves out.
 
 Each `open` logs the view's server, tool and declared CSP domains through
 `logViewOpened` (`src/mcp-apps/audit.ts`), never its HTML or the call's
