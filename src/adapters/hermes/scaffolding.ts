@@ -20,8 +20,9 @@ import { boundedText } from "./run-frames"
 export type HermesRowKind = "prompt" | "correction" | "automation" | "skip"
 
 /**
- * A row's class and, for a shown user row, the text it shows; an automation row
- * may carry the notice its turn leads with.
+ * A row's class and, for a shown user row, the text it shows; an automation
+ * row, or a prompt Hermes queued together with automation, may carry the notice
+ * its turn's reply leads with.
  */
 export type HermesRowClass = {
   kind: HermesRowKind
@@ -210,6 +211,50 @@ export function stripMergedScaffolding(text: string): string {
   return Number.isFinite(cut) ? text.slice(0, cut).trimEnd() : text
 }
 
+/**
+ * The labels Hermes puts over each part of a turn that joins queued prompts
+ * with its own notifications: `gateway/session_queue_batch.py` `_join` and
+ * `tui_gateway/session_auto_continue.py` `_drain_queued_prompt` (newer than the
+ * pinned commit). The joined row is stored untyped, as the person's own.
+ */
+const BATCH_USER_LABEL = "[User message]"
+const BATCH_NOTIFICATION_LABEL = "[Internal notification, not user input]"
+const BATCH_PART =
+  /(?:^|\n\n)(\[User message\]|\[Internal notification, not user input\])\n/u
+
+/**
+ * A mixed queue batch as what the person sent and the notice of what rode
+ * along, or undefined when `text` is not one. Hermes labels parts only when
+ * both kinds are present, so a row with one kind is a message quoting a label.
+ */
+function splitQueueBatch(
+  text: string
+): { text: string; notice?: SessionNotice } | undefined {
+  // The capturing split alternates labels and bodies after the text before
+  // the first label, which a batch has none of.
+  const [before, ...parts] = text.split(BATCH_PART)
+  if (before) return undefined
+  const bodies = (label: string) =>
+    parts.flatMap((part, index) =>
+      index % 2 === 1 && parts[index - 1] === label ? [part.trim()] : []
+    )
+  const prompts = bodies(BATCH_USER_LABEL)
+  const notifications = bodies(BATCH_NOTIFICATION_LABEL)
+  if (prompts.length === 0 || notifications.length === 0) return undefined
+  const first = automationNotice(notifications[0]!)
+  // Hermes' own title for several results merged into one turn.
+  const notice =
+    first && notifications.length > 1
+      ? { ...first, title: `${notifications.length} background results` }
+      : first
+  return {
+    text: prompts
+      .map((prompt) => skillInvocationText(prompt) ?? prompt)
+      .join("\n\n"),
+    ...(notice ? { notice } : {}),
+  }
+}
+
 /** A mid-turn redirect, which the run journal also acknowledges. */
 function isRedirect(row: Record<string, unknown>) {
   return (
@@ -241,6 +286,8 @@ export function classifyHermesRow(
   if (automationOpener(opening)) return automation(text, opening)
   const shown = stripMergedScaffolding(text)
   if (isRedirect(row)) return { kind: "correction", text: shown }
+  const batch = splitQueueBatch(shown)
+  if (batch) return { kind: "prompt", ...batch }
   return {
     kind: "prompt",
     text: skillInvocationText(shown.trimStart()) ?? shown,

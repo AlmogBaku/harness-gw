@@ -451,7 +451,7 @@ export function hermesSetupReply(rows: readonly unknown[], invited: boolean) {
   return reply
 }
 
-/** The notice an automation turn's first message leads with, if it has one. */
+/** The notice a turn's first reply leads with, if it has one. */
 function leadOf(
   opening: { notice?: SessionNotice } | undefined
 ): MessagePart[] {
@@ -537,7 +537,7 @@ export function projectHermesHistory(
   let response: number | undefined
   /** A call finished since that response opened. */
   let toolSince = false
-  /** The automation row whose turn no message has opened yet. */
+  /** The automation whose turn, or share of one, no reply has opened yet. */
   let automated: { notice?: SessionNotice } | undefined
 
   /** A message spans every row that patched into it, so its end is their newest. */
@@ -686,6 +686,10 @@ export function projectHermesHistory(
       automated = row.notice ? { notice: row.notice } : {}
       return
     }
+    // A prompt Hermes ran together with its own notifications shows only what
+    // the person sent; the reply leads with the notice of the rest.
+    if (role === "user" && "notice" in row && row.notice)
+      automated = { notice: row.notice }
     const userContent =
       role === "user" ? projectHermesUserContent(text, messageId) : undefined
     const assistantContent =
